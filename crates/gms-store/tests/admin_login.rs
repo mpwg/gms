@@ -3,7 +3,6 @@
 use gms_store::{
     accounts::{AccountError, Role, create_user, set_role, setup_admin},
     policy::{self, Grants, Update},
-    quick_connect,
     sessions::{
         Device, SessionError, authenticate, authenticate_admin, logout, logout_admin, resolve,
         resolve_admin, revoke,
@@ -32,24 +31,16 @@ async fn upgrade_keeps_existing_api_sessions_out_of_the_browser_channel(pool: Pg
     let api = authenticate(&pool, "Admin", PASSWORD.into(), device)
         .await
         .unwrap();
-    let tv = || quick_connect::Client {
-        app_name: "Player",
-        app_version: "1.0",
-        device: Device {
-            id: "tv",
-            name: "Screen",
-        },
+    let tv = Device {
+        id: "tv",
+        name: "Screen",
     };
-    let challenge = quick_connect::initiate(&pool, tv()).await.unwrap();
-    quick_connect::authorize(&pool, &api.session, &challenge.code)
-        .await
-        .unwrap();
-    let quick = quick_connect::exchange(&pool, &challenge.secret, tv())
+    let player = authenticate(&pool, "Admin", PASSWORD.into(), tv)
         .await
         .unwrap();
 
     migrations.run(&pool).await.unwrap();
-    for login in [api, quick] {
+    for login in [api, player] {
         let session = resolve(&pool, &login.token, Some(&login.session.external_id))
             .await
             .unwrap();

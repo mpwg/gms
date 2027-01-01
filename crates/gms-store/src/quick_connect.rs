@@ -3,7 +3,7 @@
 //! Device-bound Quick Connect approval and one-time session exchange.
 
 use gms_auth::{issue_token, token_digest};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{
@@ -132,7 +132,7 @@ async fn lookup(db: &mut PgConnection, secret: &str) -> Result<Challenge, QuickE
     }
     let mut result: Challenge = sqlx::query_as(
         r#"SELECT code, device_id, device_name, app_name, app_version,
-                  approved_session_id IS NOT NULL AS authenticated,
+                  (approved_session_id IS NOT NULL OR approved_oidc_id IS NOT NULL) AS authenticated,
                   to_char(date_added AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS date_added
            FROM quick_connect q
            WHERE secret_digest=$1 AND expires_at>clock_timestamp()
@@ -140,6 +140,10 @@ async fn lookup(db: &mut PgConnection, secret: &str) -> Result<Challenge, QuickE
                  SELECT FROM sessions s JOIN users u ON u.id=s.user_id
                  WHERE s.id=q.approved_session_id AND u.enabled
                    AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp()
+             ))
+             AND (approved_oidc_id IS NULL OR EXISTS (
+                 SELECT FROM oidc_identities i JOIN users u ON u.id=i.user_id
+                 WHERE i.id=q.approved_oidc_id AND u.enabled
              ))"#,
     )
     .bind(token_digest(secret).as_slice())
@@ -167,16 +171,32 @@ pub async fn authorize(pool: &PgPool, session: &Session, code: &str) -> Result<(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(QuickError::Forbidden)?;
+    approve(tx, session.user_id, Approval::Session(session.id), code).await
+}
+
+pub(crate) enum Approval {
+    Session(Uuid),
+    Oidc(Uuid),
+}
+
+/// Both callers must lock the account for update and verify the approving
+/// session or identity in this transaction before spending the shared budget.
+pub(crate) async fn approve(
+    mut tx: Transaction<'_, Postgres>,
+    user: Uuid,
+    approval: Approval,
+    code: &str,
+) -> Result<(), QuickError> {
     sqlx::query(
         "DELETE FROM quick_connect_failures
          WHERE user_id=$1 AND failed_at <= clock_timestamp() - interval '1 minute'",
     )
-    .bind(session.user_id)
+    .bind(user)
     .execute(&mut *tx)
     .await?;
     let failures: i64 =
         sqlx::query_scalar("SELECT count(*) FROM quick_connect_failures WHERE user_id=$1")
-            .bind(session.user_id)
+            .bind(user)
             .fetch_one(&mut *tx)
             .await?;
     if failures >= 5 {
@@ -185,12 +205,19 @@ pub async fn authorize(pool: &PgPool, session: &Session, code: &str) -> Result<(
 
     let valid = code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit());
     if valid {
+        let (session, link) = match approval {
+            Approval::Session(id) => (Some(id), None),
+            Approval::Oidc(id) => (None, Some(id)),
+        };
         let updated = sqlx::query(
-            "UPDATE quick_connect SET approved_session_id=$2, date_added=clock_timestamp()
-             WHERE code=$1 AND approved_session_id IS NULL AND expires_at>clock_timestamp()",
+            "UPDATE quick_connect
+             SET approved_session_id=$2, approved_oidc_id=$3, date_added=clock_timestamp()
+             WHERE code=$1 AND approved_session_id IS NULL AND approved_oidc_id IS NULL
+               AND expires_at>clock_timestamp()",
         )
         .bind(code)
-        .bind(session.id)
+        .bind(session)
+        .bind(link)
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() == 1 {
@@ -199,7 +226,7 @@ pub async fn authorize(pool: &PgPool, session: &Session, code: &str) -> Result<(
         }
     }
     sqlx::query("INSERT INTO quick_connect_failures(user_id) VALUES ($1)")
-        .bind(session.user_id)
+        .bind(user)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -222,14 +249,15 @@ pub async fn exchange(
         return Err(QuickError::NotFound);
     }
     let mut tx = pool.begin().await?;
-    let approved: Uuid = sqlx::query_scalar(
-        "DELETE FROM quick_connect
+    // Disabling an account or removing a link also removes its approvals.
+    // Lock the account and approval source before touching the challenge row.
+    let digest = token_digest(secret);
+    let (session, link): (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT approved_session_id, approved_oidc_id FROM quick_connect
          WHERE secret_digest=$1 AND device_id=$2 AND device_name=$3
-           AND app_name=$4 AND app_version=$5
-           AND approved_session_id IS NOT NULL AND expires_at>clock_timestamp()
-         RETURNING approved_session_id",
+           AND app_name=$4 AND app_version=$5 AND expires_at>clock_timestamp()",
     )
-    .bind(token_digest(secret).as_slice())
+    .bind(digest.as_slice())
     .bind(client.device.id)
     .bind(client.device.name)
     .bind(client.app_name)
@@ -237,15 +265,40 @@ pub async fn exchange(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(QuickError::NotFound)?;
-    let (user, name, role): (Uuid, String, Role) = sqlx::query_as(
-        "SELECT u.id, u.username, u.role FROM users u JOIN sessions s ON s.user_id=u.id
-         WHERE s.id=$1 AND u.enabled AND s.revoked_at IS NULL
-           AND s.expires_at>clock_timestamp() FOR SHARE",
+    let (query, approved) = match (session, link) {
+        (Some(id), None) => (
+            "SELECT u.id, u.username, u.role FROM users u JOIN sessions s ON s.user_id=u.id
+             WHERE s.id=$1 AND u.enabled AND s.revoked_at IS NULL
+               AND s.expires_at>clock_timestamp() FOR UPDATE OF u FOR SHARE OF s",
+            id,
+        ),
+        (None, Some(id)) => (
+            "SELECT u.id, u.username, u.role FROM users u JOIN credentials c ON c.user_id=u.id
+             JOIN oidc_identities i ON i.user_id=u.id
+             WHERE i.id=$1 AND u.enabled FOR UPDATE OF u FOR SHARE OF c, i",
+            id,
+        ),
+        _ => return Err(QuickError::NotFound),
+    };
+    let (user, name, role): (Uuid, String, Role) = sqlx::query_as(query)
+        .bind(approved)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(QuickError::Forbidden)?;
+    // Another exchange may have won, or the challenge expired while waiting.
+    let consumed = sqlx::query(
+        "DELETE FROM quick_connect WHERE secret_digest=$1 AND expires_at>clock_timestamp()
+           AND approved_session_id IS NOT DISTINCT FROM $2
+           AND approved_oidc_id IS NOT DISTINCT FROM $3",
     )
-    .bind(approved)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(QuickError::Forbidden)?;
+    .bind(digest.as_slice())
+    .bind(session)
+    .bind(link)
+    .execute(&mut *tx)
+    .await?;
+    if consumed.rows_affected() != 1 {
+        return Err(QuickError::NotFound);
+    }
     let login = sessions::issue_login(&mut tx, user, name, role, client.device)
         .await
         .map_err(|_| QuickError::Unavailable)?;

@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::{
     accounts::Role,
+    quick_connect::{self, Approval, QuickError},
     sessions::{self, Device, Login, SessionError},
 };
 
@@ -96,4 +97,27 @@ pub async fn authenticate(
     let login = sessions::issue_login(&mut tx, user, name, role, device).await?;
     tx.commit().await?;
     Ok(login)
+}
+
+/// Approve a Quick Connect code after explicit confirmation by the verified
+/// identity. Only the requesting device can exchange it for an API session.
+pub async fn authorize_device(
+    pool: &PgPool,
+    identity: Identity<'_>,
+    code: &str,
+) -> Result<(), QuickError> {
+    identity.validate().map_err(|_| QuickError::Forbidden)?;
+    let mut tx = pool.begin().await?;
+    let (user, link): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT u.id, i.id FROM users u JOIN credentials c ON c.user_id=u.id
+         JOIN oidc_identities i ON i.user_id=u.id
+         WHERE i.issuer=$1 AND i.subject=$2 AND u.enabled
+         FOR UPDATE OF u FOR SHARE OF c, i",
+    )
+    .bind(identity.issuer)
+    .bind(identity.subject)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(QuickError::Forbidden)?;
+    quick_connect::approve(tx, user, Approval::Oidc(link), code).await
 }
