@@ -4,7 +4,7 @@
 
 A cleanroom Rust media server for movies and TV series, targeting Jellyfin clients.
 
-**In development.** The server supports initial setup, local sign-in and device sessions. The Rust media library inspects MP4 and MKV metadata. Playback is not available yet.
+**In development.** The server supports initial setup, local sign-in and device sessions. Rust libraries inspect MP4 and MKV metadata and store titles, editions and tracks in PostgreSQL. Playback is not available yet.
 
 ## Build and test
 
