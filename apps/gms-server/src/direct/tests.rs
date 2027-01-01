@@ -99,7 +99,21 @@ async fn dropping_a_partial_read_releases_the_file_and_allows_seeking() {
         Err(TryLockError::WouldBlock)
     ));
     drop(body);
-    source.as_file().try_lock().unwrap();
+    // Dropping the response can race with the last asynchronous file read
+    // releasing its handle. A leaked descriptor must still fail the test.
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            match source.as_file().try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                Err(error) => panic!("cannot check the released file: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the cancelled response kept the file open");
 
     let response = get(&source, &range("bytes=512-1023")).await;
     assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
