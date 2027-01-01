@@ -54,3 +54,41 @@ poster replacement. A grant change hides both types and the metadata.
 The database reads the selected images and grant in one snapshot.
 Older rows without dimensions are inspected on demand. Invalid legacy
 headers are skipped when listing metadata.
+
+## Resizing and conversion
+
+On Jellyfin 12.4.0, use the same 16 by 8 PNG as the primary image and
+compare GET and HEAD. The following dimensions are measured in pixels.
+
+| Query | Width | Height |
+| --- | ---: | ---: |
+| maxWidth=8&maxHeight=8 | 8 | 4 |
+| maxHeight=2 | 4 | 2 |
+| maxWidth=7 | 7 | 4 |
+| maxWidth=5 | 5 | 2 |
+| width=8&height=8 | 8 | 8 |
+| width=8&height=8&maxWidth=5 | 5 | 5 |
+| maxWidth=8&maxHeight=3 | 6 | 3 |
+| width=32&height=2 | 16 | 1 |
+| maxWidth=6&format=Jpg | 6 | 3 |
+| maxWidth=64 | 16 | 8 |
+| maxWidth=1 | 16 | 8 |
+
+The last case would round the height to zero. The reference sent the
+original file. The long suffix `/0/abc/Png/8/8/0/0` gave the same PNG
+as the first query. Invalid maxWidth and format path components produced
+400 with a field error. The reference uses Jpg for JPEG conversion.
+Webp returned a WebP image.
+
+[Variant tests](../../apps/gms-server/tests/posters/variants.rs) check
+the decoded dimensions and content type. The content length of HEAD
+must match the actual GET payload on the same server. Compressed bytes
+can differ across implementations. [Encoder tests](../../apps/gms-server/src/posters/render.rs)
+also check RGB values, alpha preservation, JPEG quality and resource limits.
+
+GMS uses the Rust image library with only the JPEG, PNG and WebP features.
+The original file remains unchanged. Raster conversion uses two blocking
+tasks at most. Library access is checked when the selected source is read.
+No cache persists a previous user's conversion. Progress overlays, blur,
+fill, other output formats and pixel parity with the reference renderer
+remain unverified. GMS rejects zero and negative requested dimensions.

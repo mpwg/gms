@@ -10,6 +10,8 @@
 mod edit;
 #[path = "support/images.rs"]
 mod images;
+#[path = "posters/variants.rs"]
+mod variants;
 
 use axum::{
     Router,

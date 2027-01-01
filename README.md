@@ -10,7 +10,7 @@ Users can [search and filter the catalog](docs/development.md#catalog-filters) a
 
 [Radarr and Sonarr](docs/development.md#radarr-and-sonarr) can trigger catalog updates through their built-in Jellyfin connections. Register services and map directories with the Rust API. In **Server**, manage [integration keys](docs/development.md#integration-keys), check connections and schedule updates.
 
-In [Libraries](docs/development.md#library-administration), change media directories, review assignment problems, rank providers and lock translations or artwork. Administrators can [replace posters and backdrops](docs/development.md#artwork) through the API. Creating libraries and importing provider data require the Rust API.
+In [Libraries](docs/development.md#library-administration), change media directories, review assignment problems, rank providers and lock translations or artwork. Clients can request [resized posters and backdrops](docs/development.md#artwork) in PNG, JPEG or WebP. Creating libraries and importing provider data require the Rust API.
 
 Direct Play supports [external subtitles](docs/development.md#external-subtitles) and [embedded tracks](docs/development.md#embedded-subtitles) in MKV and MP4. [Bazarr](docs/development.md#bazarr) can notify GMS when subtitles change.
 

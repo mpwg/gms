@@ -587,8 +587,17 @@ Automatic provider downloads are still in development.
 
 Authenticated clients can GET or HEAD `/Items/{itemId}/Images/Primary`
 or `/Items/{itemId}/Images/Backdrop`, optionally with index `/0`. GMS
-checks library access and file availability on every read. GET returns
-the original bytes. HEAD returns the same type and length without a body.
+checks library access and file availability on every read. By default GET
+returns the original bytes. HEAD returns the same type and length without
+a body.
+
+Use `maxWidth` and `maxHeight` to fit a box without enlarging the source.
+Supplying both `width` and `height` can change the aspect ratio. Request
+`format=Png`, `format=Jpg` or `format=Webp`. JPEG quality defaults to 90.
+The server runs up to two image conversions at once and accepts sources
+up to 12 million pixels for conversion. It reserves decoded pixels from
+a 128 MiB decoder budget. Scaling, encoding and internal buffers require
+additional memory. Originals need no conversion.
 
 `GET /Items/{itemId}/Images` lists the selected images with their tags,
 width, height and size in bytes. An available item without images returns

@@ -23,7 +23,8 @@ pub(super) async fn change(
     path: Result<Path<super::ImagePath>, PathRejection>,
     request: Request,
 ) -> HttpResult<StatusCode> {
-    let (item, kind) = super::target(path)?;
+    let Path(path) = path.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (item, kind) = super::target(&path)?;
     for (name, value) in
         url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
     {

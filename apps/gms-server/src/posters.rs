@@ -3,6 +3,11 @@
 //! Access to artwork follows the item's current library grant.
 
 mod edit;
+mod render;
+mod variant;
+
+use std::collections::BTreeMap;
+use variant::{Output, RENDERS, Variant};
 
 use axum::{
     Json, Router,
@@ -12,10 +17,7 @@ use axum::{
     response::{Response, Result as HttpResult},
     routing::get,
 };
-use gms_store::{
-    artwork::{self, Kind},
-    posters::Format,
-};
+use gms_store::artwork::{self, Kind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -26,6 +28,7 @@ use crate::{sessions, validation};
 pub(super) fn routes() -> Router<PgPool> {
     Router::new()
         .route("/Items/{itemId}/Images", get(infos))
+        .route("/Items/{itemId}/Images/{imageType}/{imageIndex}/{tag}/{format}/{maxWidth}/{maxHeight}/{percentPlayed}/{unplayedCount}",get(image))
         .route(
             "/Items/{itemId}/Images/{imageType}",
             get(image).post(edit::change).delete(edit::change),
@@ -76,6 +79,8 @@ struct ImagePath {
     item_id: String,
     image_type: String,
     image_index: Option<String>,
+    #[serde(flatten)]
+    options: BTreeMap<String, String>,
 }
 
 fn invalid(field: &str, value: &str) -> Response {
@@ -93,8 +98,7 @@ fn check_index(raw: &str) -> HttpResult<()> {
     Ok(())
 }
 
-fn target(path: Result<Path<ImagePath>, PathRejection>) -> HttpResult<(Uuid, Kind)> {
-    let Path(path) = path.map_err(|_| StatusCode::BAD_REQUEST)?;
+fn target(path: &ImagePath) -> HttpResult<(Uuid, Kind)> {
     let item = validation::path_id("itemId", &path.item_id)?;
     if let Some(index) = &path.image_index {
         check_index(index)?;
@@ -134,41 +138,45 @@ async fn image(
     path: Result<Path<ImagePath>, PathRejection>,
 ) -> HttpResult<Response> {
     let session = sessions::current(&pool, &headers).await?;
-    let (item, kind) = target(path)?;
-    for (name, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
-        if name.eq_ignore_ascii_case("imageIndex") {
-            check_index(&value)?;
-        } else if let Some(field) = [
-            "maxWidth",
-            "maxHeight",
-            "width",
-            "height",
-            "quality",
-            "fillWidth",
-            "fillHeight",
-            "unplayedCount",
-            "blur",
-        ]
-        .into_iter()
-        .find(|field| field.eq_ignore_ascii_case(&name))
-        {
-            integer(field, &value)?;
-        }
-    }
-    let poster = artwork::get(&pool, session.user_id, item, kind, method == Method::GET)
+    let Path(path) = path.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (item, kind) = target(&path)?;
+    let variant = Variant::parse(&path, &uri)?;
+    let permit = if variant.original() {
+        None
+    } else {
+        Some(
+            RENDERS
+                .acquire()
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        )
+    };
+    let poster = artwork::get(
+        &pool,
+        session.user_id,
+        item,
+        kind,
+        method == Method::GET || permit.is_some(),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    let output = if let Some(permit) = permit {
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            variant.render(poster)
+        })
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let mime = match poster.format {
-        Format::Png => "image/png",
-        Format::Jpeg => "image/jpeg",
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??
+    } else {
+        Output::original(poster)
     };
     Response::builder()
-        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_TYPE, output.format.to_mime_type())
         .header(header::CONTENT_DISPOSITION, "attachment")
-        .header(header::CONTENT_LENGTH, poster.length)
+        .header(header::CONTENT_LENGTH, output.length)
         .header(header::CACHE_CONTROL, "private, no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Body::from(poster.data.unwrap_or_default()))
+        .body(Body::from(output.body))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into())
 }

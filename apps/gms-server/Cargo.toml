@@ -18,6 +18,7 @@ gms-types.workspace = true
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["client","http1"] }
 hyper-util = { version = "0.1.23", features = ["tokio"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 md-5 = { version = "0.11.0", default-features = false }
 percent-encoding = "2.3.2"
 qrcode = { version = "0.15.0", default-features = false, features = ["std", "svg"] }
