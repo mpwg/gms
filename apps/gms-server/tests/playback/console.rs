@@ -325,10 +325,14 @@ async fn console_requires_configured_origin_and_keeps_malformed_forms_private(po
     assert!(!page.html.contains("<b>Film"));
 }
 
+#[path = "console/keys.rs"]
+mod keys;
 #[path = "console/libraries.rs"]
 mod libraries;
 #[path = "console/migration.rs"]
 mod migration;
+#[path = "console/server.rs"]
+mod server;
 #[path = "console/titles.rs"]
 mod titles;
 #[path = "console/users.rs"]

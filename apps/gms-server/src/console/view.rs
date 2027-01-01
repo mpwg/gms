@@ -77,12 +77,21 @@ pub(super) enum Worker {
     Unavailable,
 }
 
+impl Worker {
+    pub(super) async fn probe(worker: &crate::Hls) -> Self {
+        if worker.reachable().await {
+            Self::Reachable
+        } else {
+            Self::Unavailable
+        }
+    }
+}
+
 pub(super) struct Dashboard {
     pub(super) data: Overview,
     pub(super) scanning: Vec<Uuid>,
     pub(super) remuxes: HashSet<Uuid>,
     pub(super) worker: Worker,
-    pub(super) managers: bool,
 }
 
 pub(super) fn frame(browser: &Browser, path: &str, refresh: &str, content: &str) -> String {
@@ -115,7 +124,6 @@ impl Dashboard {
         match path {
             HOME => self.overview(&mut body),
             "/admin/libraries" => self.libraries(&mut body),
-            "/admin/server" => self.server(&mut body),
             _ => unreachable!("only registered dashboard routes are rendered"),
         };
         frame(browser, path, path, &body)
@@ -207,18 +215,5 @@ impl Dashboard {
             out.push_str("</ul>");
         }
         out.push_str("</section>");
-    }
-
-    fn server(&self, out: &mut String) {
-        let configured = |set| if set { "Configured" } else { "Not configured" };
-        let worker = match self.worker {
-            Worker::Unconfigured => "Not configured",
-            Worker::Reachable => "Reachable",
-            Worker::Unavailable => "Unavailable",
-        };
-        write!(out,r#"<section><h2>Server configuration</h2><dl class="settings">
-        <div><dt>Géhri Media Server</dt><dd>{}</dd></div><div><dt>HLS worker</dt><dd>{}</dd></div>
-        <div><dt>Library managers</dt><dd>{}</dd></div><div><dt>Video transcoding</dt><dd>Unavailable</dd></div>
-        </dl></section>"#,env!("CARGO_PKG_VERSION"),worker,configured(self.managers)).unwrap();
     }
 }

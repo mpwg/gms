@@ -72,6 +72,12 @@ with a 200 ms deadline. `GET /v1/health` confirms the worker identity and
 protocol version. It starts no jobs and cannot confirm codec support or GPU
 capacity. Video transcoding is unavailable in this build.
 
+In **Server**, the video policy defaults to **Disabled**. Choosing
+**Allow when available** saves permission for a compatible encoder.
+This build always reports zero video encoding jobs available and never
+offers video transcoding to clients. Direct Play and lossless HLS remuxing
+are independent of this setting. The worker can be offline when saving.
+
 **Migration** lists registered Plex sources. A trial request creates a
 review with separate totals by account, library and category. Select a
 category to inspect individual matches, exclusions and conflicts. Unknown
@@ -106,6 +112,11 @@ and pair it with the matching database backup. Every process using that
 database needs the same file. Replacing the file does not rotate existing
 keys. Restore the original file to recover access.
 
+Open **Server → Integration keys** to issue a key. Copy the new key
+before leaving the page. The console lists only application names,
+numeric IDs and timestamps. Revoking a key by ID leaves other keys valid.
+
+The Jellyfin API retains its separate key management contract.
 An interactive administrator can create a key with
 `POST /Auth/Keys?app=Radarr`, retrieve it from `GET /Auth/Keys` and revoke
 it with `DELETE /Auth/Keys/{key}`. Use one key per integration. Use a
@@ -204,10 +215,20 @@ parameter and support the original format only.
 ```
 
 For Sonarr use a separate entry with its own instance, key ID, key file
-and origin, for example `http://sonarr:8989`. Test each connection and
-check an actual [import](../contracts/arr.md#import-and-recovery).
-GMS reads each instance on startup, after 15 idle minutes and on an
-authenticated update or refresh. Multiple notifications during one
+and origin, for example `http://sonarr:8989`. Under **Server**, choose
+**Test connection** for each instance. GMS checks the product name at
+`GET /api/v3/system/status`. Results stay in memory until restart.
+Opening the page never contacts the managers. The check does not scan
+media. Verify an [import](../contracts/arr.md#import-and-recovery)
+separately.
+
+GMS reads each instance on startup and after 15 idle minutes by default.
+Under **Automatic refresh**, choose 1 to 1440 minutes or leave the field
+empty to disable both startup and periodic checks. GMS rereads the schedule
+every 15 seconds. The interval starts when the last refresh finishes. A
+failed settings read keeps the previous schedule, or the default if no
+read has succeeded yet. Authenticated notifications and manual refreshes
+remain active regardless of the schedule. Multiple notifications during one
 refresh queue at most one more run. A 204 acknowledges the request.
 The [client](../apps/gms-server/src/manager_client.rs) allows 10 seconds
 per request, 15 minutes per fetch and 64 MiB across response bodies.

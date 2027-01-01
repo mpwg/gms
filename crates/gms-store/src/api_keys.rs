@@ -120,6 +120,52 @@ fn generate() -> Result<Zeroizing<String>, Error> {
     Ok(token)
 }
 
+/// A newly generated key, returned directly to the administrator who requested it.
+pub struct Issued {
+    pub id: i64,
+    pub token: Zeroizing<String>,
+}
+
+#[derive(sqlx::Type)]
+#[sqlx(type_name = "record")]
+pub struct Summary {
+    pub id: i64,
+    pub app: String,
+    pub created: String,
+    pub last_activity: String,
+}
+
+/// List non-secret fields only. Reading the browser page requires no decryption.
+pub async fn summaries(pool: &PgPool, actor: Uuid) -> Result<Vec<Summary>, Error> {
+    sqlx::query_scalar(
+        r#"SELECT ARRAY(
+                SELECT ROW(id, app,
+                    to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+                    to_char(last_activity AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'))
+                FROM api_keys ORDER BY id
+           )
+           WHERE EXISTS (SELECT FROM users WHERE id=$1 AND enabled AND role='admin')"#,
+    )
+    .bind(actor)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(Error::Forbidden)
+}
+
+/// Revoke by the browser form's numeric ID without retrieving the credential.
+pub async fn revoke_id(pool: &PgPool, actor: Uuid, id: i64) -> Result<(), Error> {
+    let mut tx = admin(pool, actor).await?;
+    let deleted = sqlx::query("DELETE FROM api_keys WHERE id=$1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    if deleted.rows_affected() != 1 {
+        return Err(Error::Invalid);
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Issue an independent application credential. The admin can retrieve it
 /// through the key list. No plaintext token is sent to PostgreSQL.
 pub async fn create(
@@ -128,6 +174,16 @@ pub async fn create(
     master: &MasterKey,
     app: &str,
 ) -> Result<(), Error> {
+    issue(pool, actor, master, app).await.map(drop)
+}
+
+/// Issue one encrypted credential and return its original token after commit.
+pub async fn issue(
+    pool: &PgPool,
+    actor: Uuid,
+    master: &MasterKey,
+    app: &str,
+) -> Result<Issued, Error> {
     let mut tx = admin(pool, actor).await?;
     if app.trim().is_empty() || app.chars().count() > 256 || app.chars().any(char::is_control) {
         return Err(Error::Invalid);
@@ -160,7 +216,6 @@ pub async fn create(
         .cipher()
         .encrypt(&nonce, payload)
         .map_err(|_| Error::Unavailable)?;
-    drop(token);
     sqlx::query(
         "INSERT INTO api_keys(id,app,token_digest,nonce,ciphertext) VALUES ($1,$2,$3,$4,$5)",
     )
@@ -172,7 +227,7 @@ pub async fn create(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(Issued { id, token })
 }
 
 #[derive(sqlx::FromRow)]

@@ -287,6 +287,24 @@ async fn active_titles(
     .await
 }
 
+/// Read only product identities for the configured registry. The administrator
+/// check uses the same snapshot even when no requested registration exists.
+pub async fn services(
+    pool: &PgPool,
+    actor: Uuid,
+    instances: &[Uuid],
+) -> Result<Vec<(Uuid, Service)>, Error> {
+    sqlx::query_scalar(
+        "SELECT ARRAY(SELECT ROW(id,service) FROM managed_instances WHERE id=ANY($2) ORDER BY id)
+         WHERE EXISTS(SELECT FROM users WHERE id=$1 AND enabled AND role='admin')",
+    )
+    .bind(actor)
+    .bind(instances)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(Error::Forbidden)
+}
+
 pub(crate) async fn configured(db: &mut PgConnection, instance: Uuid) -> Result<Scope, Error> {
     sqlx::query_as(
         "SELECT m.id AS instance,m.revision,m.service,m.library_id AS library,l.name,

@@ -31,6 +31,7 @@ pub mod progress;
 pub mod quick_connect;
 pub mod resume;
 pub mod scan;
+pub mod server_settings;
 pub mod sessions;
 pub mod sidecars;
 pub mod slots;

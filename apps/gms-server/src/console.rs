@@ -4,8 +4,10 @@
 
 #[macro_use]
 mod browser;
+mod keys;
 mod libraries;
 mod migration;
+mod server;
 mod titles;
 mod users;
 mod view;
@@ -44,8 +46,10 @@ const PAGES: [(&str, &str); 5] = [
 pub(super) fn routes() -> Router<PgPool> {
     let mut routes = Router::new()
         .merge(users::routes())
+        .merge(keys::routes())
         .merge(libraries::routes())
         .merge(migration::routes())
+        .merge(server::routes())
         // A 64 KiB text correction may take up to 3x its size when URL encoded.
         .merge(titles::routes().layer(DefaultBodyLimit::max(256 * 1024)))
         .route(LOGIN, get(challenge).post(sign_in))
@@ -61,7 +65,7 @@ pub(super) fn routes() -> Router<PgPool> {
             }),
         );
     for (path, _) in PAGES {
-        if !matches!(path, users::USERS | migration::INDEX) {
+        if !matches!(path, users::USERS | migration::INDEX | server::INDEX) {
             routes = routes.route(path, get(page));
         }
     }
@@ -284,13 +288,7 @@ async fn page(
         _ => Default::default(),
     };
     let worker = match &hls {
-        Some(worker) if matches!(uri.path(), HOME | "/admin/server") => {
-            if worker.reachable().await {
-                view::Worker::Reachable
-            } else {
-                view::Worker::Unavailable
-            }
-        }
+        Some(worker) if uri.path() == HOME => view::Worker::probe(worker).await,
         _ => view::Worker::Unconfigured,
     };
     let model = view::Dashboard {
@@ -298,7 +296,6 @@ async fn page(
         scanning,
         remuxes,
         worker,
-        managers: managers.is_some(),
     };
     Html(model.render(&browser, uri.path())).into_response()
 }

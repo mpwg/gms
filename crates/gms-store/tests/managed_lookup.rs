@@ -10,7 +10,7 @@ use gms_store::{
     catalog::{self, ExternalId, ItemKind},
     managed::{self, Error, Service},
     managed_lookup::{
-        Episode, Hit, episodes, lookup, scope, series_subtitle_sources, subtitle_sources,
+        Episode, Hit, episodes, lookup, scope, series_subtitle_sources, services, subtitle_sources,
         subtitle_targets,
     },
     scan::scan_root,
@@ -137,6 +137,36 @@ async fn radarr_returns_service_paths_and_movie_ids_with_optional_year_filter(po
     fs::remove_file(lib.dir.path().join("Blue/Clip.mkv")).unwrap();
     scan_root(&pool, lib.actor, lib.root).await.unwrap();
     assert_eq!(find(&[]).await, [amber]);
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn service_list_only_returns_requested_instances_to_an_enabled_admin(pool: PgPool) {
+    let lib = setup(&pool, Service::Radarr).await;
+    let other = managed::register(&pool, lib.actor, lib.library, Service::Radarr)
+        .await
+        .unwrap();
+    let viewer = gms_store::accounts::create_pending_user(&pool, lib.actor, "Lee")
+        .await
+        .unwrap();
+    let ids = [lib.instance, Uuid::nil(), lib.instance];
+    assert_eq!(
+        services(&pool, lib.actor, &ids).await.unwrap(),
+        [(lib.instance, Service::Radarr)]
+    );
+    assert!(services(&pool, lib.actor, &[]).await.unwrap().is_empty());
+    sqlx::query("UPDATE users SET enabled=false WHERE id=$1")
+        .bind(lib.actor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for actor in [lib.actor, viewer, Uuid::nil()] {
+        assert_eq!(
+            services(&pool, actor, &[other]).await,
+            Err(Error::Forbidden)
+        );
+        assert_eq!(services(&pool, actor, &[]).await, Err(Error::Forbidden));
+    }
 }
 
 #[sqlx::test]

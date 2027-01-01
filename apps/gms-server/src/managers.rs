@@ -8,8 +8,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
 };
 
 use axum::{
@@ -31,10 +30,11 @@ use zeroize::Zeroizing;
 use crate::{ApiResult, admin, authorization, manager_client, sessions};
 
 mod activity;
+mod check;
+mod schedule;
 mod subtitles;
 
 const INVALID: &str = "GMS_MANAGERS_FILE contains an invalid mapping or unreadable service key";
-const REFRESH: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -57,6 +57,8 @@ struct Job {
 struct Channel {
     instance: Uuid,
     operator: Uuid,
+    job: Arc<Job>,
+    last_check: Mutex<Option<Check>>,
     subtitle_keys: HashSet<i64>,
     subtitle_refresh: mpsc::Sender<Vec<subtitles::Target>>,
     sender: mpsc::Sender<()>,
@@ -66,6 +68,20 @@ struct Channel {
 pub struct Managers {
     channels: Arc<HashMap<i64, Channel>>,
     activity: Arc<activity::Activity>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Check {
+    Connected,
+    Failed,
+}
+
+/// The console receives no endpoint, key ID, credential or remote data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Status {
+    pub instance: Uuid,
+    pub service: Option<managed::Service>,
+    pub last_check: Option<Check>,
 }
 
 fn bounded(path: &Path, limit: u64) -> Result<Zeroizing<String>, &'static str> {
@@ -127,7 +143,11 @@ impl Managers {
             );
         }
         let mut channels = HashMap::new();
+        let mut schedule = None;
         for (id, job) in jobs {
+            // Probes and imports share the original validated configuration
+            // and the same zeroizing allocation for its service key.
+            let job = Arc::new(job);
             let (sender, receiver) = mpsc::channel(1);
             let (subtitle_refresh, requests) = mpsc::channel(16);
             if !job.settings.subtitle_key_ids.is_empty() {
@@ -143,12 +163,23 @@ impl Managers {
                 Channel {
                     operator: job.settings.operator,
                     instance: job.settings.instance,
+                    job: job.clone(),
+                    last_check: Mutex::default(),
                     subtitle_keys: job.settings.subtitle_key_ids.iter().copied().collect(),
                     subtitle_refresh,
                     sender,
                 },
             );
-            tokio::spawn(job.run(pool.clone(), receiver));
+            let settings = schedule.get_or_insert_with(|| schedule::subscribe(pool.clone()));
+            let pool = pool.clone();
+            tokio::spawn(schedule::run(settings.clone(), receiver, async move || {
+                if job.refresh(&pool).await.is_err() {
+                    eprintln!(
+                        "manager refresh failed for instance {}",
+                        job.settings.instance
+                    );
+                }
+            }));
         }
         Ok(Self {
             channels: Arc::new(channels),
@@ -186,19 +217,8 @@ impl Managers {
 }
 
 impl Job {
-    async fn run(self, pool: PgPool, mut queue: mpsc::Receiver<()>) {
-        loop {
-            if self.refresh(&pool).await.is_err() {
-                eprintln!(
-                    "manager refresh failed for instance {}",
-                    self.settings.instance
-                );
-            }
-            // A burst during a scan requests at most one follow-up scan.
-            if let Ok(None) = tokio::time::timeout(REFRESH, queue.recv()).await {
-                break;
-            }
-        }
+    fn api_key(&self) -> &str {
+        self.secret.trim_end_matches(['\r', '\n'])
     }
 
     async fn refresh(&self, pool: &PgPool) -> Result<(), ()> {
@@ -211,13 +231,9 @@ impl Job {
         if scope.roots.is_empty() {
             return Err(());
         }
-        let snapshot = manager_client::fetch(
-            &config.origin,
-            self.secret.trim_end_matches(['\r', '\n']),
-            scope.service,
-        )
-        .await
-        .map_err(|_| ())?;
+        let snapshot = manager_client::fetch(&config.origin, self.api_key(), scope.service)
+            .await
+            .map_err(|_| ())?;
         self.activity
             .scan(
                 scope.library,

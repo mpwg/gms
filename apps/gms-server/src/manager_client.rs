@@ -230,6 +230,39 @@ fn append(target: &mut Vec<u8>, bytes: &[u8], service: Service, owner: i32) -> R
     Ok(())
 }
 
+/// Verify one API v3 status response, discarding all remote details.
+pub(super) async fn check(origin: &str, api_key: &str, service: Service) -> Result<(), Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct System {
+        app_name: String,
+    }
+
+    let bytes = timeout(REQUEST_TIME, async {
+        Client::new(origin, api_key, 64 * 1024)
+            .await?
+            .get("system/status")
+            .await
+    })
+    .await
+    .map_err(|_| Error)??;
+    // Serde also accepts positional arrays for structs. The status has to
+    // identify the configured product by its named property.
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(Error);
+    }
+    let status: System = serde_json::from_slice(&bytes).map_err(|_| Error)?;
+    let expected = match service {
+        Service::Radarr => "Radarr",
+        Service::Sonarr => "Sonarr",
+    };
+    status
+        .app_name
+        .eq_ignore_ascii_case(expected)
+        .then_some(())
+        .ok_or(Error)
+}
+
 pub(super) async fn fetch(
     origin: &str,
     api_key: &str,
