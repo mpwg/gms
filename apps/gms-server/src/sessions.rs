@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::{ApiResult, authorization};
+use crate::{ApiResult, account_status, authorization, validation};
 use axum::{
     Json,
-    extract::{State, rejection::JsonRejection},
+    body::{Bytes, HttpBody},
+    extract::{FromRequest, Request, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Response, Result as HttpResult},
 };
 use gms_store::{
-    accounts::Role,
+    accounts::{self, AccountError, Role},
     sessions::{self, Device, Session, SessionError},
+    startup,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use uuid::Uuid;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -24,14 +27,25 @@ pub struct Credentials {
     pw: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct NewUser {
+    #[serde(alias = "name")]
+    name: String,
+    #[serde(alias = "password")]
+    password: Option<String>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct User {
     name: String,
     id: String,
     server_id: String,
-    last_login_date: String,
-    last_activity_date: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_login_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_activity_date: Option<String>,
     configuration: Value,
     has_password: bool,
     has_configured_password: bool,
@@ -65,40 +79,59 @@ async fn user(pool: &PgPool, session: &Session) -> ApiResult<User> {
     let profile = sessions::profile(pool, session)
         .await
         .map_err(session_status)?;
-    let admin = profile.role == Role::Admin;
-    Ok(User {
-        name: profile.username,
-        id: profile.user_id.simple().to_string(),
-        server_id: profile.server_id.simple().to_string(),
-        last_login_date: profile.last_login,
-        last_activity_date: profile.last_activity,
-        configuration: json!({
-            "PlayDefaultAudioTrack":true,"SubtitleMode":"Default",
-            "SubtitleLanguagePreference":"","DisplayMissingEpisodes":false,
-            "GroupedFolders":[],"DisplayCollectionsView":false,
-            "EnableLocalPassword":false,"OrderedViews":[],
-            "LatestItemsExcludes":[],"MyMediaExcludes":[],
-            "HidePlayedInLatest":true,"RememberAudioSelections":true,
-            "RememberSubtitleSelections":true,"EnableNextEpisodeAutoPlay":true
-        }),
-        has_password: profile.has_password,
-        has_configured_password: profile.has_password,
-        has_configured_easy_password: false,
-        enable_auto_login: false,
-        policy: Policy {
-            is_administrator: admin,
-            is_disabled: false,
-            enable_all_folders: admin,
-            enabled_folders: profile
-                .libraries
-                .iter()
-                .map(|id| id.simple().to_string())
-                .collect(),
-            enable_all_devices: true,
-            authentication_provider_id: "Gms.Local",
-            password_reset_provider_id: "Gms.Local",
-        },
-    })
+    let mut dto = User::new(
+        profile.username,
+        profile.user_id,
+        profile.server_id,
+        profile.role,
+        &profile.libraries,
+        profile.has_password,
+    );
+    dto.last_login_date = Some(profile.last_login);
+    dto.last_activity_date = Some(profile.last_activity);
+    Ok(dto)
+}
+
+impl User {
+    fn new(
+        name: String,
+        id: Uuid,
+        server: Uuid,
+        role: Role,
+        libraries: &[Uuid],
+        has_password: bool,
+    ) -> Self {
+        let admin = role == Role::Admin;
+        Self {
+            name,
+            id: id.simple().to_string(),
+            server_id: server.simple().to_string(),
+            last_login_date: None,
+            last_activity_date: None,
+            configuration: json!({
+                "PlayDefaultAudioTrack":true,"SubtitleMode":"Default",
+                "SubtitleLanguagePreference":"","DisplayMissingEpisodes":false,
+                "GroupedFolders":[],"DisplayCollectionsView":false,
+                "EnableLocalPassword":false,"OrderedViews":[],
+                "LatestItemsExcludes":[],"MyMediaExcludes":[],
+                "HidePlayedInLatest":true,"RememberAudioSelections":true,
+                "RememberSubtitleSelections":true,"EnableNextEpisodeAutoPlay":true
+            }),
+            has_password,
+            has_configured_password: has_password,
+            has_configured_easy_password: false,
+            enable_auto_login: false,
+            policy: Policy {
+                is_administrator: admin,
+                is_disabled: false,
+                enable_all_folders: admin,
+                enabled_folders: libraries.iter().map(|id| id.simple().to_string()).collect(),
+                enable_all_devices: true,
+                authentication_provider_id: "Gms.Local",
+                password_reset_provider_id: "Gms.Local",
+            },
+        }
+    }
 }
 
 pub async fn authenticate(
@@ -169,6 +202,76 @@ pub async fn current(pool: &PgPool, headers: &HeaderMap) -> ApiResult<Session> {
     sessions::resolve(pool, &token, auth.device_id.as_deref())
         .await
         .map_err(session_status)
+}
+
+async fn new_user_request(request: Request) -> HttpResult<NewUser> {
+    if request.body().is_end_stream() {
+        return Err(validation::missing("request", true).into());
+    }
+    let media_type = request
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(media_type.as_str(), "application/json" | "text/json")
+        && !(media_type.starts_with("application/") && media_type.ends_with("+json"))
+    {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE.into());
+    }
+    let bytes = Bytes::from_request(request, &())
+        .await
+        .map_err(|error| error.status())?;
+    // Serde accepts an array for a struct, and parsing into Value first
+    // would discard duplicate password fields. Require an object directly.
+    if bytes.trim_ascii_start().starts_with(b"{")
+        && let Ok(input) = serde_json::from_slice(&bytes)
+    {
+        return Ok(input);
+    }
+    Err(validation::invalid(json!({
+        "$":["Expected a valid user object with a Name field."],
+        "request":["The request field is required."],
+    }))
+    .into())
+}
+
+pub async fn create_user(State(pool): State<PgPool>, request: Request) -> HttpResult<Json<User>> {
+    let actor = current(&pool, request.headers()).await?;
+    if actor.role != Role::Admin {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    let input = new_user_request(request).await?;
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(validation::missing("Name", false).into());
+    }
+    let server = startup::settings(&pool).await.map_err(account_status)?.id;
+    let has_password = input.password.is_some();
+    let result = match input.password {
+        Some(password) => accounts::create_user(&pool, actor.user_id, name, password).await,
+        None => accounts::create_pending_user(&pool, actor.user_id, name).await,
+    };
+    let id = result.map_err(|error| match error {
+        AccountError::Duplicate => (
+            StatusCode::BAD_REQUEST,
+            [(CONTENT_TYPE, "text/plain")],
+            "Error processing request.",
+        )
+            .into_response(),
+        AccountError::Invalid => validation::invalid(json!({"$":["Invalid user data."]})),
+        other => account_status(other).into_response(),
+    })?;
+    Ok(Json(User::new(
+        name.to_owned(),
+        id,
+        server,
+        Role::User,
+        &[],
+        has_password,
+    )))
 }
 
 pub async fn profile(State(pool): State<PgPool>, headers: HeaderMap) -> ApiResult<Json<User>> {

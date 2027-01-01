@@ -38,12 +38,16 @@ pub async fn configured(pool: &PgPool) -> Result<bool, AccountError> {
         .await?)
 }
 
-async fn prepare_password(username: &str, password: String) -> Result<String, AccountError> {
-    if username.is_empty()
-        || username.chars().count() > 128
-        || username.contains('\0')
-        || password.is_empty()
-    {
+fn account_name(username: &str) -> Result<&str, AccountError> {
+    let username = username.trim();
+    if username.is_empty() || username.chars().count() > 128 || username.contains('\0') {
+        return Err(AccountError::Invalid);
+    }
+    Ok(username)
+}
+
+async fn prepare_password(password: String) -> Result<String, AccountError> {
+    if password.is_empty() {
         return Err(AccountError::Invalid);
     }
     Ok(hash_password(password).await?)
@@ -59,8 +63,8 @@ pub async fn setup_admin(
     if configured(pool).await? {
         return Err(AccountError::AlreadyConfigured);
     }
-    let username = username.trim();
-    let hash = prepare_password(username, password).await?;
+    let username = account_name(username)?;
+    let hash = prepare_password(password).await?;
     let mut tx = pool.begin().await?;
     let updated = sqlx::query("UPDATE server_identity SET configured = true WHERE NOT configured")
         .execute(&mut *tx)
@@ -68,14 +72,14 @@ pub async fn setup_admin(
     if updated.rows_affected() != 1 {
         return Err(AccountError::AlreadyConfigured);
     }
-    insert_account(tx, username, Role::Admin, hash).await
+    insert_account(tx, username, Role::Admin, Some(hash)).await
 }
 
 async fn insert_account(
     mut tx: Transaction<'_, Postgres>,
     username: &str,
     role: Role,
-    hash: String,
+    hash: Option<String>,
 ) -> Result<Uuid, AccountError> {
     let user = sqlx::query_scalar(
         "INSERT INTO users (username,role,enabled) VALUES ($1,$2,true) RETURNING id",
@@ -89,11 +93,13 @@ async fn insert_account(
         Some(e) if e.is_check_violation() => AccountError::Invalid,
         _ => AccountError::Database(error),
     })?;
-    sqlx::query("INSERT INTO credentials (user_id,password_hash) VALUES ($1,$2)")
-        .bind(user)
-        .bind(hash)
-        .execute(&mut *tx)
-        .await?;
+    if let Some(hash) = hash {
+        sqlx::query("INSERT INTO credentials (user_id,password_hash) VALUES ($1,$2)")
+            .bind(user)
+            .bind(hash)
+            .execute(&mut *tx)
+            .await?;
+    }
     if role == Role::Admin {
         sqlx::query("UPDATE server_identity SET setup_owner=$1")
             .bind(user)
@@ -134,10 +140,21 @@ pub async fn create_user(
 ) -> Result<Uuid, AccountError> {
     // Reject unauthorized work before hashing. Recheck under lock afterwards.
     require_admin(pool, actor).await?;
-    let username = username.trim();
-    let hash = prepare_password(username, password).await?;
+    let username = account_name(username)?;
+    let hash = prepare_password(password).await?;
     let tx = admin_transaction(pool, actor).await?;
-    insert_account(tx, username, Role::User, hash).await
+    insert_account(tx, username, Role::User, Some(hash)).await
+}
+
+/// Create an enabled user without credentials or library grants. Login requires
+/// a password set through activation or direct administrator assignment.
+pub async fn create_pending_user(
+    pool: &PgPool,
+    actor: Uuid,
+    username: &str,
+) -> Result<Uuid, AccountError> {
+    let tx = admin_transaction(pool, actor).await?;
+    insert_account(tx, account_name(username)?, Role::User, None).await
 }
 
 pub async fn can_read(pool: &PgPool, user: Uuid, library: Uuid) -> Result<bool, AccountError> {

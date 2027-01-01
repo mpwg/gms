@@ -8,18 +8,21 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
 gms-files = { path = "../../crates/gms-files" }
 gms-store = { path = "../../crates/gms-store" }
 gms-types.workspace = true
 percent-encoding = "2.3.2"
+qrcode = { version = "0.15.0", default-features = false, features = ["std", "svg"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
 sqlx.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "signal"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
+url = "2.5.9"
 uuid.workspace = true
 
 [dev-dependencies]
+rqrr = { version = "0.12.0", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
 tower = { version = "0.5.3", features = ["util"] }

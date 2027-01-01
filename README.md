@@ -4,7 +4,7 @@
 
 A cleanroom Rust media server for movies and TV series, targeting Jellyfin clients.
 
-**In development.** GMS supports local accounts, library permissions, search, posters and Direct Play for MP4 and MKV. Each user has separate favorites, watched status, next episodes and resume positions. Library setup and poster imports require the Rust API. Transcoding is not available yet.
+**In development.** GMS supports [local accounts and one-time activation](docs/development.md#account-activation), library permissions, search, posters and Direct Play for MP4 and MKV. Each user has separate favorites, watched status, next episodes and resume positions. Library setup and poster imports require the Rust API. Transcoding is not available yet.
 
 ## Build and test
 

@@ -45,6 +45,34 @@ revokes its sessions. Omit a setting to preserve it. `EnableAllFolders`
 grants the libraries present at the time of the request. New libraries
 need separate grants. Unknown restrictions return 400.
 
+## Account activation
+
+Use an administrator's MediaBrowser header for the following POST requests.
+
+1. Send `{"Name":"Lee"}` as JSON to `/Users/New`. Save the returned `Id`.
+   The new user has no library access. Omit `Password` or send `null` to
+   defer sign-in until activation. An explicit password must be nonempty.
+2. To let the user choose a password, POST to
+   `/Admin/Users/{userId}/Activation`. The HTML response displays a link
+   and a QR code for the same one-time grant. Deliver either privately.
+   The browser form requires the same new password twice. Success ends
+   the flow without starting a session. Sign in through the media client.
+3. For direct assignment, POST matching `password` and `confirm` fields
+   to `/Admin/Users/{userId}/Password` as
+   `application/x-www-form-urlencoded`. Success returns 204.
+
+Set `GMS_PUBLIC_ORIGIN` before starting the server to enable link issuance.
+Use a canonical HTTPS origin such as `https://media.example.test` with
+no path, credentials or query. Use a trusted TLS endpoint for the server.
+Loopback HTTP such as `http://127.0.0.1:8096` is available for local
+development. A phone cannot reach another device's loopback address.
+Without an origin, issuance returns 503 and direct assignment still works.
+
+Keep URLs under `/activate/` out of proxy logs and support reports. Links
+expire after 30 minutes. Reading a link leaves it valid. Issuing another
+link or disabling the account invalidates it. Setting a password revokes
+all sessions and outstanding links for that account.
+
 ## Local and CI checks
 
 Git, rustup and a native linker are required. The binary inspection step uses

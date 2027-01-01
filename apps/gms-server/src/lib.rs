@@ -2,6 +2,7 @@
 
 //! Jellyfin-compatible HTTP endpoints backed by PostgreSQL.
 
+mod activation;
 mod authorization;
 mod browse;
 mod direct;
@@ -14,6 +15,8 @@ mod sessions;
 mod startup;
 mod user_data;
 mod validation;
+
+pub use activation::PublicOrigin;
 
 use axum::{
     Router,
@@ -33,6 +36,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .route("/System/Info/Public", get(startup::public))
         .route("/Users/AuthenticateByName", post(sessions::authenticate))
         .route("/Users/Me", get(sessions::profile))
+        .route("/Users/New", post(sessions::create_user))
         .route("/Sessions/Logout", post(sessions::logout))
         .route(
             "/Startup/Configuration",
@@ -45,6 +49,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .route("/Startup/FirstUser", get(startup::first_user))
         .route("/Startup/RemoteAccess", post(startup::remote))
         .route("/Startup/Complete", post(startup::complete))
+        .merge(activation::routes())
         .merge(browse::routes())
         .merge(playback::routes())
         .merge(policy::routes())

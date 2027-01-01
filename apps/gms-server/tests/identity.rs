@@ -21,6 +21,32 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const CLIENT: &str =
     r#"MediaBrowser Client="Identity", Device="Tablet", DeviceId="sample", Version="1.0""#;
 
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn server_uses_configured_origin_for_activation_instead_of_the_socket(pool: PgPool) {
+    let server = Server::start(&pool).await;
+    let owner = accounts::setup_admin(&pool, "Robin", "fixture".into())
+        .await
+        .unwrap();
+    let user = accounts::create_user(&pool, owner, "Lee", "fixture".into())
+        .await
+        .unwrap();
+    let admin = server.login("Robin");
+    let request = server.request(
+        "POST",
+        &format!("/Admin/Users/{user}/Activation"),
+        Some(&admin.auth),
+        None,
+    );
+    assert_eq!(request.status, 200);
+    assert!(
+        request
+            .body
+            .contains(r#"href="https://media.example.test/activate/"#)
+    );
+    assert!(!request.body.contains("127.0.0.1"));
+}
+
 struct Server {
     child: Child,
     address: SocketAddr,
@@ -69,6 +95,7 @@ impl Server {
             let child = Command::new(env!("CARGO_BIN_EXE_gms-server"))
                 .env("DATABASE_URL", url.as_str())
                 .env("GMS_LISTEN", "127.0.0.1:0")
+                .env("GMS_PUBLIC_ORIGIN", "https://media.example.test")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -222,6 +249,40 @@ async fn racing_the_first_setup_allows_only_the_winner_to_sign_in(pool: PgPool) 
     })
     .await
     .unwrap();
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn second_owner_is_rejected_after_process_restart(pool: PgPool) {
+    let first = Server::start(&pool).await;
+    let claim = |server: &Server, name: &str| {
+        server
+            .request(
+                "POST",
+                "/Startup/User",
+                None,
+                Some(json!({"Name":name,"Password":"fixture"})),
+            )
+            .status
+    };
+    assert_eq!(claim(&first, "Robin"), 204);
+    assert_eq!(
+        first
+            .request("POST", "/Startup/Complete", None, None)
+            .status,
+        204
+    );
+    let owner = first.login("Robin");
+    drop(first);
+    let restarted = Server::start(&pool).await;
+    assert_eq!(claim(&restarted, "Alex"), 401);
+    assert_eq!(restarted.authenticate("Alex").status, 401);
+    assert_eq!(restarted.login("Robin").user, owner.user);
+    let accounts: Vec<(Uuid, String)> = sqlx::query_as("SELECT id,role FROM users")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(accounts, [(owner.user, "admin".to_owned())]);
 }
 
 async fn owner(pool: &PgPool) -> Uuid {

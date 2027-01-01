@@ -27,6 +27,11 @@ async fn run() -> Result<(), &'static str> {
         .unwrap_or_else(|_| "127.0.0.1:8096".to_owned())
         .parse()
         .map_err(|_| "GMS_LISTEN must include an IP address and port")?;
+    let origin = match env::var("GMS_PUBLIC_ORIGIN") {
+        Ok(value) => Some(value.parse::<gms_server::PublicOrigin>()?),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => return Err("GMS_PUBLIC_ORIGIN must be valid UTF-8"),
+    };
     let pool = PgPoolOptions::new()
         .connect(&url)
         .await
@@ -34,6 +39,10 @@ async fn run() -> Result<(), &'static str> {
     let app = gms_server::router(pool)
         .await
         .map_err(|_| "could not initialize PostgreSQL")?;
+    let app = match origin {
+        Some(origin) => app.layer(axum::Extension(origin)),
+        None => app,
+    };
     let listener = TcpListener::bind(listen)
         .await
         .map_err(|_| "could not bind GMS_LISTEN")?;

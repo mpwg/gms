@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use gms_store::accounts::{
-    AccountError, Role, can_read, create_user, set_grant, set_role, setup_admin,
+use gms_store::{
+    accounts::{
+        AccountError, Role, can_read, create_pending_user, create_user, grants, set_grant,
+        set_role, setup_admin,
+    },
+    activation,
+    sessions::{self, Device, SessionError},
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -88,6 +93,86 @@ async fn library(pool: &PgPool, kind: &str) -> Uuid {
         .unwrap()
 }
 
+// #45 and #102. A pending account can receive an activation link, but it
+// has neither a credential nor any library access at creation time.
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn pending_user_can_log_in_only_after_activation_and_starts_without_grants(pool: PgPool) {
+    let admin = setup_admin(&pool, "Robin", "first password".into())
+        .await
+        .unwrap();
+    let movies = library(&pool, "movies").await;
+    let user = create_pending_user(&pool, admin, "  Alex  ").await.unwrap();
+    let stored: (String, Role, bool, bool) = sqlx::query_as(
+        "SELECT username, role, enabled, EXISTS(SELECT FROM credentials WHERE user_id=u.id)
+         FROM users u WHERE id=$1",
+    )
+    .bind(user)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, ("Alex".into(), Role::User, true, false));
+    assert!(grants(&pool, user).await.unwrap().is_empty());
+    assert!(!can_read(&pool, user, movies).await.unwrap());
+
+    let token = activation::issue(&pool, admin, user).await.unwrap();
+    let login = |password: &str| {
+        sessions::authenticate(
+            &pool,
+            "alex",
+            password.into(),
+            Device {
+                id: "tablet",
+                name: "Screen",
+            },
+        )
+    };
+    for password in ["", "chosen"] {
+        assert!(matches!(
+            login(password).await,
+            Err(SessionError::Unauthorized)
+        ));
+    }
+    activation::redeem(&pool, &token, "chosen".into())
+        .await
+        .unwrap();
+    let session = login("chosen").await.unwrap().session;
+    assert_eq!(session.user_id, user);
+    assert_eq!(session.role, Role::User);
+    assert!(!can_read(&pool, user, movies).await.unwrap());
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn pending_names_follow_the_same_rules_without_relaxing_password_creation(pool: PgPool) {
+    let admin = setup_admin(&pool, "Robin", "first password".into())
+        .await
+        .unwrap();
+    assert!(matches!(
+        create_pending_user(&pool, admin, " ROBIN ").await,
+        Err(AccountError::Duplicate)
+    ));
+    for name in ["  ", "null\0byte", &"ä".repeat(129)] {
+        assert!(matches!(
+            create_pending_user(&pool, admin, name).await,
+            Err(AccountError::Invalid)
+        ));
+    }
+    assert!(matches!(
+        create_user(&pool, admin, "Straße", String::new()).await,
+        Err(AccountError::Invalid)
+    ));
+    create_pending_user(&pool, admin, "Straße").await.unwrap();
+    assert!(matches!(
+        create_pending_user(&pool, admin, "STRASSE").await,
+        Err(AccountError::Duplicate)
+    ));
+    assert!(matches!(
+        create_user(&pool, admin, " STRASSE ", "chosen".into()).await,
+        Err(AccountError::Duplicate)
+    ));
+}
+
 #[sqlx::test]
 #[ignore = "requires a disposable PostgreSQL cluster"]
 async fn grants_are_per_account_and_per_library(pool: PgPool) {
@@ -139,6 +224,11 @@ async fn users_cannot_promote_themselves_or_grant_access(pool: PgPool) {
         create_user(&pool, user, "Sam", "pw".into()).await,
         Err(AccountError::Forbidden)
     ));
+    assert!(matches!(
+        create_pending_user(&pool, user, "Sam").await,
+        Err(AccountError::Forbidden)
+    ));
+    create_pending_user(&pool, admin, "Sam").await.unwrap();
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT role FROM users WHERE id=$1")
             .bind(user)
@@ -149,6 +239,15 @@ async fn users_cannot_promote_themselves_or_grant_access(pool: PgPool) {
     );
     assert!(can_read(&pool, user, films).await.unwrap());
     assert!(!can_read(&pool, user, shows).await.unwrap());
+    sqlx::query("UPDATE users SET enabled=false WHERE id=$1")
+        .bind(admin)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        create_pending_user(&pool, admin, "Taylor").await,
+        Err(AccountError::Forbidden)
+    ));
 }
 
 #[sqlx::test]

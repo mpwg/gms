@@ -71,3 +71,20 @@ sessions directly. The HTTP device management routes are tracked in
 [#91](https://github.com/mpwg/gms/issues/91). Natural expiry
 on the upstream server has not been observed. This record does not count
 as an automated replay of every response field.
+
+## User creation
+
+On the disposable Jellyfin 12.4.0 instance, an administrator sent
+`POST /Users/New` with a name alone. It returned 200 with an ordinary
+user ID, server ID, configuration and policy, without activity times.
+Repeating that name returned 400 as plain text. A missing name returned
+400 with JSON validation details. A regular user received an empty 403
+and anonymous access returned an empty 401.
+
+The [GMS tests](../../apps/gms-server/tests/new_user.rs) check these
+outcomes. New GMS users start with no library grants. For an omitted
+password, GMS reports no credential and requires activation. The
+reference returned true for `EnableAllFolders`, `HasPassword` and
+`HasConfiguredPassword` in the same response. The
+[one-time link and QR flow](../../docs/development.md#account-activation)
+is specific to GMS.
