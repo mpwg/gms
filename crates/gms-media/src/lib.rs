@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+pub mod audio;
 pub mod mkv;
 pub mod mp4;
 pub mod remux;

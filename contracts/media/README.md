@@ -2,6 +2,9 @@
 
 # Media profile comparisons
 
+For channel mapping and sample rate conversion see the
+[PCM reference cases](audio.md).
+
 ## Container inspection
 
 The [media crate](../../crates/gms-media/src/lib.rs) reads MP4 and MKV
