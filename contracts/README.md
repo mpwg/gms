@@ -33,6 +33,7 @@ tracks ownership. Compatibility requires observed behaviour on both servers.
 3. Pass the previous JSON file as a third argument to `inventory`. The output
    lists added and removed operations and changed fields under `changes`. Local
    schema references are followed. External references are never fetched.
-4. Compare permissions, status, headers, payloads and state changes against the
-   unmodified server. Track WebSocket events, HLS segments, stream URLs and older
-   client routes separately. Publish only sanitised synthetic fixtures.
+4. [Compare recorded scenarios](scenarios/README.md) for permissions, status,
+   headers, payloads and state changes against the unmodified server. Track
+   WebSocket events, HLS segments, stream URLs and older client routes
+   separately. Publish only sanitised synthetic fixtures.

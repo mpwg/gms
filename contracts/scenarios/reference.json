@@ -1,0 +1,67 @@
+{
+  "source": "synthetic",
+  "version": "1.0.0",
+  "steps": [
+    {
+      "name": "login-all", "transport": "http", "method": "POST", "path": "/Users/AuthenticateByName",
+      "status": 200, "headers": {"Content-Type": "application/json"},
+      "body": {"User": {"Id": "a", "Name": "All"}}, "state": {},
+      "ids": {"/body/User/Id": "user"}
+    },
+    {
+      "name": "profile-all", "transport": "http", "method": "GET", "path": "/Users/Me",
+      "status": 200, "headers": {"Content-Type": "application/json"},
+      "body": {"Id": "a", "Name": "All"}, "state": {},
+      "ids": {"/body/Id": "user"}
+    },
+    {
+      "name": "list-all", "transport": "http", "method": "GET", "path": "/Items",
+      "status": 200, "headers": {"Content-Type": "application/json"},
+      "body": {"Items": [{"Id": "a", "Name": "Amber", "Type": "Movie"}, {"Id": "b", "Name": "Blue", "Type": "Series"}]},
+      "state": {}, "ids": {"/body/Items/0/Id": "item", "/body/Items/1/Id": "item"}
+    },
+    {
+      "name": "movie", "transport": "http", "method": "GET", "path": "/Items/{itemId}",
+      "status": 200, "headers": {"Content-Type": "application/json"},
+      "body": {"Id": "a", "DateCreated": "2025-01-01T10:00:00Z", "UserData": {"IsFavorite": false, "PlaybackPositionTicks": 20000000}},
+      "state": {}, "ids": {"/body/Id": "item"}, "times": ["/body/DateCreated"]
+    },
+    {
+      "name": "favorite", "transport": "http", "method": "POST", "path": "/UserFavoriteItems/{itemId}",
+      "status": 200, "headers": {"Content-Type": "application/json"},
+      "body": {"IsFavorite": true}, "state": {"Id": "a", "UserData": {"IsFavorite": true}},
+      "ids": {"/state/Id": "item"}
+    },
+    {
+      "name": "login-movies", "transport": "http", "method": "POST", "path": "/Users/AuthenticateByName",
+      "status": 200, "headers": {"Content-Type": "application/json"},
+      "body": {"User": {"Id": "b", "Name": "Movies"}}, "state": {},
+      "ids": {"/body/User/Id": "user"}
+    },
+    {
+      "name": "list-movies", "transport": "http", "method": "GET", "path": "/Items",
+      "status": 200, "headers": {"Content-Type": "application/json"},
+      "body": {"Items": [{"Id": "a", "Name": "Amber", "Type": "Movie", "UserData": {"IsFavorite": false}}]},
+      "state": {}, "ids": {"/body/Items/0/Id": "item"}
+    },
+    {
+      "name": "denied-series", "transport": "http", "method": "GET", "path": "/Items/{itemId}",
+      "status": 403, "headers": {}, "body": null, "state": {}
+    },
+    {
+      "name": "socket", "transport": "websocket", "method": "GET", "path": "/socket",
+      "status": 101, "headers": {"Upgrade": "websocket"},
+      "body": [{"MessageType": "KeepAlive"}], "state": {}
+    },
+    {
+      "name": "stream", "transport": "streaming", "method": "GET", "path": "/fixture/stream/{itemId}",
+      "status": 206, "headers": {"Content-Range": "bytes 0-3/8", "Content-Length": "4"},
+      "body": [1, 2, 3, 4], "state": {}
+    },
+    {
+      "name": "playlist", "transport": "hls", "method": "GET", "path": "/fixture/{itemId}/index.m3u8",
+      "status": 200, "headers": {"Content-Type": "application/vnd.apple.mpegurl"},
+      "body": "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n0.ts\n#EXT-X-ENDLIST\n", "state": {}
+    }
+  ]
+}
