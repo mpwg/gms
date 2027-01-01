@@ -6,6 +6,7 @@ use std::time::Duration;
 
 pub mod mkv;
 pub mod mp4;
+pub mod remux;
 pub mod subtitle;
 
 #[derive(Debug, Default, PartialEq, Eq)]

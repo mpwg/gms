@@ -4,6 +4,7 @@
 
 mod ebml;
 mod index;
+pub(crate) mod remux;
 pub mod subtitles;
 
 use std::io::{self, Read, Seek, SeekFrom};

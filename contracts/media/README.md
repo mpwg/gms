@@ -21,6 +21,54 @@ Run `cargo test --locked -p gms-media` for the Rust-generated examples.
 These are container observations. Verifying payloads, pixel output and
 playback requires independent measurements.
 
+## Selected-track remux
+
+The [remux API](../../crates/gms-media/src/remux.rs) converts a narrow
+Matroska profile into a fragmented MP4 initialization section and
+independently addressable fragments. Use Matroska track numbers and a
+start time in nanoseconds. This is a library operation. It does not
+decode media or expose an HLS endpoint.
+
+```sh
+cargo test --locked -p gms-media remux
+cargo test --locked -p xtask --test remux_fixture --test remux
+cargo run --locked -p xtask --bin remux_fixture -- target/pulses.mkv
+```
+
+The [source fixture](../../xtask/src/bin/remux_fixture.rs) has eight
+one-second IDR frames and two mono AAC-LC tracks at 32 kHz. A spectral
+pulse on line 7 identifies track 2 at zero. Track 3 starts one second
+later with a pulse on line 15. Only complete 32 ms audio packets fit,
+so the second track ends at 7.976 s. The command requires a new file.
+
+The [comparison](../../xtask/tests/remux.rs) strips the Matroska
+`SimpleBlock` headers and independently resolves MP4 sample offsets
+and sizes from `moof` and `trun`. The four-byte AVC lengths and raw AAC
+access units stay intact. The test compares every timestamp and packet,
+including all 218 packets of track 3, then checks the other selection.
+The MP4 clocks are 90 kHz for video and the sample rate for audio.
+The first video sample in each fragment is a sync frame. Sequential
+fragments partition packets by start time. A new seek includes the
+packet spanning the chosen sync frame with its original timestamp.
+For a four-second seek that packet starts at 3.976 s.
+
+The reader accepts finite, unlaced, constant-duration blocks. This
+profile requires AVC Baseline with one IDR or P slice per picture, no
+reordering and four-byte lengths. AAC-LC requires one or two channels,
+1024 samples per packet and exact, consecutive nanosecond timestamps.
+Display transformations, codec delay and incompatible selected tracks
+fail before initialization. Codec headers and framing checks do not
+establish decodability. The reader limits inspection to 16 MiB and
+262,144 elements. Each compressed sample is at most 16 MiB and each
+complete fragment including headers is at most 64 MiB.
+
+References include [Matroska](https://www.rfc-editor.org/rfc/rfc9559.html),
+[codec mappings](https://www.matroska.org/technical/codec_specs.html),
+[H.264](https://www.itu.int/rec/T-REC-H.264-202408-I/en),
+[AAC](https://www.iso.org/standard/76383.html),
+[fragmented MP4](https://www.rfc-editor.org/rfc/rfc8216.html#section-3.3)
+and the [ISO BMFF byte stream format](https://www.w3.org/TR/mse-byte-stream-format-isobmff/).
+
 ## Running the comparison
 
 `profiles` compares a Rust module's observations with independent reference
