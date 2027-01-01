@@ -8,6 +8,7 @@ pub mod activation;
 pub mod browse;
 pub mod catalog;
 pub mod library_scan;
+pub mod managed;
 pub mod next_up;
 pub mod policy;
 pub mod posters;

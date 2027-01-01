@@ -24,9 +24,46 @@ file with `hasFile: false` or a zero file ID. A valid subset can omit
 whole items without leaving dangling references. Never infer removal
 from an omitted row or from failure to fetch the next response.
 
-These tests do not exercise a live connection. The built-in Jellyfin
-connection tests, notifications and full refreshes still need separate
-verification in both applications.
+## Import into PostgreSQL
+
+An administrator registers a service instance against one library and
+explicitly maps each remote directory to a registered local root.
+Overlapping mappings are rejected. The [store](../crates/gms-store/src/managed.rs)
+applies the parsed response in one transaction. Each remote ID is scoped
+to the instance and object type. A file without an exact match in a
+completed scan stays unresolved. Repeating a notification preserves item,
+edition and file IDs. A season is identified by its series and number.
+
+Run the [Radarr](../crates/gms-store/tests/managed.rs) and
+[Sonarr](../crates/gms-store/tests/managed_shows.rs) tests against a
+disposable PostgreSQL 19 cluster with `cargo test --locked -p gms-store
+--test managed --test managed_shows -- --ignored`. They exercise imports
+from synthetic response bodies. Automatic refresh, replacement and
+withdrawal of an earlier assignment need separate verification.
+
+## Built-in Jellyfin connection
+
+Use the [reference setup](reference/README.md) with a separate Compose
+project name and [the optional overlay](reference/arr.yaml). The overlay
+adds unmodified LinuxServer.io packages for the two pinned releases and
+keeps their data in disposable volumes on the internal reference network.
+Use a private test key per application. Retrieve the built-in
+`MediaBrowser` entry from `GET /api/v3/notification/schema` and set
+the host, port and API key in its fields. Enable library updates.
+
+On Linux arm64, both versions reported by `GET /api/v3/system/status`
+matched the table. Against Jellyfin 12.4.0, sending that entry to
+`POST /api/v3/notification/test?forceTest=true` produced 204 in Radarr
+and 200 with an empty JSON array in Sonarr. Both returned 400 with a
+validation error for `ApiKey` when supplied with an unrelated test key.
+
+A separate disposable HTTP listener recorded the route and header names
+using dummy keys. Each application sent `GET /System/Configuration` with
+the MediaBrowser token in `Authorization` and a second
+`X-MediaBrowser-Token` header. Neither sent a query key. A 404 response
+failed both tests. Returning 200 and `{}` passed both. This identifies
+the initial probe only. A successful connection test does not demonstrate
+an import notification or a full refresh.
 
 ## Files outside the managed catalog
 

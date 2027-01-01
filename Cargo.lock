@@ -521,6 +521,7 @@ dependencies = [
 name = "gms-store"
 version = "0.1.0"
 dependencies = [
+ "gms-arr",
  "gms-auth",
  "gms-files",
  "gms-media",
