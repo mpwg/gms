@@ -9,7 +9,10 @@ use std::fs;
 use gms_store::{
     catalog::{self, ExternalId, ItemKind},
     managed::{self, Error, Service},
-    managed_lookup::{Episode, Hit, episodes, lookup, scope},
+    managed_lookup::{
+        Episode, Hit, episodes, lookup, scope, series_subtitle_sources, subtitle_sources,
+        subtitle_targets,
+    },
     scan::scan_root,
 };
 use sqlx::PgPool;
@@ -204,6 +207,327 @@ async fn wave(pool: &PgPool, lib: &Library, instance: Uuid) -> Uuid {
         .find(|row| row.provider == Some(999))
         .unwrap()
         .id
+}
+
+// #53. Bazarr 1.6.3 posts the title directory returned by Items as the
+// modified path to Jellyfin 12.4.0 Library/Media/Updated.
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn subtitle_targets_match_exact_active_title_directories_in_one_batch(pool: PgPool) {
+    let lib = setup(&pool, Service::Radarr).await;
+    managed::radarr(&pool, lib.actor, lib.instance, MOVIES, FILES)
+        .await
+        .unwrap();
+    let films = lookup(&pool, lib.actor, lib.instance, ItemKind::Movie, &[])
+        .await
+        .unwrap();
+    let amber = ("/media/Amber".to_owned(), films[0].id);
+    let blue = ("/media/Blue".to_owned(), films[1].id);
+    let find = async |paths: &[String]| {
+        let mut rows = subtitle_targets(&pool, lib.actor, lib.instance, paths)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.path, t.item))
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    };
+    let batch = [blue.0.clone(), amber.0.clone(), blue.0.clone()];
+    assert_eq!(find(&batch).await, [amber.clone(), blue.clone()]);
+    assert!(find(&[]).await.is_empty());
+    let aliases = [
+        "/media/Blu",
+        "/media/blue",
+        "/media/Blue/",
+        "/media//Blue",
+        "/media/Blue/Clip.mkv",
+        "/media/Amber/../Blue",
+        "/media/%",
+        "/media/Bl_e",
+    ];
+    assert!(find(&aliases.map(str::to_owned)).await.is_empty());
+    assert!(
+        series_subtitle_sources(&pool, lib.actor, lib.instance, blue.1, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let absent = br#"[{"id":1,"title":"Blue","path":"/media/Blue","hasFile":false}]"#;
+    managed::radarr(&pool, lib.actor, lib.instance, absent, b"[]")
+        .await
+        .unwrap();
+    assert_eq!(find(&batch).await, [amber]);
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn subtitle_targets_return_every_active_id_for_an_ambiguous_path(pool: PgPool) {
+    let lib = setup(&pool, Service::Radarr).await;
+    fs::write(lib.dir.path().join("Blue/Second.mkv"), MKV).unwrap();
+    scan_root(&pool, lib.actor, lib.root).await.unwrap();
+    let films = br#"[
+        {"id":1,"title":"One","path":"/media/Blue","movieFile":{"id":81,"relativePath":"Clip.mkv"}},
+        {"id":2,"title":"Two","path":"/media/Blue","movieFile":{"id":82,"relativePath":"Second.mkv"}}
+    ]"#;
+    let report = managed::radarr(&pool, lib.actor, lib.instance, films, b"[]")
+        .await
+        .unwrap();
+    assert_eq!(report.linked, 2);
+    let paths = ["/media/Blue".to_owned()];
+    let rows = subtitle_targets(&pool, lib.actor, lib.instance, &paths)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|t| t.path == paths[0]));
+    assert_ne!(rows[0].item, rows[1].item);
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn series_subtitle_sources_only_refresh_the_matched_series_and_instance(pool: PgPool) {
+    let lib = setup(&pool, Service::Sonarr).await;
+    fs::write(lib.dir.path().join("Blue/Next.mkv"), MKV).unwrap();
+    scan_root(&pool, lib.actor, lib.root).await.unwrap();
+    let show = wave(&pool, &lib, lib.instance).await;
+    let next = br#"[{"id":24,"seriesId":7,"seasonNumber":2,"episodeNumber":1,"title":"Next","episodeFileId":83}]"#;
+    let file = br#"[{"id":83,"seriesId":7,"relativePath":"Next.mkv"}]"#;
+    managed::sonarr(&pool, lib.actor, lib.instance, SHOWS, next, file)
+        .await
+        .unwrap();
+    let rows = episodes(&pool, lib.actor, lib.instance, show)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    let other = managed::register(&pool, lib.actor, lib.library, Service::Sonarr)
+        .await
+        .unwrap();
+    managed::map_root(&pool, lib.actor, other, "/media", lib.root)
+        .await
+        .unwrap();
+    let foreign = wave(&pool, &lib, other).await;
+    let page = async |id, after| {
+        series_subtitle_sources(&pool, lib.actor, lib.instance, id, after)
+            .await
+            .unwrap()
+    };
+    let all = page(show, None).await;
+    assert_eq!(all.len(), 2);
+    for item in [rows[0].id.min(rows[1].id), rows[2].id] {
+        assert!(all.iter().any(|source| source.item == item));
+    }
+    let remaining = page(show, Some(all[0].file)).await;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].file, all[1].file);
+    assert!(page(show, Some(all[1].file)).await.is_empty());
+    let targets = subtitle_targets(&pool, lib.actor, lib.instance, &["/media/Blue".into()])
+        .await
+        .unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].item, show);
+    for wrong in [lib.library, foreign, rows[0].id, Uuid::nil()] {
+        assert!(page(wrong, None).await.is_empty());
+    }
+    assert!(
+        subtitle_sources(&pool, lib.actor, lib.instance, show, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// #53. Jellyfin 12.4.0 RefreshItem targets an item or library directly.
+// The unit of work is one file even when Sonarr links multiple episodes.
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn subtitle_sources_keep_exact_episode_targets_but_batch_each_file_once(pool: PgPool) {
+    let lib = setup(&pool, Service::Sonarr).await;
+    let show = wave(&pool, &lib, lib.instance).await;
+    let rows = episodes(&pool, lib.actor, lib.instance, show)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    let file: Uuid =
+        sqlx::query_scalar("SELECT id FROM media_files WHERE relative_path='Blue/Clip.mkv'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let other = managed::register(&pool, lib.actor, lib.library, Service::Sonarr)
+        .await
+        .unwrap();
+    managed::map_root(&pool, lib.actor, other, "/media", lib.root)
+        .await
+        .unwrap();
+    wave(&pool, &lib, other).await;
+    let find = async |instance, target| {
+        subtitle_sources(&pool, lib.actor, instance, target, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.item, s.file))
+            .collect::<Vec<_>>()
+    };
+    for row in &rows {
+        assert_eq!(find(lib.instance, row.id).await, [(row.id, file)]);
+        assert!(find(other, row.id).await.is_empty());
+    }
+    assert!(find(lib.instance, show).await.is_empty());
+    assert!(find(lib.instance, Uuid::nil()).await.is_empty());
+    let all = find(lib.instance, lib.library).await;
+    assert_eq!(all.len(), 2);
+    assert!(all.contains(&(rows[0].id.min(rows[1].id), file)));
+    assert!(all[0].1 < all[1].1);
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn subtitle_sources_page_by_file_without_repeating_the_cursor(pool: PgPool) {
+    let lib = setup(&pool, Service::Radarr).await;
+    let mut movies = Vec::new();
+    for id in 1..=129 {
+        let folder = lib.dir.path().join(id.to_string());
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("Clip.mkv"), MKV).unwrap();
+        movies.push(format!(
+            r#"{{"id":{id},"title":"Film {id}","path":"/media/{id}","movieFile":{{"id":{id},"relativePath":"Clip.mkv"}}}}"#
+        ));
+    }
+    scan_root(&pool, lib.actor, lib.root).await.unwrap();
+    let snapshot = format!("[{}]", movies.join(","));
+    let report = managed::radarr(&pool, lib.actor, lib.instance, snapshot.as_bytes(), b"[]")
+        .await
+        .unwrap();
+    assert_eq!(report.linked, 129);
+    let page = async |after| {
+        subtitle_sources(&pool, lib.actor, lib.instance, lib.library, after)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.file)
+            .collect::<Vec<_>>()
+    };
+    let first = page(None).await;
+    assert_eq!(first.len(), 128);
+    assert!(first.windows(2).all(|pair| pair[0] < pair[1]));
+    let last = page(first.last().copied()).await;
+    assert_eq!(last.len(), 1);
+    assert!(last[0] > first[127]);
+    assert!(page(Some(last[0])).await.is_empty());
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn subtitle_sources_require_a_live_admin(pool: PgPool) {
+    let lib = setup(&pool, Service::Radarr).await;
+    for (enabled, role) in [(true, "user"), (false, "admin")] {
+        sqlx::query("UPDATE users SET enabled=$1,role=$2 WHERE id=$3")
+            .bind(enabled)
+            .bind(role)
+            .bind(lib.actor)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            subtitle_sources(&pool, lib.actor, lib.instance, lib.library, None)
+                .await
+                .unwrap_err(),
+            Error::Forbidden
+        );
+        assert_eq!(
+            series_subtitle_sources(&pool, lib.actor, lib.instance, lib.library, None)
+                .await
+                .unwrap_err(),
+            Error::Forbidden
+        );
+        assert_eq!(
+            subtitle_targets(&pool, lib.actor, lib.instance, &[])
+                .await
+                .unwrap_err(),
+            Error::Forbidden
+        );
+    }
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn subtitle_sources_reject_withdrawn_or_retired_links_despite_a_manual_cut(pool: PgPool) {
+    let lib = setup(&pool, Service::Radarr).await;
+    managed::radarr(&pool, lib.actor, lib.instance, MOVIES, FILES)
+        .await
+        .unwrap();
+    let movie = lookup(&pool, lib.actor, lib.instance, ItemKind::Movie, &[2001])
+        .await
+        .unwrap()[0]
+        .id;
+    let mut db = pool.acquire().await.unwrap();
+    let file = catalog::choices(&mut db, lib.library, movie).await.unwrap()[0].file_id;
+    let manual = catalog::edition(&mut db, movie, "Manual").await.unwrap();
+    catalog::link_file(&mut db, manual, file).await.unwrap();
+    drop(db);
+    let find = async || {
+        subtitle_sources(&pool, lib.actor, lib.instance, movie, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.item, s.file))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(find().await, [(movie, file)]);
+    sqlx::query("UPDATE edition_files SET retired=true WHERE file_id=$1 AND edition_id<>$2")
+        .bind(file)
+        .bind(manual)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(find().await.is_empty());
+    sqlx::query("UPDATE edition_files SET retired=false WHERE file_id=$1")
+        .bind(file)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(find().await, [(movie, file)]);
+    let absent = br#"[{"id":1,"title":"Blue","path":"/media/Blue","hasFile":false}]"#;
+    managed::radarr(&pool, lib.actor, lib.instance, absent, b"[]")
+        .await
+        .unwrap();
+    assert!(find().await.is_empty());
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn subtitle_sources_require_current_mapping_path_and_file_identity(pool: PgPool) {
+    let lib = setup(&pool, Service::Radarr).await;
+    managed::radarr(&pool, lib.actor, lib.instance, MOVIES, FILES)
+        .await
+        .unwrap();
+    let all = async || {
+        subtitle_sources(&pool, lib.actor, lib.instance, lib.library, None)
+            .await
+            .unwrap()
+    };
+    assert_eq!(all().await.len(), 2);
+    sqlx::query("UPDATE managed_roots SET remote='/elsewhere'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(all().await.is_empty());
+    sqlx::query("UPDATE managed_roots SET remote='/media'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE managed_titles SET path='/media/Blu' WHERE path='/media/Blue'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(all().await.len(), 1);
+    for change in [
+        "UPDATE media_files SET available=false",
+        "UPDATE media_files SET available=true,needs_review=true",
+        "UPDATE media_files SET needs_review=false,fs_device=NULL,fs_inode=NULL,byte_length=NULL,modified_ns=NULL",
+    ] {
+        sqlx::query(change).execute(&pool).await.unwrap();
+        assert!(all().await.is_empty(), "{change}");
+    }
 }
 
 #[sqlx::test]

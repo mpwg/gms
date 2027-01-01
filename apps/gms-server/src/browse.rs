@@ -42,7 +42,13 @@ pub fn routes(pool: &PgPool) -> Router<PgPool> {
         )
         .route("/Search/Hints", get(hints))
         .route("/Shows/{seriesId}/Seasons", get(seasons))
-        .route("/Shows/{seriesId}/Episodes", get(episodes))
+        .route(
+            "/Shows/{seriesId}/Episodes",
+            get(episodes).layer(axum::middleware::from_fn_with_state(
+                pool.clone(),
+                crate::managers::episode_lookup,
+            )),
+        )
         .route("/Shows/Upcoming", get(upcoming))
         .merge(crate::posters::routes())
         .merge(crate::next_up::routes())

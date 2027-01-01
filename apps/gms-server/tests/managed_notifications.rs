@@ -368,3 +368,125 @@ async fn subtitle_client_sees_only_configured_movie_and_show_libraries(pool: PgP
         assert!(Managers::start(&pool, &config).is_err());
     }
 }
+
+// Bazarr 1.6.3 shares one credential across movie and series lookups.
+// Losing one operator must withdraw only that operator's libraries.
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn bazarr_shared_key_keeps_only_enabled_operators(pool: PgPool) {
+    let app = gms_server::router(pool.clone()).await.unwrap();
+    let channel = async |kind: &str, service| {
+        let actor: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,role,enabled) VALUES ($1,'admin',true) RETURNING id",
+        )
+        .bind(kind)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let library =
+            sqlx::query_scalar("INSERT INTO libraries(name,kind) VALUES ($1,$1) RETURNING id")
+                .bind(kind)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let instance = managed::register(&pool, actor, library, service)
+            .await
+            .unwrap();
+        (actor, library, instance)
+    };
+    let (radarr, movies, films) = channel("movies", Service::Radarr).await;
+    let (sonarr, shows, tv) = channel("shows", Service::Sonarr).await;
+    let dir = tempfile::tempdir().unwrap();
+    let media = dir.path().join("media");
+    fs::create_dir_all(media.join("Blue")).unwrap();
+    fs::write(media.join("Blue/First.mkv"), MKV).unwrap();
+    let root = catalog::register_root(
+        &mut pool.acquire().await.unwrap(),
+        shows,
+        media.canonicalize().unwrap().to_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    gms_store::scan::scan_root(&pool, sonarr, root)
+        .await
+        .unwrap();
+    managed::map_root(&pool, sonarr, tv, "/media", root)
+        .await
+        .unwrap();
+    managed::sonarr(
+        &pool, sonarr, tv,
+        br#"[{"id":1,"title":"Blue","year":2025,"path":"/media/Blue","tvdbId":321}]"#,
+        br#"[{"id":1,"seriesId":1,"title":"First","seasonNumber":1,"episodeNumber":1,"episodeFileId":1}]"#,
+        br#"[{"id":1,"seriesId":1,"relativePath":"First.mkv"}]"#,
+    )
+    .await
+    .unwrap();
+
+    let master = Arc::new(MasterKey::new([67; 32]));
+    for label in ["Movies", "Shows", "Bazarr"] {
+        api_keys::create(&pool, sonarr, &master, label)
+            .await
+            .unwrap();
+    }
+    let keys = api_keys::list(&pool, sonarr, &master).await.unwrap();
+    let key = dir.path().join("remote.key");
+    fs::write(&key, "test-service").unwrap();
+    let row = |operator, instance, key_id| {
+        json!({
+            "operator":operator, "instance":instance, "keyId":key_id,
+            "origin":"http://127.0.0.1:1", "apiKeyFile":key, "subtitleKeyIds":[keys[2].id]
+        })
+    };
+    let config = dir.path().join("managers.json");
+    fs::write(
+        &config,
+        json!([row(radarr, films, keys[0].id), row(sonarr, tv, keys[1].id)]).to_string(),
+    )
+    .unwrap();
+    let app = app
+        .layer(Extension(master))
+        .layer(Extension(Managers::start(&pool, &config).unwrap()));
+    let get = async |route: &str| call(&app, &keys[2].token, route, None).await;
+    let disable = async |actor: Uuid| {
+        sqlx::query("UPDATE users SET enabled=false WHERE id=$1")
+            .bind(actor)
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    let folders = "/Library/VirtualFolders";
+    let series = format!(
+        "/Items?ParentId={}&Recursive=true&IncludeItemTypes=Series&Fields=Path,ProviderIds&Years=2025",
+        shows.simple()
+    );
+    let movie = format!("{QUERY}&ParentId={}", movies.simple());
+    assert_eq!(get(&movie).await.0, 200);
+    let (status, body) = get(&series).await;
+    assert_eq!(status, 200);
+    let expected: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(expected["TotalRecordCount"], 1);
+    assert_eq!(expected["Items"][0]["ProviderIds"]["Tvdb"], "321");
+
+    disable(radarr).await;
+    let (folder_status, list) = get(folders).await;
+    let (series_status, page) = get(&series).await;
+    assert_eq!(
+        (folder_status, series_status),
+        (StatusCode::OK, StatusCode::OK)
+    );
+    let allowed: Vec<Value> = serde_json::from_slice(&list).unwrap();
+    assert_eq!(allowed.len(), 1);
+    assert_eq!(allowed[0]["ItemId"], shows.simple().to_string());
+    assert_eq!(serde_json::from_slice::<Value>(&page).unwrap(), expected);
+    assert_eq!(get(&movie).await.0, 403);
+
+    disable(sonarr).await;
+    for route in [folders, &series, &movie] {
+        let (status, body) = get(route).await;
+        assert_eq!(status, 403, "GET {route}");
+        assert!(body.is_empty());
+    }
+}
+
+#[path = "managed_notifications/subtitles.rs"]
+mod subtitles;

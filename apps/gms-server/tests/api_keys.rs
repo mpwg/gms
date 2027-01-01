@@ -294,3 +294,33 @@ async fn missing_or_blank_app_requires_auth_and_does_not_create_a_key(pool: PgPo
     let list = request(&app, Method::GET, KEYS, Some(&admin), StatusCode::OK).await;
     assert_eq!(list["TotalRecordCount"], 0);
 }
+
+// Jellyfin 12.4.0, initialized server. A second administrator is still
+// elevated. A regular authenticated account gets 403, even with a grant.
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn virtual_folders_are_administrative_for_user_sessions(pool: PgPool) {
+    let app = gms_server::router(pool.clone()).await.unwrap();
+    let (admin, user) = admin_and_user(&pool).await;
+    let library: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO libraries(name,kind) VALUES ('Films','movies') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let id = async |name: &str| {
+        sqlx::query_scalar::<_, uuid::Uuid>("SELECT id FROM users WHERE username=$1")
+            .bind(name)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    accounts::set_grant(&pool, id("Robin").await, id("Alex").await, library, true)
+        .await
+        .unwrap();
+    let path = "/Library/VirtualFolders";
+    request(&app, Method::GET, path, Some(&user), StatusCode::FORBIDDEN).await;
+    let result = request(&app, Method::GET, path, Some(&admin), StatusCode::OK).await;
+    assert_eq!(result[0]["ItemId"], library.simple().to_string());
+    assert_eq!(result[0]["Locations"], json!([]));
+}

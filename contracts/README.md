@@ -27,6 +27,8 @@ The [isolated reference](reference/README.md) includes setup instructions,
 generated test media and a sanitized recording of two accounts.
 The [coverage report](coverage.md) distinguishes partial scenario evidence
 from differences and untested operations, including methods on the same path.
+The [Bazarr observations](bazarr.md) cover subtitle notifications through
+the built-in Jellyfin connection.
 
 ## Compare versions
 

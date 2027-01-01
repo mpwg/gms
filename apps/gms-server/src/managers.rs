@@ -34,6 +34,8 @@ use zeroize::Zeroizing;
 
 use crate::{ApiResult, admin, authorization, manager_client, sessions};
 
+mod subtitles;
+
 const INVALID: &str = "GMS_MANAGERS_FILE contains an invalid mapping or unreadable service key";
 const REFRESH: Duration = Duration::from_secs(15 * 60);
 
@@ -58,6 +60,7 @@ struct Channel {
     instance: Uuid,
     operator: Uuid,
     subtitle_keys: HashSet<i64>,
+    subtitle_refresh: mpsc::Sender<Vec<subtitles::Target>>,
     sender: mpsc::Sender<()>,
 }
 
@@ -117,12 +120,22 @@ impl Managers {
         let mut channels = HashMap::new();
         for (id, job) in jobs {
             let (sender, receiver) = mpsc::channel(1);
+            let (subtitle_refresh, requests) = mpsc::channel(16);
+            if !job.settings.subtitle_key_ids.is_empty() {
+                tokio::spawn(subtitles::run(
+                    pool.clone(),
+                    job.settings.operator,
+                    job.settings.instance,
+                    requests,
+                ));
+            }
             channels.insert(
                 id,
                 Channel {
                     operator: job.settings.operator,
                     instance: job.settings.instance,
                     subtitle_keys: job.settings.subtitle_key_ids.iter().copied().collect(),
+                    subtitle_refresh,
                     sender,
                 },
             );
@@ -135,10 +148,24 @@ impl Managers {
         self.0.get(&id).ok_or(StatusCode::FORBIDDEN)
     }
 
-    fn subtitle_channels(&self, id: i64) -> impl Iterator<Item = &Channel> {
-        self.0
-            .values()
-            .filter(move |ch| ch.subtitle_keys.contains(&id))
+    async fn subtitle_grants(
+        &self,
+        pool: &PgPool,
+        id: i64,
+    ) -> ApiResult<Vec<(&Channel, managed_lookup::Scope)>> {
+        let mut grants = Vec::new();
+        for channel in self.0.values().filter(|ch| ch.subtitle_keys.contains(&id)) {
+            match managed_lookup::scope(pool, channel.operator, channel.instance).await {
+                Ok(scope) => grants.push((channel, scope)),
+                Err(managed::Error::Forbidden | managed::Error::Invalid) => continue,
+                Err(error) => return Err(lookup_error(error)),
+            }
+        }
+        if grants.is_empty() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        grants.sort_unstable_by_key(|(channel, _)| channel.instance);
+        Ok(grants)
     }
 }
 
@@ -190,6 +217,7 @@ pub(super) fn routes() -> Router<PgPool> {
         )
         .route("/Library/Media/Updated", post(update))
         .route("/Library/Refresh", post(refresh))
+        .route("/Items/{itemId}/Refresh", post(subtitles::refresh))
 }
 
 type Master = Option<Extension<Arc<MasterKey>>>;
@@ -204,21 +232,18 @@ async fn folders(
     let mut allowed = BTreeMap::new();
     if let Some(id) = key_id(&pool, master.as_ref().map(|m| m.0.as_ref()), &headers).await? {
         let registry = registry.ok_or(StatusCode::FORBIDDEN)?;
-        for channel in registry.subtitle_channels(id) {
-            let scope = managed_lookup::scope(&pool, channel.operator, channel.instance)
-                .await
-                .map_err(lookup_error)?;
+        for (_, scope) in registry.subtitle_grants(&pool, id).await? {
             let kind = match scope.service {
                 managed::Service::Radarr => "movies",
                 managed::Service::Sonarr => "tvshows",
             };
             allowed.insert(scope.library, (scope.name, kind));
         }
-        if allowed.is_empty() {
-            return Err(StatusCode::FORBIDDEN);
-        }
     } else {
         let session = sessions::current(&pool, &headers).await?;
+        if session.role != gms_store::accounts::Role::Admin {
+            return Err(StatusCode::FORBIDDEN);
+        }
         let libraries = gms_store::browse::libraries(&pool, session.user_id)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -251,17 +276,19 @@ async fn key_id(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
-async fn destination(
+async fn application(
     pool: &PgPool,
     master: Master,
     registry: Registry,
     headers: &HeaderMap,
-) -> ApiResult<mpsc::Sender<()>> {
+) -> ApiResult<(Managers, i64)> {
     let id = key_id(pool, master.as_ref().map(|m| m.0.as_ref()), headers)
         .await?
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let managers = registry.ok_or(StatusCode::FORBIDDEN)?;
-    let channel = managers.channel(id)?;
+    Ok((registry.ok_or(StatusCode::FORBIDDEN)?.0, id))
+}
+
+async fn destination(pool: &PgPool, channel: &Channel) -> ApiResult<mpsc::Sender<()>> {
     managed_lookup::scope(pool, channel.operator, channel.instance)
         .await
         .map_err(lookup_error)?;
@@ -296,7 +323,13 @@ async fn update(
     headers: HeaderMap,
     input: Result<Json<Changes>, JsonRejection>,
 ) -> ApiResult<StatusCode> {
-    let sender = destination(&pool, master, registry, &headers).await?;
+    let (registry, id) = application(&pool, master, registry, &headers).await?;
+    let Some(channel) = registry.0.get(&id) else {
+        let grants = registry.subtitle_grants(&pool, id).await?;
+        let Json(changes) = input.map_err(|_| StatusCode::BAD_REQUEST)?;
+        return subtitles::batch(&pool, grants, changes).await;
+    };
+    let sender = destination(&pool, channel).await?;
     let Json(changes) = input.map_err(|_| StatusCode::BAD_REQUEST)?;
     if changes.updates.iter().any(|change| {
         change.path.is_empty() || change.update_type.as_ref().is_some_and(String::is_empty)
@@ -315,12 +348,15 @@ async fn refresh(
     registry: Registry,
     headers: HeaderMap,
 ) -> ApiResult<StatusCode> {
-    enqueue(destination(&pool, master, registry, &headers).await?)
+    let (registry, id) = application(&pool, master, registry, &headers).await?;
+    enqueue(destination(&pool, registry.channel(id)?).await?)
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Filter {
+    #[serde(alias = "ParentId")]
+    parent_id: Option<Uuid>,
     #[serde(alias = "IncludeItemTypes")]
     include_item_types: String,
     #[serde(alias = "Years")]
@@ -349,11 +385,16 @@ pub(super) async fn lookup(
     let Some(id) = key_id(&pool, master, request.headers()).await? else {
         return Ok(next.run(request).await);
     };
-    let channel = request
+    let registry = request
         .extensions()
         .get::<Managers>()
-        .ok_or(StatusCode::FORBIDDEN)?
-        .channel(id)?;
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let manager = registry.0.get(&id);
+    let grants = if manager.is_none() {
+        registry.subtitle_grants(&pool, id).await?
+    } else {
+        Vec::new()
+    };
     let Query(filter) =
         Query::<Filter>::try_from_uri(request.uri()).map_err(|_| StatusCode::BAD_REQUEST)?;
     let (kind, ty, provider) = match filter.include_item_types.to_ascii_lowercase().as_str() {
@@ -368,17 +409,34 @@ pub(super) async fn lookup(
         .flat_map(|x| x.split(','))
         .map(|s| s.trim().parse().map_err(|_| StatusCode::BAD_REQUEST))
         .collect::<ApiResult<_>>()?;
-    let fields = |wanted: &str| {
-        filter
-            .fields
-            .as_ref()
-            .is_some_and(|s| s.split(',').any(|f| f.trim().eq_ignore_ascii_case(wanted)))
-    };
-    let hits = managed_lookup::lookup(&pool, channel.operator, channel.instance, kind, &years)
-        .await
-        .map_err(lookup_error)?;
-    let paths = fields("Path");
-    let providers = fields("ProviderIds");
+    let mut hits = Vec::new();
+    if let Some(channel) = manager {
+        hits = managed_lookup::lookup(&pool, channel.operator, channel.instance, kind, &years)
+            .await
+            .map_err(lookup_error)?;
+    } else {
+        let parent = filter.parent_id.ok_or(StatusCode::BAD_REQUEST)?;
+        let mut allowed = false;
+        for (channel, scope) in grants {
+            if scope.library != parent {
+                continue;
+            }
+            allowed = true;
+            hits.extend(
+                managed_lookup::lookup(&pool, channel.operator, channel.instance, kind, &years)
+                    .await
+                    .map_err(lookup_error)?,
+            );
+        }
+        if !allowed {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    if manager.is_none() {
+        subtitle_candidates(&mut hits);
+    }
+    let paths = wants(&filter.fields, "Path");
+    let providers = wants(&filter.fields, "ProviderIds");
     let mut items = Vec::with_capacity(hits.len());
     for hit in hits {
         let mut value = json!({
@@ -396,5 +454,141 @@ pub(super) async fn lookup(
         }
         items.push(value);
     }
-    Ok(Json(json!({"Items":items,"TotalRecordCount":items.len(),"StartIndex":0})).into_response())
+    Ok(page(items).await)
+}
+
+// Bazarr selects from this list, then sends a single ID. Exclude ambiguous
+// identities before the client can guess based on instance or list order.
+fn subtitle_candidates(hits: &mut Vec<managed_lookup::Hit>) {
+    let mut ids = HashMap::new();
+    let mut titles = HashMap::new();
+    for hit in hits.iter() {
+        if let Some(provider) = hit.provider {
+            *ids.entry(provider).or_insert(0usize) += 1;
+        }
+        *titles
+            .entry((hit.name.to_lowercase(), hit.year))
+            .or_insert(0usize) += 1;
+    }
+    hits.retain(|hit| match hit.provider {
+        Some(provider) => ids[&provider] == 1,
+        None => titles[&(hit.name.to_lowercase(), hit.year)] == 1,
+    });
+    hits.sort_unstable_by(|a, b| (&a.name, a.id).cmp(&(&b.name, b.id)));
+}
+
+fn wants(fields: &Option<String>, wanted: &str) -> bool {
+    fields
+        .as_deref()
+        .is_some_and(|s| s.split(',').any(|f| f.trim().eq_ignore_ascii_case(wanted)))
+}
+
+async fn page(items: Vec<Value>) -> Response {
+    admin::no_store(
+        Json(json!({"Items":items,"TotalRecordCount":items.len(),"StartIndex":0})).into_response(),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct EpisodeFilter {
+    #[serde(alias = "Season")]
+    season: Option<u32>,
+    #[serde(alias = "Fields")]
+    fields: Option<String>,
+}
+
+pub(super) async fn episode_lookup(
+    State(pool): State<PgPool>,
+    route: Result<axum::extract::Path<Uuid>, axum::extract::rejection::PathRejection>,
+    request: Request,
+    next: Next,
+) -> ApiResult<Response> {
+    let master = request
+        .extensions()
+        .get::<Arc<MasterKey>>()
+        .map(Arc::as_ref);
+    let Some(id) = key_id(&pool, master, request.headers()).await? else {
+        return Ok(next.run(request).await);
+    };
+    let registry = request
+        .extensions()
+        .get::<Managers>()
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let series = route.map_err(|_| StatusCode::BAD_REQUEST)?.0;
+    let Query(filter) =
+        Query::<EpisodeFilter>::try_from_uri(request.uri()).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut allowed = false;
+    let mut episodes = Vec::new();
+    for (channel, scope) in registry.subtitle_grants(&pool, id).await? {
+        if scope.service != managed::Service::Sonarr {
+            continue;
+        }
+        allowed = true;
+        episodes.extend(
+            managed_lookup::episodes(&pool, channel.operator, channel.instance, series)
+                .await
+                .map_err(lookup_error)?,
+        );
+    }
+    if !allowed {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    episodes.sort_by_key(|e| (e.season, e.number, e.id));
+    let mut items = Vec::new();
+    for entry in episodes {
+        if filter
+            .season
+            .is_some_and(|s| u32::try_from(entry.season) != Ok(s))
+        {
+            continue;
+        }
+        let mut row = json!({
+            "Id":entry.id.simple().to_string(), "Type":"Episode","Name":entry.name,
+            "SeriesId":series.simple().to_string(),
+            "ParentIndexNumber":entry.season,"IndexNumber":entry.number
+        });
+        if wants(&filter.fields, "ProviderIds") {
+            row["ProviderIds"] = json!({});
+            if let Some(tvdb) = entry.tvdb {
+                row["ProviderIds"]["Tvdb"] = json!(tvdb.to_string());
+            }
+        }
+        if wants(&filter.fields, "Path") {
+            row["Path"] = Value::String(entry.path);
+        }
+        items.push(row);
+    }
+    Ok(page(items).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use managed_lookup::Hit;
+
+    #[test]
+    fn ambiguous_bazarr_matches_cannot_be_chosen_by_list_order() {
+        let hit = |name: &str, year: i32, provider: Option<i32>| Hit {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            path: format!("/library/{name}"),
+            year: Some(year),
+            provider,
+        };
+        let remake = hit("Wave", 2026, None);
+        let other = hit("Distinct", 2025, Some(124));
+        let input = vec![
+            hit("Amber", 2025, Some(123)),
+            hit("Other", 2025, Some(123)),
+            hit("Wave", 2025, None),
+            hit("WAVE", 2025, None),
+            remake.clone(),
+            other.clone(),
+        ];
+        for mut rows in [input.clone(), input.into_iter().rev().collect()] {
+            subtitle_candidates(&mut rows);
+            assert_eq!(rows, [other.clone(), remake.clone()]);
+        }
+    }
 }

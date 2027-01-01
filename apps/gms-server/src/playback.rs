@@ -287,7 +287,7 @@ async fn video(target: Target, headers: HeaderMap, method: Method) -> ApiResult<
 }
 
 // Check the same handle that will be served. Never reopen by pathname.
-fn verified_open(source: &Source) -> Option<File> {
+pub(super) fn verified_open(source: &Source) -> Option<File> {
     let file = gms_files::open(
         FilePath::new(&source.root),
         FilePath::new(&source.relative_path),

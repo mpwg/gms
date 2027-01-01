@@ -116,7 +116,7 @@ The GMS key grants access to the configured instance's title lookup and
 refresh routes. Revoking it disables new inbound requests. To stop
 periodic reads as well, remove the entry and restart GMS.
 
-### Bazarr discovery
+### Bazarr
 
 Create a separate GMS key for Bazarr. Add its numeric ID to
 `"subtitleKeyIds": [7]` in each manager entry whose library Bazarr
@@ -126,8 +126,26 @@ Jellyfin connection. Do not reuse a Sonarr or Radarr key. Omitting
 
 The connection test uses `GET /System/Info`. Library selection uses
 `GET /Library/VirtualFolders` and returns only the assigned movie and
-series libraries, without local paths. Revoking the token takes effect
-on the next request.
+series libraries, without local paths. For user sessions, this is an
+administrator route. Revoking the token takes effect on the next request.
+
+Select the libraries in Bazarr and enable their refresh switches. Give
+Bazarr write access to the subtitle directories. Keep GMS mounts read-only.
+Configure path mappings in Bazarr if it sees different paths from the
+managers. Use distinct title directories across the configured instances.
+
+- Use **Immediate** to recheck one mapped movie or episode. The key can
+  read title directories in the manager's namespace and provider IDs.
+- **Async** sends directory changes. For a series, GMS checks the files
+  of that series. Each request accepts up to 128 changes. Each instance
+  queues up to 16 batches, including library refreshes.
+- If an update was missed, request a subtitle check for every mapped file
+  in the selected library with `POST /Items/{libraryId}/Refresh` using
+  the Bazarr key. A 204 acknowledges the queued check. Playback also
+  [discovers current subtitles](#external-subtitles) on demand.
+
+See the [Bazarr checks](../contracts/bazarr.md) for directory matching,
+fallback behavior and limits of the observed client version.
 
 ## Account activation
 

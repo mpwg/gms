@@ -44,6 +44,111 @@ pub struct Episode {
     pub tvdb: Option<i32>,
 }
 
+#[derive(Debug, sqlx::FromRow)]
+pub struct SubtitleSource {
+    pub item: Uuid,
+    pub file: Uuid,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct SubtitleTarget {
+    pub path: String,
+    pub item: Uuid,
+}
+
+/// Resolve one batch of manager paths exactly as returned by the title
+/// lookup. Keep all active matches so the caller can reject ambiguities.
+pub async fn subtitle_targets(
+    pool: &PgPool,
+    actor: Uuid,
+    instance: Uuid,
+    paths: &[String],
+) -> Result<Vec<SubtitleTarget>, Error> {
+    let mut tx = admin_transaction(pool, actor).await?;
+    let hits = active_titles(&mut tx, actor, instance, None, &[], Some(paths)).await?;
+    tx.commit().await?;
+    Ok(hits
+        .into_iter()
+        .map(|hit| SubtitleTarget {
+            path: hit.path,
+            item: hit.id,
+        })
+        .collect())
+}
+
+enum Target {
+    Direct(Uuid),
+    Series(Uuid),
+}
+
+/// A series directory notification covers the series' active episode
+/// files. Keep this scope separate from a direct item refresh.
+pub async fn series_subtitle_sources(
+    pool: &PgPool,
+    actor: Uuid,
+    instance: Uuid,
+    series: Uuid,
+    after: Option<Uuid>,
+) -> Result<Vec<SubtitleSource>, Error> {
+    source_page(pool, actor, instance, Target::Series(series), after).await
+}
+
+/// Return up to 128 managed files for a library or one exact movie or
+/// episode. Resume after the last file ID. Recheck the file before use.
+pub async fn subtitle_sources(
+    pool: &PgPool,
+    actor: Uuid,
+    instance: Uuid,
+    target: Uuid,
+    after: Option<Uuid>,
+) -> Result<Vec<SubtitleSource>, Error> {
+    source_page(pool, actor, instance, Target::Direct(target), after).await
+}
+
+async fn source_page(
+    pool: &PgPool,
+    actor: Uuid,
+    instance: Uuid,
+    target: Target,
+    after: Option<Uuid>,
+) -> Result<Vec<SubtitleSource>, Error> {
+    let (direct, series) = match target {
+        Target::Direct(id) => (Some(id), None),
+        Target::Series(id) => (None, Some(id)),
+    };
+    let mut tx = admin_transaction(pool, actor).await?;
+    // Filter the target before collapsing shared files. A library refresh
+    // takes the lowest matching item ID, an episode keeps its own ID.
+    // media_files_scan_identity makes the four stamp fields all-or-none.
+    let page = sqlx::query_as(
+        "SELECT DISTINCT ON (m.file_id) m.item_id AS item,m.file_id AS file
+         FROM managed_sources m
+         JOIN gms_readable_libraries($1) l ON l.id=m.library_id
+         JOIN items leaf ON leaf.id=m.item_id AND leaf.kind IN ('movie','episode')
+         LEFT JOIN items season ON season.id=leaf.parent_id AND leaf.kind='episode'
+         JOIN managed_titles t ON t.instance_id=m.instance_id
+           AND t.item_id=coalesce(season.parent_id,leaf.id)
+         JOIN gms_active_files a ON a.edition_id=m.edition_id AND a.file_id=m.file_id
+         JOIN media_files f ON f.id=a.file_id AND f.available AND NOT f.needs_review
+           AND f.fs_device IS NOT NULL
+         JOIN managed_roots r ON r.instance_id=m.instance_id AND r.root_id=f.root_id
+         WHERE m.instance_id=$2 AND (m.library_id=$3 OR m.item_id=$3
+           OR (t.kind='series' AND season.parent_id=$5))
+           AND ($4::uuid IS NULL OR m.file_id>$4)
+           AND starts_with(r.remote || '/' || f.relative_path, t.path || '/')
+         ORDER BY m.file_id,m.item_id LIMIT 128",
+    )
+    .bind(actor)
+    .bind(instance)
+    .bind(direct)
+    .bind(after)
+    .bind(series)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(page)
+}
+
 /// Return the current managed episodes of one series in playback order.
 /// A shared file can belong to several episodes, each with its own ID.
 pub async fn episodes(
@@ -140,13 +245,27 @@ pub async fn lookup(
     ) {
         return Err(Error::Invalid);
     }
+    let hits = active_titles(&mut tx, actor, instance, Some(kind), years, None).await?;
+    tx.commit().await?;
+    Ok(hits)
+}
+
+async fn active_titles(
+    db: &mut PgConnection,
+    actor: Uuid,
+    instance: Uuid,
+    kind: Option<ItemKind>,
+    years: &[i32],
+    paths: Option<&[String]>,
+) -> sqlx::Result<Vec<Hit>> {
     // A movie may still have manual cuts after the manager withdraws its
     // file. Require a live managed source on the movie or a child episode.
-    let hits = sqlx::query_as(
+    sqlx::query_as(
         "SELECT i.id,i.name,t.path,t.year,t.provider
          FROM managed_titles t JOIN gms_available_items($1) i ON i.id=t.item_id
-         WHERE t.instance_id=$2 AND t.kind=$3
+         WHERE t.instance_id=$2 AND ($3::text IS NULL OR t.kind=$3)
            AND (cardinality($4::integer[])=0 OR t.year=ANY($4))
+           AND ($5::text[] IS NULL OR t.path COLLATE \"C\"=ANY($5))
            AND EXISTS (
                SELECT FROM managed_sources m
                JOIN items leaf ON leaf.id=m.item_id
@@ -163,10 +282,9 @@ pub async fn lookup(
     .bind(instance)
     .bind(kind)
     .bind(years)
-    .fetch_all(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(hits)
+    .bind(paths)
+    .fetch_all(db)
+    .await
 }
 
 pub(crate) async fn configured(db: &mut PgConnection, instance: Uuid) -> Result<Scope, Error> {
