@@ -20,11 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use gms_store::{
-    api_keys::{self, MasterKey},
-    catalog::ItemKind,
-    managed, managed_lookup,
-};
+use gms_store::{api_keys::MasterKey, catalog::ItemKind, managed, managed_lookup};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -230,7 +226,10 @@ async fn folders(
     headers: HeaderMap,
 ) -> ApiResult<Json<Vec<Value>>> {
     let mut allowed = BTreeMap::new();
-    if let Some(id) = key_id(&pool, master.as_ref().map(|m| m.0.as_ref()), &headers).await? {
+    if let Some(id) =
+        authorization::application_id(&pool, master.as_ref().map(|m| m.0.as_ref()), &headers)
+            .await?
+    {
         let registry = registry.ok_or(StatusCode::FORBIDDEN)?;
         for (_, scope) in registry.subtitle_grants(&pool, id).await? {
             let kind = match scope.service {
@@ -261,28 +260,13 @@ async fn folders(
     }).collect()))
 }
 
-async fn key_id(
-    pool: &PgPool,
-    master: Option<&MasterKey>,
-    headers: &HeaderMap,
-) -> ApiResult<Option<i64>> {
-    let auth = authorization::integration(headers)?;
-    let Some(master) = master else {
-        return Ok(None);
-    };
-    let token = auth.token.as_deref().ok_or(StatusCode::UNAUTHORIZED)?;
-    api_keys::authenticated_id(pool, master, token)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
-}
-
 async fn application(
     pool: &PgPool,
     master: Master,
     registry: Registry,
     headers: &HeaderMap,
 ) -> ApiResult<(Managers, i64)> {
-    let id = key_id(pool, master.as_ref().map(|m| m.0.as_ref()), headers)
+    let id = authorization::application_id(pool, master.as_ref().map(|m| m.0.as_ref()), headers)
         .await?
         .ok_or(StatusCode::UNAUTHORIZED)?;
     Ok((registry.ok_or(StatusCode::FORBIDDEN)?.0, id))
@@ -382,7 +366,7 @@ pub(super) async fn lookup(
         .extensions()
         .get::<Arc<MasterKey>>()
         .map(Arc::as_ref);
-    let Some(id) = key_id(&pool, master, request.headers()).await? else {
+    let Some(id) = authorization::application_id(&pool, master, request.headers()).await? else {
         return Ok(next.run(request).await);
     };
     let registry = request
@@ -508,7 +492,7 @@ pub(super) async fn episode_lookup(
         .extensions()
         .get::<Arc<MasterKey>>()
         .map(Arc::as_ref);
-    let Some(id) = key_id(&pool, master, request.headers()).await? else {
+    let Some(id) = authorization::application_id(&pool, master, request.headers()).await? else {
         return Ok(next.run(request).await);
     };
     let registry = request

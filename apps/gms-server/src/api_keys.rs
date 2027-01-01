@@ -7,10 +7,10 @@ use std::sync::Arc;
 use axum::{
     Extension, Json, Router,
     extract::{
-        Path, Query, State,
+        Path, Query, Request, State,
         rejection::{PathRejection, QueryRejection},
     },
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     middleware::map_response,
     response::{IntoResponse, Response},
     routing::{delete, get},
@@ -23,7 +23,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{ApiResult, sessions, validation};
+use crate::{
+    ApiResult,
+    admin::{no_store, object},
+    sessions, validation,
+};
 
 type OperatorKey = Option<Extension<Arc<MasterKey>>>;
 
@@ -31,14 +35,11 @@ pub(super) fn routes() -> Router<PgPool> {
     Router::new()
         .route("/Auth/Keys", get(list).post(create))
         .route("/Auth/Keys/{key}", delete(revoke))
+        .route(
+            "/Admin/Keys/{id}/Libraries",
+            get(libraries).put(set_libraries),
+        )
         .route_layer(map_response(no_store))
-}
-
-async fn no_store(mut response: Response) -> Response {
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
 }
 
 async fn admin(
@@ -152,6 +153,55 @@ async fn revoke(
     let (actor, _) = admin(&pool, &headers, key).await?;
     let Path(token) = path.map_err(|_| StatusCode::BAD_REQUEST)?;
     api_keys::revoke(&pool, actor, &token)
+        .await
+        .map_err(status)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+type KeyId = Result<Path<i64>, PathRejection>;
+
+fn key_id(path: KeyId) -> ApiResult<i64> {
+    let Path(id) = path.map_err(|_| StatusCode::BAD_REQUEST)?;
+    if id <= 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(id)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct Libraries<Id> {
+    library_ids: Vec<Id>,
+}
+
+async fn libraries(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    key: OperatorKey,
+    path: KeyId,
+) -> ApiResult<Json<Libraries<String>>> {
+    admin(&pool, &headers, key).await?;
+    let grants = api_keys::catalog_libraries(&pool, key_id(path)?)
+        .await
+        .map_err(status)?;
+    Ok(Json(Libraries {
+        library_ids: grants
+            .into_iter()
+            .map(|row| row.id.simple().to_string())
+            .collect(),
+    }))
+}
+
+async fn set_libraries(
+    State(pool): State<PgPool>,
+    key: OperatorKey,
+    path: KeyId,
+    request: Request,
+) -> ApiResult<StatusCode> {
+    let (actor, _) = admin(&pool, request.headers(), key).await?;
+    let id = key_id(path)?;
+    let selection: Libraries<Uuid> = object(request).await?;
+    api_keys::set_catalog_libraries(&pool, actor, id, &selection.library_ids)
         .await
         .map_err(status)?;
     Ok(StatusCode::NO_CONTENT)

@@ -2,18 +2,19 @@
 
 //! Authenticated library views and catalog queries for movies and shows.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     Json, Router,
-    extract::{FromRequestParts, Path, Query, rejection::PathRejection},
+    extract::{FromRequestParts, Path, Query, Request, State, rejection::PathRejection},
     http::{StatusCode, Uri, request::Parts},
-    middleware::map_response,
+    middleware::{Next, from_fn_with_state, map_response},
     response::{IntoResponse, Response, Result as HttpResult},
     routing::get,
 };
 use gms_store::{
     accounts::Role,
+    api_keys::{self, MasterKey},
     browse::{self, Entry, Filter, Library},
     startup, user_data,
 };
@@ -30,7 +31,10 @@ pub fn routes(pool: &PgPool) -> Router<PgPool> {
     Router::new()
         .route("/UserViews", get(views))
         .route("/UserViews/GroupingOptions", get(grouping))
-        .route("/Library/MediaFolders", get(media_folders))
+        .route(
+            "/Library/MediaFolders",
+            get(media_folders).layer(from_fn_with_state(pool.clone(), application_folders)),
+        )
         .route("/Items/Root", get(root))
         .route("/Items/{itemId}", get(details))
         .route(
@@ -326,14 +330,22 @@ async fn root(catalog: Catalog) -> Json<Value> {
 
 async fn views(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
     let libraries = catalog.libraries().await?;
+    folders_page(libraries, catalog.server, &catalog.options)
+}
+
+fn folders_page(
+    libraries: Vec<Library>,
+    server: Uuid,
+    options: &Options,
+) -> ApiResult<Json<ItemPage>> {
     let total_record_count =
         i64::try_from(libraries.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let start = catalog.options.start_index;
+    let start = options.start_index;
     let items: Vec<_> = libraries
         .into_iter()
         .skip(start as usize)
-        .take(catalog.options.limit.unwrap_or(u32::MAX) as usize)
-        .map(|l| collection(l, catalog.server))
+        .take(options.limit.unwrap_or(u32::MAX) as usize)
+        .map(|l| collection(l, server))
         .collect();
     Ok(Json(ItemPage {
         items,
@@ -351,6 +363,40 @@ async fn grouping(catalog: Catalog) -> ApiResult<Json<Vec<Value>>> {
             .map(|library| json!({"Id": id(library.id), "Name": library.name}))
             .collect(),
     ))
+}
+
+// A key created by Seerr has no user identity. The grant belongs to the
+// key itself, regardless of the account that created it or the app name.
+async fn application_folders(
+    State(pool): State<PgPool>,
+    request: Request,
+    next: Next,
+) -> ApiResult<Response> {
+    let master = request
+        .extensions()
+        .get::<Arc<MasterKey>>()
+        .map(Arc::as_ref);
+    let Some(key) = crate::authorization::application_id(&pool, master, request.headers()).await?
+    else {
+        return Ok(next.run(request).await);
+    };
+    let mut libraries = api_keys::catalog_libraries(&pool, key)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if libraries.is_empty() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let Query(options) =
+        Query::<Options>::try_from_uri(request.uri()).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if options.user_id.is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if options.is_hidden == Some(true) {
+        libraries.clear();
+    }
+    let server = startup::settings(&pool).await.map_err(account_status)?.id;
+    let page = folders_page(libraries, server, &options)?;
+    Ok(crate::admin::no_store(page.into_response()).await)
 }
 
 async fn media_folders(catalog: Catalog) -> ApiResult<Json<ItemPage>> {

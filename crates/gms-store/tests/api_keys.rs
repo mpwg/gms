@@ -5,7 +5,10 @@
 //! additionally isolates API keys from user sessions and encrypts the tokens.
 
 use gms_store::{
-    api_keys::{Error, MasterKey, authenticate, create, list, revoke},
+    api_keys::{
+        Error, Key, MasterKey, authenticate, catalog_libraries, create, list, revoke,
+        set_catalog_libraries,
+    },
     sessions::{self, SessionError},
 };
 use sqlx::PgPool;
@@ -18,6 +21,160 @@ async fn admin(pool: &PgPool) -> Uuid {
     .fetch_one(pool)
     .await
     .unwrap()
+}
+
+// #55/#102. Each Seerr 3.5.2 application credential requires a separate
+// GMS read grant, even when keys were issued under the same name.
+async fn catalog_key(pool: &PgPool, actor: Uuid) -> Key {
+    let master = MasterKey::new([6; 32]);
+    create(pool, actor, &master, "Seerr").await.unwrap();
+    list(pool, actor, &master).await.unwrap().pop().unwrap()
+}
+
+async fn library(pool: &PgPool, name: &str, kind: &str) -> Uuid {
+    sqlx::query_scalar("INSERT INTO libraries(name,kind) VALUES ($1,$2) RETURNING id")
+        .bind(name)
+        .bind(kind)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn visible(pool: &PgPool, key: i64) -> Vec<Uuid> {
+    catalog_libraries(pool, key)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|l| l.id)
+        .collect()
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn catalog_grants_are_explicit_ordered_and_replaced_per_key(pool: PgPool) {
+    let actor = admin(&pool).await;
+    let shows = library(&pool, "Shows", "shows").await;
+    let a = library(&pool, "Films", "movies").await;
+    let b = library(&pool, "Films", "movies").await;
+    let key = catalog_key(&pool, actor).await;
+    let other = catalog_key(&pool, actor).await;
+    assert!(visible(&pool, key.id).await.is_empty());
+    set_catalog_libraries(&pool, actor, key.id, &[shows, a.max(b), a.min(b)])
+        .await
+        .unwrap();
+    let rows = catalog_libraries(&pool, key.id).await.unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.id, r.name.as_str(), r.kind.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (a.min(b), "Films", "movies"),
+            (a.max(b), "Films", "movies"),
+            (shows, "Shows", "shows")
+        ]
+    );
+    assert!(visible(&pool, other.id).await.is_empty());
+    set_catalog_libraries(&pool, actor, key.id, &[shows])
+        .await
+        .unwrap();
+    library(&pool, "New", "movies").await;
+    assert_eq!(visible(&pool, key.id).await, [shows]);
+    set_catalog_libraries(&pool, actor, key.id, &[])
+        .await
+        .unwrap();
+    assert!(visible(&pool, key.id).await.is_empty());
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn invalid_or_unauthorized_changes_preserve_all_catalog_grants(pool: PgPool) {
+    let actor = admin(&pool).await;
+    let key = catalog_key(&pool, actor).await;
+    let first = library(&pool, "First", "shows").await;
+    let next = library(&pool, "Next", "movies").await;
+    set_catalog_libraries(&pool, actor, key.id, &[first])
+        .await
+        .unwrap();
+    for (id, libraries) in [
+        (key.id, vec![next, Uuid::nil()]),
+        (key.id, vec![next, next]),
+        (key.id + 1, vec![]),
+        (0, vec![first]),
+    ] {
+        assert_eq!(
+            set_catalog_libraries(&pool, actor, id, &libraries).await,
+            Err(Error::Invalid)
+        );
+        assert_eq!(visible(&pool, key.id).await, [first]);
+    }
+    for (role, enabled) in [("user", true), ("admin", false)] {
+        sqlx::query("UPDATE users SET role=$1,enabled=$2 WHERE id=$3")
+            .bind(role)
+            .bind(enabled)
+            .bind(actor)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            set_catalog_libraries(&pool, actor, key.id, &[]).await,
+            Err(Error::Forbidden)
+        );
+        assert_eq!(visible(&pool, key.id).await, [first]);
+    }
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn deleting_a_library_or_revoking_a_key_cascades_to_catalog_grants(pool: PgPool) {
+    let actor = admin(&pool).await;
+    let key = catalog_key(&pool, actor).await;
+    let one = library(&pool, "One", "movies").await;
+    let two = library(&pool, "Two", "shows").await;
+    set_catalog_libraries(&pool, actor, key.id, &[one, two])
+        .await
+        .unwrap();
+    assert_eq!(visible(&pool, key.id).await, [one, two]);
+    sqlx::query("DELETE FROM libraries WHERE id=$1")
+        .bind(one)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Reusing the deleted ID must not revive the old grant.
+    sqlx::query("INSERT INTO libraries(id,name,kind) VALUES ($1,'Replacement','movies')")
+        .bind(one)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(visible(&pool, key.id).await, [two]);
+    revoke(&pool, actor, &key.token).await.unwrap();
+    assert!(visible(&pool, key.id).await.is_empty());
+    assert_eq!(
+        set_catalog_libraries(&pool, actor, key.id, &[two]).await,
+        Err(Error::Invalid)
+    );
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn failed_catalog_insert_rolls_back_the_previous_selection(pool: PgPool) {
+    let actor = admin(&pool).await;
+    let key = catalog_key(&pool, actor).await;
+    let first = library(&pool, "First", "shows").await;
+    let next = library(&pool, "Next", "movies").await;
+    set_catalog_libraries(&pool, actor, key.id, &[first])
+        .await
+        .unwrap();
+    assert_eq!(visible(&pool, key.id).await, [first]);
+    // Both IDs exist. Fail the write after validation, inside the transaction.
+    sqlx::query("ALTER TABLE catalog_key_grants ADD CHECK (false) NOT VALID")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        set_catalog_libraries(&pool, actor, key.id, &[next]).await,
+        Err(Error::Unavailable)
+    );
+    assert_eq!(visible(&pool, key.id).await, [first]);
 }
 
 #[sqlx::test]

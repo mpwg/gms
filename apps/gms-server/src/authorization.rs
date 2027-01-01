@@ -4,8 +4,11 @@
 
 use std::{borrow::Cow, collections::HashSet};
 
+use crate::ApiResult;
 use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
+use gms_store::api_keys::{self, MasterKey};
 use percent_encoding::percent_decode_str;
+use sqlx::PgPool;
 
 #[derive(Default)]
 pub(crate) struct Authorization {
@@ -43,6 +46,21 @@ pub(crate) fn integration(headers: &HeaderMap) -> Result<Authorization, StatusCo
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(auth)
+}
+
+pub(super) async fn application_id(
+    pool: &PgPool,
+    master: Option<&MasterKey>,
+    headers: &HeaderMap,
+) -> ApiResult<Option<i64>> {
+    let auth = integration(headers)?;
+    let Some(master) = master else {
+        return Ok(None);
+    };
+    let token = auth.token.as_deref().ok_or(StatusCode::UNAUTHORIZED)?;
+    api_keys::authenticated_id(pool, master, token)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
 fn parse_credentials(value: &str) -> Option<Authorization> {

@@ -71,6 +71,29 @@ An application key can read the supported fields of
 `GET /System/Configuration` for the [built-in connection tests](../contracts/arr.md#built-in-jellyfin-connection).
 It grants no user session or key management rights.
 
+## Seerr
+
+1. Enable [key management](#integration-keys) and start Seerr with an
+   empty database. Select the Jellyfin connection. Use a GMS administrator
+   for the first sign-in. Seerr creates its own application key.
+2. In an interactive GMS administrator session identify the new numeric
+   `Id` in `GET /Auth/Keys`. Check the creation time and verify the
+   credential privately if there are multiple candidates. Anyone creating
+   a key can choose its name. List the library IDs with
+   `GET /Library/MediaFolders`.
+3. Send `PUT /Admin/Keys/{id}/Libraries` with `Content-Type: application/json`
+   and a body such as `{"LibraryIds":["<movies-uuid>","<shows-uuid>"]}`.
+   A 204 response confirms replacement of the entire selection. Read it
+   back with GET on the same path. An empty array removes all grants.
+   Revocation deletes the selection and a new key starts empty.
+4. Sync the library list in Seerr and enable the desired libraries.
+   This gives the application no access to playback or personal history.
+   Users sign in with their own GMS credentials. Set request permissions
+   and quotas in Seerr separately.
+
+See the [integration checks](../contracts/seerr.md) for tested behaviour
+and current scan limitations.
+
 ## Radarr and Sonarr
 
 1. Register a movies or shows library and its [media roots](#media-roots).

@@ -21,6 +21,7 @@ use gms_store::{
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
+use uuid::Uuid;
 
 const KEYS: &str = "/Auth/Keys";
 const CREATE: &str = "/Auth/Keys?app=isolated";
@@ -69,13 +70,7 @@ async fn request(
 }
 
 async fn checked(app: &Router, request: Builder, expected: StatusCode) -> Value {
-    let response = app
-        .clone()
-        .oneshot(request.body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(response.status(), expected);
-    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let response = checked_status(app, request.body(Body::empty()).unwrap(), expected).await;
     let (parts, body) = response.into_parts();
     let bytes = to_bytes(body, 1024 * 1024).await.unwrap();
     if matches!(expected, StatusCode::OK | StatusCode::BAD_REQUEST) {
@@ -88,6 +83,17 @@ async fn checked(app: &Router, request: Builder, expected: StatusCode) -> Value 
         assert!(bytes.is_empty());
         Value::Null
     }
+}
+
+async fn checked_status(
+    app: &Router,
+    request: Request<Body>,
+    expected: StatusCode,
+) -> axum::response::Response {
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), expected);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    response
 }
 
 // #53. Bazarr 1.6.3 probes Jellyfin 12.4.0 GetSystemInfo with its full
@@ -155,6 +161,8 @@ async fn access_is_checked_before_disclosing_the_missing_operator_key(pool: PgPo
         (Method::GET, KEYS),
         (Method::POST, CREATE),
         (Method::DELETE, UNKNOWN),
+        (Method::GET, "/Admin/Keys/invalid/Libraries"),
+        (Method::PUT, "/Admin/Keys/invalid/Libraries"),
     ] {
         request(&app, method.clone(), path, None, StatusCode::UNAUTHORIZED).await;
         request(
@@ -218,10 +226,13 @@ async fn admin_can_create_list_and_revoke_only_the_chosen_key(pool: PgPool) {
     assert_eq!(token.len(), 32);
     assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
     let delete = format!("{KEYS}/{token}");
+    let libraries = format!("/Admin/Keys/{}/Libraries", key["Id"].as_i64().unwrap());
     for (method, path) in [
         (Method::GET, KEYS),
         (Method::POST, CREATE),
         (Method::DELETE, delete.as_str()),
+        (Method::GET, libraries.as_str()),
+        (Method::PUT, libraries.as_str()),
     ] {
         request(
             &app,
@@ -262,6 +273,124 @@ async fn admin_can_create_list_and_revoke_only_the_chosen_key(pool: PgPool) {
     assert_eq!(remaining["Items"][0]["AppName"], "Second App");
     sessions::logout(&pool, &admin, None).await.unwrap();
     request(&app, Method::GET, KEYS, auth, StatusCode::UNAUTHORIZED).await;
+    for method in [Method::GET, Method::PUT] {
+        request(&app, method, &libraries, auth, StatusCode::UNAUTHORIZED).await;
+    }
+}
+
+// #55 and #102. GMS administrators scope each application key separately.
+// The GMS endpoint is not part of the Seerr 3.5.2 or Jellyfin contract.
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn catalog_grants_replace_only_the_chosen_keys_libraries(pool: PgPool) {
+    let app = gms_server::router(pool.clone())
+        .await
+        .unwrap()
+        .layer(Extension(Arc::new(MasterKey::new([73; 32]))));
+    accounts::setup_admin(&pool, "Robin", "fixture".into())
+        .await
+        .unwrap();
+    let admin = login(&pool, "Robin").await;
+    let auth = Some(admin.as_str());
+    let movies = Uuid::from_u128(2);
+    let shows = Uuid::from_u128(1);
+    sqlx::query(
+        "INSERT INTO libraries(id,name,kind) VALUES ($1,'Cinema','movies'),($2,'Series','shows')",
+    )
+    .bind(movies)
+    .bind(shows)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for path in [CREATE, "/Auth/Keys?app=other"] {
+        request(&app, Method::POST, path, auth, StatusCode::NO_CONTENT).await;
+    }
+    let keys = request(&app, Method::GET, KEYS, auth, StatusCode::OK).await;
+    let path = |index: usize| {
+        format!(
+            "/Admin/Keys/{}/Libraries",
+            keys["Items"][index]["Id"].as_i64().unwrap()
+        )
+    };
+    let selected = path(0);
+    let read = async |path: &str| request(&app, Method::GET, path, auth, StatusCode::OK).await;
+    let empty_response = async |method: Method, path: &str, data: &str, expected: StatusCode| {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(
+                header::AUTHORIZATION,
+                format!(r#"MediaBrowser Token="{admin}""#),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(data.to_owned()))
+            .unwrap();
+        let response = checked_status(&app, req, expected).await;
+        assert!(to_bytes(response.into_body(), 0).await.unwrap().is_empty());
+    };
+    let clear = json!({"LibraryIds":[]});
+    assert!(read(&selected).await == clear);
+    let both = json!({"LibraryIds":[shows,movies]});
+    empty_response(
+        Method::PUT,
+        &selected,
+        &both.to_string(),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let granted = json!({"LibraryIds":[movies.simple().to_string(),shows.simple().to_string()]});
+    assert!(read(&selected).await == granted);
+    assert!(read(&path(1)).await == clear);
+
+    for data in [
+        "",
+        "{}",
+        r#"[[]]"#,
+        r#"{"LibraryIds":null}"#,
+        r#"{"LibraryIds":["wrong"]}"#,
+        &json!({"LibraryIds":[movies.as_bytes()]}).to_string(),
+        r#"{"libraryIds":[]}"#,
+        r#"{"LibraryIds":[],"All":true}"#,
+        r#"{"LibraryIds":[],"LibraryIds":[]}"#,
+        &json!({"LibraryIds":[movies,movies]}).to_string(),
+        &json!({"LibraryIds":[shows,Uuid::from_u128(3)]}).to_string(),
+    ] {
+        empty_response(Method::PUT, &selected, data, StatusCode::BAD_REQUEST).await;
+    }
+    assert!(read(&selected).await == granted);
+    for id in ["0", "-1", "bad", "9223372036854775808"] {
+        let invalid = format!("/Admin/Keys/{id}/Libraries");
+        for method in [Method::GET, Method::PUT] {
+            empty_response(
+                method,
+                &invalid,
+                &clear.to_string(),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+    }
+    let unknown = "/Admin/Keys/9223372036854775807/Libraries";
+    assert!(read(unknown).await == clear);
+    empty_response(
+        Method::PUT,
+        unknown,
+        &both.to_string(),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    let one = json!({"LibraryIds":[shows.simple().to_string()]});
+    for selection in [one, clear] {
+        empty_response(
+            Method::PUT,
+            &selected,
+            &selection.to_string(),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+        assert!(read(&selected).await == selection);
+    }
 }
 
 #[sqlx::test(migrations = false)]

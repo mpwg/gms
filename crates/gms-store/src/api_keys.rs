@@ -47,7 +47,7 @@ impl Drop for Key {
 pub enum Error {
     #[error("administrator access required")]
     Forbidden,
-    #[error("invalid application name")]
+    #[error("invalid application name, key ID or library selection")]
     Invalid,
     #[error("API key service unavailable")]
     Unavailable,
@@ -205,6 +205,59 @@ pub async fn list(pool: &PgPool, actor: Uuid, master: &MasterKey) -> Result<Vec<
     }
     tx.commit().await?;
     Ok(keys)
+}
+
+/// Replace one key's complete catalog selection. An empty slice revokes
+/// all catalog access while leaving the application credential intact.
+pub async fn set_catalog_libraries(
+    pool: &PgPool,
+    actor: Uuid,
+    key_id: i64,
+    libraries: &[Uuid],
+) -> Result<(), Error> {
+    let mut tx = admin(pool, actor).await?;
+    // Serialize replacement with revocation and changes by other admins.
+    sqlx::query("SELECT id FROM api_keys WHERE id=$1 FOR UPDATE")
+        .bind(key_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Invalid)?;
+    // Each existing library can match only once. Hold the selected rows
+    // against deletion until their new grants are committed.
+    let selected =
+        sqlx::query("SELECT id FROM libraries WHERE id=ANY($1) ORDER BY id FOR KEY SHARE")
+            .bind(libraries)
+            .fetch_all(&mut *tx)
+            .await?;
+    if selected.len() != libraries.len() {
+        return Err(Error::Invalid);
+    }
+    sqlx::query("DELETE FROM catalog_key_grants WHERE key_id=$1")
+        .bind(key_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO catalog_key_grants(key_id,library_id) SELECT $1,unnest($2::uuid[])")
+        .bind(key_id)
+        .bind(libraries)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Read only explicit grants for an already authenticated application key.
+pub async fn catalog_libraries(
+    pool: &PgPool,
+    key_id: i64,
+) -> Result<Vec<crate::browse::Library>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT l.id,l.name,l.kind FROM catalog_key_grants g
+         JOIN libraries l ON l.id=g.library_id
+         WHERE g.key_id=$1 ORDER BY l.name,l.id",
+    )
+    .bind(key_id)
+    .fetch_all(pool)
+    .await?)
 }
 
 /// Unknown or already revoked credentials are a successful no-op.
