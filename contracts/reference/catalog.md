@@ -142,6 +142,14 @@ All successful responses returned 200 JSON with the UTF-8 charset.
 | Genres=Action&Years=2026&StartIndex=9 | Empty | 1 |
 
 Repeated years and genres gave the same union within each filter.
+The Drama ID from the genre list selected Indigo and Azure. Combining
+that ID with the name Action selected Azure. Combining it with year 2025
+selected Indigo. A valid unknown ID selected no movie. Jellyfin 12.4.0
+accepted comma-separated and repeated `genreIds`. A malformed token was
+ignored. A pipe between an ID and `wrong` made the entire token invalid.
+GMS also checks that different spellings of a genre such as Straße and
+STRASSE keep one ID when new titles arrive.
+
 An invalid year returned 400 with a plain text error. Lists included
 the production year. Requesting `Fields=SortName,Genres` added both
 fields. The movie sort keys were lowercase. Additional title fixtures

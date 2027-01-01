@@ -119,6 +119,36 @@ async fn genres_and_years_intersect_before_counting_or_limiting(pool: PgPool) {
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
+async fn genre_ids_from_the_visible_catalog_intersect_with_genre_names_and_years(pool: PgPool) {
+    let c = sample(&pool).await;
+    let genres = c.read("/Genres?includeItemTypes=Movie").await;
+    assert_eq!(names(&genres), ["Action", "Drama"]);
+    let action = genres["Items"][0]["Id"].as_str().unwrap();
+    let drama = genres["Items"][1]["Id"].as_str().unwrap();
+    let path = "/Items?recursive=true&includeItemTypes=Movie&sortBy=SortName";
+    let all = &["Indigo", "Azure", "Gold"][..];
+    for (query, expected) in [
+        (format!("genreIds={drama}"), &["Indigo", "Azure"][..]),
+        (format!("GenreIds={drama},{action}"), all),
+        (format!("genreIds={drama},wrong"), &["Indigo", "Azure"]),
+        (format!("genreIds={drama}%7Cwrong"), all),
+        (format!("genreIds={drama}&genreIds={action}"), all),
+        ("genreIds=wrong".to_owned(), all),
+        (
+            "genreIds=70000000-0000-4000-8000-000000000001".to_owned(),
+            &[],
+        ),
+        (format!("genreIds={drama}&genres=Action"), &["Azure"]),
+        (format!("genreIds={drama}&years=2025"), &["Indigo"]),
+    ] {
+        let page = c.read(&format!("{path}&{query}")).await;
+        assert_eq!(names(&page), expected, "{query}");
+        assert_eq!(page["TotalRecordCount"], expected.len(), "{query}");
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
 async fn invalid_year_uses_reference_plain_error_after_authentication(pool: PgPool) {
     let c = Catalog::new(&pool).await;
     let bad = "/Items?years=2025,whoops";

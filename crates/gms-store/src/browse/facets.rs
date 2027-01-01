@@ -10,6 +10,8 @@ use uuid::Uuid;
 #[sqlx(type_name = "record")]
 pub struct Genre {
     pub name: String,
+    /// Stable identity across spelling variants in different libraries.
+    pub key: String,
     pub movies: i64,
     pub series: i64,
 }
@@ -38,6 +40,39 @@ pub struct Facets {
 /// Only scanned tracks provide language evidence. Sidecar delivery indices
 /// outlive their files and cannot establish current subtitle availability.
 pub async fn load(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Result<Facets> {
+    Ok(snapshot(pool, actor, filter, None).await?.choices)
+}
+
+/// A genre detail can name a folder with no visible children.
+pub async fn genre(pool: &PgPool, actor: Uuid, name: String) -> sqlx::Result<Genre> {
+    let result = snapshot(pool, actor, &Filter::default(), Some(&name)).await?;
+    let key = result.requested_key.ok_or(sqlx::Error::RowNotFound)?;
+    Ok(result
+        .choices
+        .genres
+        .into_iter()
+        .find(|g| g.key == key)
+        .unwrap_or(Genre {
+            name,
+            key,
+            movies: 0,
+            series: 0,
+        }))
+}
+
+#[derive(sqlx::FromRow)]
+struct Snapshot {
+    #[sqlx(flatten)]
+    choices: Facets,
+    requested_key: Option<String>,
+}
+
+async fn snapshot(
+    pool: &PgPool,
+    actor: Uuid,
+    filter: &Filter<'_>,
+    requested: Option<&str>,
+) -> sqlx::Result<Snapshot> {
     sqlx::query_as(
         r#"WITH visible AS (
              SELECT i.id,i.kind,m.genres,
@@ -61,7 +96,7 @@ pub async fn load(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Resu
              WHERE $3 AND t.kind IN ('audio','subtitle') AND t.enabled IS NOT FALSE
          )
          SELECT ARRAY(
-             SELECT ROW(min(name COLLATE "C"),
+             SELECT ROW(min(name COLLATE "C"), casefold(name COLLATE "pg_unicode_fast"),
                         count(DISTINCT id) FILTER (WHERE kind='movie'),
                         count(DISTINCT id) FILTER (WHERE kind='series'))
              FROM visible CROSS JOIN LATERAL unnest(genres) g(name)
@@ -78,12 +113,14 @@ pub async fn load(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Resu
          ) AS years,
          ARRAY(SELECT code FROM languages WHERE kind='audio' ORDER BY code) AS audio,
          ARRAY(SELECT code FROM languages WHERE kind='subtitle' ORDER BY code) AS subtitles,
-         (SELECT count(*) FROM visible) AS total"#,
+         (SELECT count(*) FROM visible) AS total,
+         casefold($5::text COLLATE "pg_unicode_fast") AS requested_key"#,
     )
     .bind(actor)
     .bind(filter.parent_id)
     .bind(filter.recursive)
     .bind(filter.kinds)
+    .bind(requested)
     .fetch_one(pool)
     .await
 }

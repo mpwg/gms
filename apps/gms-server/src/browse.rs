@@ -610,8 +610,10 @@ impl Catalog {
                 });
             }
         }
+        let genres_by_id = facets::selected_genres(self, &self.selection.genre_ids).await?;
         let filter = Filter {
             parent_id: self.parent_id(),
+            genres_by_id: genres_by_id.as_deref(),
             is_favorite: options.is_favorite,
             search_term: options.search_term.as_deref(),
             genres: &self.selection.genres,
@@ -640,6 +642,7 @@ async fn items(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
         && catalog.include_item_types.is_none()
         && catalog.options.is_favorite.is_none()
         && catalog.selection.genres.is_empty()
+        && catalog.selection.genre_ids.is_empty()
         && catalog.selection.years.is_empty()
     {
         return views(catalog).await;

@@ -5,7 +5,7 @@
 use axum::{Json, Router, extract::Path, http::Uri, response::Result as HttpResult, routing::get};
 use gms_store::browse::{
     Filter, SortDirection,
-    facets::{self, Facets, Genre, Year},
+    facets::{self, Facets, Year},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -13,7 +13,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{Catalog, ItemPage, id, selection::Selection, unavailable};
-use crate::validation;
+use crate::{ApiResult, validation};
 
 pub(super) fn routes() -> Router<PgPool> {
     Router::new()
@@ -27,16 +27,43 @@ pub(super) fn routes() -> Router<PgPool> {
 
 // Each virtual folder has the same ID in a filter, a list and a detail.
 // Its name is independent of the requesting user and of the current counts.
-fn folder_id(server: Uuid, kind: &str, name: &str) -> String {
+fn folder_id(server: Uuid, kind: &str, key: &str) -> Uuid {
     let digest = Sha256::new()
         .chain_update(server.as_bytes())
         .chain_update(kind)
         .chain_update([0])
-        .chain_update(name.to_lowercase())
+        .chain_update(key)
         .finalize();
     let mut bytes = [0; 16];
     bytes.copy_from_slice(&digest[..16]);
-    id(uuid::Builder::from_custom_bytes(bytes).into_uuid())
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
+/// Keep ID and name selections independent. A film can satisfy them
+/// through two different genres. Never resolve a name outside the grant.
+pub(super) async fn selected_genres(c: &Catalog, ids: &[Uuid]) -> ApiResult<Option<Vec<String>>> {
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let requested: std::collections::HashSet<_> = ids.iter().copied().collect();
+    let choices = facets::load(
+        &c.pool,
+        c.actor,
+        &Filter {
+            kinds: &["movie", "series"],
+            ..Filter::default()
+        },
+    )
+    .await
+    .map_err(unavailable)?;
+    Ok(Some(
+        choices
+            .genres
+            .into_iter()
+            .filter(|g| requested.contains(&folder_id(c.server, "Genre", &g.key)))
+            .map(|g| g.name)
+            .collect(),
+    ))
 }
 
 #[derive(Default)]
@@ -195,7 +222,7 @@ async fn filters(c: Catalog, uri: Uri) -> HttpResult<Json<Value>> {
         .into_iter()
         .map(|g| {
             json!({
-                "Name":g.name,"Id":folder_id(c.server,"Genre",&g.name)
+                "Name":g.name,"Id":id(folder_id(c.server,"Genre",&g.key))
             })
         })
         .collect();
@@ -205,8 +232,8 @@ async fn filters(c: Catalog, uri: Uri) -> HttpResult<Json<Value>> {
     ))
 }
 
-fn folder(c: &Catalog, kind: &str, name: &str, detail: bool) -> Value {
-    let key = folder_id(c.server, kind, name);
+fn folder(c: &Catalog, kind: &str, name: &str, identity: &str, detail: bool) -> Value {
+    let key = id(folder_id(c.server, kind, identity));
     let mut result = json!({
         "Name":name,"Id":key,"ServerId":id(c.server),"Type":kind,"ChannelId":null,
         "ImageTags":{},"BackdropImageTags":[],"ImageBlurHashes":{},
@@ -258,7 +285,7 @@ async fn genres(c: Catalog, uri: Uri) -> HttpResult<Json<ItemPage>> {
     });
     let total = genres.len() as i64;
     Ok(options.page(&c, genres, total, |g| {
-        let mut item = folder(&c, "Genre", &g.name, false);
+        let mut item = folder(&c, "Genre", &g.name, &g.key, false);
         if options.counts || !options.include.is_empty() {
             counts(&mut item, g.movies, g.series, 0);
         }
@@ -267,19 +294,10 @@ async fn genres(c: Catalog, uri: Uri) -> HttpResult<Json<ItemPage>> {
 }
 
 async fn genre(c: Catalog, Path(name): Path<String>) -> HttpResult<Json<Value>> {
-    let folded = name.to_lowercase();
-    let g = Choices::default()
-        .load(&c)
-        .await?
-        .genres
-        .into_iter()
-        .find(|g| g.name.to_lowercase() == folded)
-        .unwrap_or(Genre {
-            name,
-            movies: 0,
-            series: 0,
-        });
-    let mut item = folder(&c, "Genre", &g.name, true);
+    let g = facets::genre(&c.pool, c.actor, name)
+        .await
+        .map_err(unavailable)?;
+    let mut item = folder(&c, "Genre", &g.name, &g.key, true);
     counts(&mut item, g.movies, g.series, 0);
     Ok(Json(item))
 }
@@ -288,7 +306,8 @@ async fn years(c: Catalog, uri: Uri) -> HttpResult<Json<ItemPage>> {
     let options = Choices::parse(&uri)?;
     let values = options.load(&c).await?;
     Ok(options.page(&c, values.years, values.total, |y| {
-        folder(&c, "Year", &y.year.to_string(), false)
+        let name = y.year.to_string();
+        folder(&c, "Year", &name, &name, false)
     }))
 }
 
@@ -308,7 +327,8 @@ async fn year(c: Catalog, Path(raw): Path<String>) -> HttpResult<Json<Value>> {
             series: 0,
             episodes: 0,
         });
-    let mut item = folder(&c, "Year", &year.to_string(), true);
+    let name = year.to_string();
+    let mut item = folder(&c, "Year", &name, &name, true);
     counts(&mut item, y.movies, y.series, y.episodes);
     Ok(Json(item))
 }

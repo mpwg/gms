@@ -18,6 +18,7 @@ use uuid::Uuid;
 fn genre(name: &str, movies: i64, series: i64) -> Genre {
     Genre {
         name: name.into(),
+        key: name.to_ascii_lowercase(),
         movies,
         series,
     }

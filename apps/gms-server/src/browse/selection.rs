@@ -4,11 +4,13 @@
 //! genres and years. Repeated parameters contribute to the same selection.
 
 use gms_store::browse::SortDirection;
+use uuid::Uuid;
 
 #[derive(Default)]
 pub(super) struct Selection {
     pub years: Vec<i32>,
     pub genres: Vec<String>,
+    pub genre_ids: Vec<Uuid>,
     pub sort_name: Option<SortDirection>,
 }
 
@@ -25,6 +27,14 @@ impl Selection {
                     }
                     selection.genres.push(genre.to_owned());
                 }
+            } else if key.eq_ignore_ascii_case("genreIds") {
+                // Jellyfin 12.4.0 splits IDs on commas and skips malformed tokens.
+                // A pipe belongs to the token despite the OpenAPI description.
+                selection.genre_ids.extend(
+                    value
+                        .split(',')
+                        .filter_map(|id| Uuid::parse_str(id.trim()).ok()),
+                );
             } else if key.eq_ignore_ascii_case("years") {
                 for year in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     selection.years.push(year.parse().map_err(|_| ())?);
@@ -54,4 +64,16 @@ fn first(values: &str, expected: &str) -> bool {
         .split(',')
         .next()
         .is_some_and(|s| s.trim().eq_ignore_ascii_case(expected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn genre_ids_keep_valid_neighbors_across_lists_and_repeated_parameters() {
+        let [a, b, c, d] = [1, 2, 3, 4].map(Uuid::from_u128);
+        let query = format!("GenreIds={},wrong,{b}&genreids={c},{d}%7Cwrong", a.simple());
+        assert_eq!(Selection::parse(&query).unwrap().genre_ids, [a, b, c]);
+    }
 }

@@ -173,6 +173,44 @@ async fn episode_one_is_scoped_to_its_season_and_series(pool: PgPool) -> sqlx::R
 
 #[sqlx::test]
 #[ignore = "requires a disposable PostgreSQL cluster"]
+async fn parent_series_and_season_must_all_match_the_same_episode(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let mut db = pool.acquire().await?;
+    let actor = user(&mut db, "user").await?;
+    let library_id = library(&mut db, "shows", Some(actor)).await?;
+    let (series, season, episode) = show(&mut db, library_id, 1).await?;
+    let (other_series, other_season, _) = show(&mut db, library_id, 2).await?;
+    drop(db);
+
+    // Both series have the same title, season number and episode name.
+    // Changing any one of the three UUIDs must exclude the selected row.
+    for (parent_id, series_id, season_id, found) in [
+        (library_id, series, season, true),
+        (other_series, series, season, false),
+        (library_id, other_series, season, false),
+        (library_id, series, other_season, false),
+    ] {
+        let filter = Filter {
+            parent_id: Some(parent_id),
+            series_id: Some(series_id),
+            season_id: Some(season_id),
+            recursive: true,
+            kinds: &["episode"],
+            season: Some(2),
+            search_term: Some("unset"),
+            limit: Some(1),
+            ..Filter::default()
+        };
+        let page = items(&pool, actor, &filter).await?;
+        assert_eq!(page.total, i64::from(found), "{filter:?}");
+        assert_eq!(page.items.first().map(|e| e.id), found.then_some(episode));
+    }
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
 async fn detail_and_libraries_follow_current_access(pool: PgPool) -> sqlx::Result<()> {
     let mut db = pool.acquire().await?;
     let actor = user(&mut db, "user").await?;

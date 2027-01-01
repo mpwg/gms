@@ -6,7 +6,7 @@ pub mod counts;
 pub mod facets;
 pub mod latest;
 
-use sqlx::{FromRow, PgPool, Row, postgres::PgRow};
+use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Row, postgres::PgRow};
 use uuid::Uuid;
 
 #[derive(Debug, sqlx::FromRow)]
@@ -73,6 +73,9 @@ pub struct Filter<'a> {
     /// Empty slices leave their respective filters disabled.
     pub years: &'a [i32],
     pub genres: &'a [String],
+    /// A valid but unknown genre ID resolves to an empty selection.
+    /// This condition intersects with the independent genre name filter.
+    pub genres_by_id: Option<&'a [String]>,
     pub sort_name: Option<SortDirection>,
     pub search_term: Option<&'a str>,
     /// Include descendants beyond the given parent's immediate children.
@@ -113,74 +116,129 @@ pub async fn detail(pool: &PgPool, actor: Uuid, item_id: Uuid) -> sqlx::Result<O
 }
 
 pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Result<Page> {
-    // The final left join preserves the total in the same snapshot even
-    // for an offset past the last row.
-    // A title can be present in more than one manager namespace. Respect
-    // explicit instance IDs and keep only unambiguous fields for this item.
-    let rows = sqlx::query(
-        r#"WITH visible AS (
+    if matches!(filter.genres_by_id, Some([])) {
+        return Ok(Page::default());
+    }
+
+    // Only fixed SQL fragments enter push(). Bind each value next to its
+    // predicate, especially the different UUIDs that constrain an episode.
+    let mut query = QueryBuilder::<Postgres>::new(
+        "WITH visible AS (
              SELECT i.*,
                     gms_item_sort_name(i.kind,i.index_number,i.parent_index_number,i.name,m.sort_title) AS sort_name,
                     coalesce(m.genres,'{}'::text[]) AS genres,
                     coalesce(m.year,extract(year FROM i.premiere_at AT TIME ZONE 'UTC')::integer)
                         AS production_year
-             FROM gms_catalog_entries($1) i
-             LEFT JOIN LATERAL gms_item_categories(i.id,i.library_id,i.kind) m ON i.kind IN ('movie','series')
-             WHERE (cardinality($2::uuid[]) = 0 OR i.id = ANY($2))
-               AND ($3::uuid IS NULL OR i.series_id = $3)
-               AND ($4::uuid IS NULL OR i.season_id = $4)
-               AND (cardinality($5::text[]) = 0 OR i.kind = ANY($5))
-               AND ($6::integer IS NULL OR i.parent_index_number = $6)
-               AND ($7::uuid IS NULL OR coalesce(i.parent_id, i.library_id) = $7
-                    OR ($8 AND $7 IN (i.library_id, i.series_id)))
-               AND ($9::text IS NULL OR strpos(casefold(i.name COLLATE "pg_unicode_fast"),
-                                              casefold($9 COLLATE "pg_unicode_fast")) > 0)
-               AND ($12::boolean IS NULL OR $12 = EXISTS (
-                   SELECT FROM user_item_data d
-                   WHERE d.user_id = $1 AND d.item_id = i.id AND d.is_favorite
-               ))
-               AND (NOT $13 OR (i.kind='episode' AND i.premiere_at >= now()))
-         ), matches AS (
-             SELECT * FROM visible
-             WHERE (cardinality($14::integer[])=0 OR production_year=ANY($14))
-               AND (cardinality($15::text[])=0 OR EXISTS (
-                   SELECT FROM unnest(genres) g(name)
-                   JOIN unnest($15) requested(name)
-                     ON casefold(g.name COLLATE "pg_unicode_fast")
-                        = casefold(requested.name COLLATE "pg_unicode_fast")
-               ))
-         ), page AS (
-             SELECT *, row_number() OVER (
-                 ORDER BY CASE WHEN NOT $16::boolean THEN sort_name COLLATE "pg_unicode_fast" END,
-                          CASE WHEN $16 THEN sort_name COLLATE "pg_unicode_fast" END DESC,
-                          CASE WHEN $13 THEN premiere_at END,
-                          parent_index_number, index_number, name, id
-             ) AS position
-             FROM matches ORDER BY position LIMIT $10 OFFSET $11
-         )
+             FROM gms_catalog_entries(",
+    );
+    query.push_bind(actor).push(
+        ") i LEFT JOIN LATERAL gms_item_categories(i.id,i.library_id,i.kind) m
+           ON i.kind IN ('movie','series') WHERE true",
+    );
+    restrict_items(&mut query, actor, filter);
+    query.push("), matches AS (SELECT * FROM visible WHERE true");
+    restrict_categories(&mut query, filter);
+    query.push("), page AS (SELECT *, row_number() OVER (ORDER BY ");
+    if let Some(direction) = filter.sort_name {
+        query.push(match direction {
+            SortDirection::Ascending => r#"sort_name COLLATE "pg_unicode_fast", "#,
+            SortDirection::Descending => r#"sort_name COLLATE "pg_unicode_fast" DESC, "#,
+        });
+    }
+    if filter.upcoming {
+        query.push("premiere_at, ");
+    }
+    query
+        .push(
+            "parent_index_number, index_number, name, id) AS position
+                FROM matches ORDER BY position LIMIT ",
+        )
+        .push_bind(filter.limit.map(i64::from))
+        .push(" OFFSET ")
+        .push_bind(i64::from(filter.start_index))
+        .push(
+            ")
          SELECT counts.total, page.*
          FROM (SELECT count(*) AS total FROM matches) counts
-         LEFT JOIN page ON true ORDER BY page.position"#,
-    )
-    .bind(actor)
-    .bind(filter.ids)
-    .bind(filter.series_id)
-    .bind(filter.season_id)
-    .bind(filter.kinds)
-    .bind(filter.season)
-    .bind(filter.parent_id)
-    .bind(filter.recursive)
-    .bind(filter.search_term)
-    .bind(filter.limit.map(i64::from))
-    .bind(i64::from(filter.start_index))
-    .bind(filter.is_favorite)
-    .bind(filter.upcoming)
-    .bind(filter.years)
-    .bind(filter.genres)
-    .bind(filter.sort_name.map(|direction| direction == SortDirection::Descending))
-    .fetch_all(pool)
-    .await?;
-    page_from_rows(rows)
+         LEFT JOIN page ON true ORDER BY page.position",
+        );
+    page_from_rows(query.build().fetch_all(pool).await?)
+}
+
+fn restrict_items(query: &mut QueryBuilder<Postgres>, actor: Uuid, filter: &Filter<'_>) {
+    if !filter.ids.is_empty() {
+        query
+            .push(" AND i.id = ANY(")
+            .push_bind(filter.ids)
+            .push(")");
+    }
+    if let Some(series) = filter.series_id {
+        query.push(" AND i.series_id = ").push_bind(series);
+    }
+    if let Some(season) = filter.season_id {
+        query.push(" AND i.season_id = ").push_bind(season);
+    }
+    if !filter.kinds.is_empty() {
+        query
+            .push(" AND i.kind = ANY(")
+            .push_bind(filter.kinds)
+            .push(")");
+    }
+    if let Some(number) = filter.season {
+        query
+            .push(" AND i.parent_index_number = ")
+            .push_bind(number);
+    }
+    if let Some(parent) = filter.parent_id {
+        if filter.recursive {
+            query
+                .push(" AND ")
+                .push_bind(parent)
+                .push(" IN (i.parent_id,i.library_id,i.series_id)");
+        } else {
+            query
+                .push(" AND coalesce(i.parent_id,i.library_id) = ")
+                .push_bind(parent);
+        }
+    }
+    if let Some(term) = filter.search_term {
+        query
+            .push(r#" AND strpos(casefold(i.name COLLATE "pg_unicode_fast"),casefold("#)
+            .push_bind(term)
+            .push(r#" COLLATE "pg_unicode_fast")) > 0"#);
+    }
+    if let Some(favorite) = filter.is_favorite {
+        query
+            .push(" AND ")
+            .push_bind(favorite)
+            .push(" = EXISTS (SELECT FROM user_item_data d WHERE d.user_id = ")
+            .push_bind(actor)
+            .push(" AND d.item_id = i.id AND d.is_favorite)");
+    }
+    if filter.upcoming {
+        query.push(" AND i.kind='episode' AND i.premiere_at >= now()");
+    }
+}
+
+fn restrict_categories(query: &mut QueryBuilder<Postgres>, filter: &Filter<'_>) {
+    if !filter.years.is_empty() {
+        query
+            .push(" AND production_year = ANY(")
+            .push_bind(filter.years)
+            .push(")");
+    }
+    for genres in [filter.genres, filter.genres_by_id.unwrap_or_default()] {
+        if genres.is_empty() {
+            continue;
+        }
+        query
+            .push(" AND EXISTS (SELECT FROM unnest(genres) g(name) JOIN unnest(")
+            .push_bind(genres)
+            .push(
+                r#") requested(name) ON casefold(g.name COLLATE "pg_unicode_fast")
+                 = casefold(requested.name COLLATE "pg_unicode_fast"))"#,
+            );
+    }
 }
 
 /// A left join returns a null item ID on an empty page, preserving the total.

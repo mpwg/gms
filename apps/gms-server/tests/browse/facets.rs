@@ -170,3 +170,36 @@ async fn facet_requests_require_a_session_and_report_invalid_parameters(pool: Pg
             .await;
     }
 }
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn genre_identity_follows_the_same_unicode_rules_as_the_item_filter(pool: PgPool) {
+    let c = sample(&pool).await;
+    sqlx::query("UPDATE managed_titles SET genres=ARRAY['Straße'] WHERE sort_title='A'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let catalog = c.read("/Genres").await;
+    let original = &catalog["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["Name"] == "Straße")
+        .unwrap()["Id"];
+    let detail = c.read("/Genres/STRASSE").await;
+    assert_eq!(detail["Id"], *original);
+    assert_eq!(detail["MovieCount"], 1);
+    let path = format!(
+        "/Items?genreIds={}&includeItemTypes=Movie",
+        original.as_str().unwrap()
+    );
+    assert_eq!(c.read(&path).await["TotalRecordCount"], 1);
+    sqlx::query("UPDATE managed_titles SET genres=ARRAY['STRASSE'] WHERE sort_title='B'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let changed = c.read("/Genres/Stra%C3%9Fe").await;
+    assert_eq!(changed["Id"], *original);
+    assert_eq!(changed["MovieCount"], 2);
+    assert_eq!(c.read(&path).await["TotalRecordCount"], 2);
+}

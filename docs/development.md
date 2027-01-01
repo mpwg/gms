@@ -380,6 +380,14 @@ search and Next Up both read `gms_catalog_entries`. The session code locks
 the current account and device while replacing a token. The PostgreSQL
 tests cover the resulting behaviour across concurrent connections.
 
+The [catalog query](../crates/gms-store/src/browse.rs) binds each filter
+next to its predicate with [SQLx QueryBuilder](https://docs.rs/sqlx/latest/sqlx/struct.QueryBuilder.html).
+Only fixed SQL fragments go into `push`. Request values go into
+`push_bind`. Parent, series and season IDs all have the same SQL type.
+The [store tests](../crates/gms-store/tests/browse.rs) vary each ID
+independently to catch a swapped binding. The query checks and row
+decoding run against PostgreSQL. Building GMS requires no live database.
+
 ## Database tests
 
 Use a disposable PostgreSQL 19 cluster with UTF-8 encoding. Set `DATABASE_URL`
@@ -419,6 +427,9 @@ For filter choices use `/Items/Filters?parentId={libraryId}` or
 `/Items/Filters2`. Set `recursive=true` on the second endpoint to include
 the language codes of scanned audio and subtitle tracks. Browse
 `/Genres` and `/Years` or request a named folder such as `/Genres/Drama`.
+Pass genre IDs from either list of genres to `/Items?genreIds={id}`.
+Separate multiple IDs with commas. A title must also match any independent
+genre name or year filter.
 The [comparison notes](../contracts/reference/catalog.md#filter-choices-and-virtual-folders)
 list the supported fields and known differences.
 
