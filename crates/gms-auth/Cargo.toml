@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+[package]
+name = "gms-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+argon2 = { version = "0.6.0", features = ["zeroize"] }
+getrandom = "0.4.4"
+sha2 = "0.11.3"
+tokio.workspace = true
+zeroize = "1.9.2"

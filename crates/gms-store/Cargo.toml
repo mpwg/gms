@@ -8,5 +8,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+gms-auth.workspace = true
 sqlx.workspace = true
+thiserror = "2.0.30"
 uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
