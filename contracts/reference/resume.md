@@ -105,3 +105,32 @@ playbacks are unavailable. The migration uses the last recorded activity
 after a manual reset and leaves dates unknown for marks without activity.
 It uses the recorded file duration to distinguish early stops from
 completed views. An already deleted session cannot be reconstructed.
+
+## Playback and personal data errors
+
+The same reference returned empty 401 responses for anonymous calls to
+all five playback and six personal data operations below. JSON success
+and validation responses used `application/json; charset=utf-8`. Ignore
+the request-specific trace ID when comparing validation errors.
+
+| Request | Valid session and input | Invalid or absent input with a session |
+| --- | --- | --- |
+| GET /UserItems/Resume | 200, video positions as above with `mediaTypes=Video` | 400, invalid `limit` |
+| POST /Sessions/Playing | 204, count increased | 400, empty body and `playbackStartInfo` |
+| POST /Sessions/Playing/Progress | 204, position advanced | 400, empty body and `playbackProgressInfo` |
+| POST /Sessions/Playing/Stopped | 204, midpoint retained | 400, empty body and `playbackStopInfo` |
+| POST /Sessions/Playing/Ping | 204, same playback | 400, missing `playSessionId` query field |
+| GET /UserItems/{id}/UserData | 200, current viewer's state | 400, invalid `itemId` |
+| POST /UserItems/{id}/UserData | 200, favorite set and unwatched | 400, invalid `itemId` or empty JSON body and `userDataDto`. Missing content type and body gave 415. |
+| POST /UserFavoriteItems/{id} | 200, favorite true even on repeat | 400, invalid `itemId` |
+| DELETE /UserFavoriteItems/{id} | 200, favorite false | 400, invalid `itemId` |
+| POST /UserPlayedItems/{id} | 200, played true and count one | 400, invalid `itemId` |
+| DELETE /UserPlayedItems/{id} | 200, played false and count zero | 400, invalid `itemId` |
+
+Use the literal `wrong` in the item path with otherwise valid input.
+An absent JSON body has an empty-key error as well as a required field.
+For Ping, request a fresh play session and send its identifier after
+start and before stop. The three calls returned 204 and one play was
+recorded. GMS tests also require denied writes to leave state unchanged.
+The resume comparison covers video results. Unfiltered series and season
+entries and every possible query option are outside this comparison.

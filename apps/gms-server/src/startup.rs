@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use crate::{ApiResult, account_status, sessions};
+use crate::{ApiResult, account_status, sessions, validation};
 use axum::{
     Extension, Json,
     extract::{State, rejection::JsonRejection},
@@ -92,17 +92,7 @@ pub async fn configuration(
 fn required<T>(input: Input<T>, field: &str) -> HttpResult<T> {
     match input {
         Ok(Json(value)) => Ok(value),
-        Err(_) => Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "type":"https://tools.ietf.org/html/rfc9110#section-15.5.1",
-                "title":"One or more validation errors occurred.",
-                "status":400,
-                "errors":{"":["A non-empty request body is required."],
-                          (field):[format!("The {field} field is required.")]}
-            })),
-        )
-            .into()),
+        Err(_) => Err(validation::missing(field, true).into()),
     }
 }
 

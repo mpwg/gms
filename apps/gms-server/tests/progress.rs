@@ -9,6 +9,7 @@ use axum::{
     Router,
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
+    response::Response,
 };
 use gms_store::{
     accounts,
@@ -24,16 +25,11 @@ use uuid::Uuid;
 const START: &str = "/Sessions/Playing";
 const PROGRESS: &str = "/Sessions/Playing/Progress";
 const STOP: &str = "/Sessions/Playing/Stopped";
+const PING: &str = "/Sessions/Playing/Ping";
 const RESUME: &str = "/UserItems/Resume";
 const MINUTE: i64 = 600_000_000;
 
-async fn request(
-    app: &Router,
-    login: Option<&Login>,
-    path: &str,
-    body: Option<Value>,
-    expected: StatusCode,
-) -> Value {
+async fn send(app: &Router, login: Option<&Login>, path: &str, body: Option<String>) -> Response {
     let mut request = if path.starts_with(RESUME) {
         Request::get(path)
     } else {
@@ -47,15 +43,24 @@ async fn request(
     }
     let body = if let Some(body) = body {
         request = request.header(header::CONTENT_TYPE, "application/json");
-        Body::from(body.to_string())
+        Body::from(body)
     } else {
         Body::empty()
     };
-    let response = app
-        .clone()
+    app.clone()
         .oneshot(request.body(body).unwrap())
         .await
-        .unwrap();
+        .unwrap()
+}
+
+async fn request(
+    app: &Router,
+    login: Option<&Login>,
+    path: &str,
+    body: Option<Value>,
+    expected: StatusCode,
+) -> Value {
+    let response = send(app, login, path, body.map(|value| value.to_string())).await;
     assert_eq!(response.status(), expected, "{path}");
     if expected == StatusCode::OK {
         assert_eq!(
@@ -292,6 +297,71 @@ async fn second_device_reads_a_confirmed_stop_immediately_and_after_restart(pool
     );
 }
 
+async fn missing_input(response: Response, path: &str) -> Value {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/json; charset=utf-8",
+        "{path}"
+    );
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let problem: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        problem["type"],
+        "https://tools.ietf.org/html/rfc9110#section-15.5.1"
+    );
+    assert_eq!(problem["title"], "One or more validation errors occurred.");
+    assert_eq!(problem["status"], 400);
+    problem["errors"].clone()
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn missing_playback_inputs_require_auth_and_preserve_the_active_session(pool: PgPool) {
+    let fixture = Fixture::new(&pool).await;
+    let play = fixture.reserve(&pool).await;
+    fixture.report(START, play, Some(MINUTE)).await;
+
+    // Unmodified Jellyfin 12.4.0 returns field errors for authenticated
+    // empty POSTs. Only missing request bodies also have an empty key.
+    for (path, field) in [
+        (START, "playbackStartInfo"),
+        (PROGRESS, "playbackProgressInfo"),
+        (STOP, "playbackStopInfo"),
+        (PING, "playSessionId"),
+    ] {
+        request(&fixture.app, None, path, None, StatusCode::UNAUTHORIZED).await;
+        let response = send(&fixture.app, Some(&fixture.viewer), path, None).await;
+        let errors = missing_input(response, path).await;
+        assert_eq!(
+            errors[field],
+            json!([format!("The {field} field is required.")])
+        );
+        if path == PING {
+            assert!(errors.get("").is_none());
+        } else {
+            assert_eq!(errors[""], json!(["A non-empty request body is required."]));
+            let typed = send(
+                &fixture.app,
+                Some(&fixture.viewer),
+                path,
+                Some(String::new()),
+            )
+            .await;
+            assert_eq!(missing_input(typed, path).await, errors);
+        }
+        fixture
+            .check_resume(&fixture.app, &fixture.viewer, MINUTE)
+            .await;
+    }
+
+    fixture.report(PROGRESS, play, Some(2 * MINUTE)).await;
+    fixture.report(STOP, play, None).await;
+    fixture
+        .check_resume(&fixture.app, &fixture.viewer, 2 * MINUTE)
+        .await;
+}
+
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
 async fn progress_endpoints_reject_missing_auth_invalid_input_and_spoofed_identity(pool: PgPool) {
@@ -309,9 +379,17 @@ async fn progress_endpoints_reject_missing_auth_invalid_input_and_spoofed_identi
             StatusCode::UNAUTHORIZED,
         )
         .await;
-        for body in [None, Some(json!({})), Some(fixture.body(play, Some(-1)))] {
-            request(app, viewer, path, body, StatusCode::BAD_REQUEST).await;
+        for body in [json!({}), fixture.body(play, Some(-1))] {
+            request(app, viewer, path, Some(body), StatusCode::BAD_REQUEST).await;
         }
+        let malformed = send(app, viewer, path, Some("{".into())).await;
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            to_bytes(malformed.into_body(), 4096)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let mut spoof = valid.clone();
         spoof["UserId"] = json!(fixture.admin);
         request(app, viewer, path, Some(spoof), StatusCode::FORBIDDEN).await;
@@ -336,7 +414,6 @@ async fn progress_endpoints_reject_missing_auth_invalid_input_and_spoofed_identi
         "/UserItems/Resume?userId=bad",
         "/UserItems/Resume?enableImages=bad",
         "/UserItems/Resume?EnableUserData=bad",
-        "/Sessions/Playing/Ping",
         "/Sessions/Playing/Ping?playSessionId=bad",
     ] {
         request(app, viewer, path, None, StatusCode::BAD_REQUEST).await;

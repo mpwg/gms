@@ -3,12 +3,14 @@
 //! Local HTTP contracts for #44, based on the Jellyfin OpenAPI 12.4.0
 //! UserItemDataDto and UpdateUserItemDataDto schemas at
 //! https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json.
-//! The repeat and undo expectations use the Jellyfin 12.4.0 reference run.
+//! Repeat, undo and validation responses use the Jellyfin 12.4.0 reference
+//! run with synthetic accounts. Server-specific trace IDs are omitted.
 
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
+    response::Response,
 };
 use gms_store::{
     accounts,
@@ -20,6 +22,32 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+async fn send(
+    app: &Router,
+    login: Option<&Login>,
+    method: &str,
+    path: &str,
+    json_body: Option<String>,
+) -> Response {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(login) = login {
+        request = request.header(
+            header::AUTHORIZATION,
+            format!(r#"MediaBrowser Token="{}""#, login.token),
+        );
+    }
+    let body = if let Some(body) = json_body {
+        request = request.header(header::CONTENT_TYPE, "application/json");
+        Body::from(body)
+    } else {
+        Body::empty()
+    };
+    app.clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap()
+}
+
 async fn request(
     app: &Router,
     login: Option<&Login>,
@@ -28,25 +56,11 @@ async fn request(
     body: Option<Value>,
     expected: StatusCode,
 ) -> Value {
-    let mut request = Request::builder().method(method).uri(path);
-    if let Some(login) = login {
-        request = request.header(
-            header::AUTHORIZATION,
-            format!(r#"MediaBrowser Token="{}""#, login.token),
-        );
-    }
-    let body = if let Some(body) = body {
-        request = request.header(header::CONTENT_TYPE, "application/json");
-        Body::from(body.to_string())
-    } else {
-        Body::empty()
-    };
-    let response = app
-        .clone()
-        .oneshot(request.body(body).unwrap())
-        .await
-        .unwrap();
+    let response = send(app, login, method, path, body.map(|v| v.to_string())).await;
     assert_eq!(response.status(), expected, "{method} {path}");
+    if expected == StatusCode::UNAUTHORIZED {
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "0");
+    }
     if expected == StatusCode::OK {
         let content_type = response.headers()[header::CONTENT_TYPE].to_str().unwrap();
         assert_eq!(content_type.split(';').next(), Some("application/json"));
@@ -58,6 +72,16 @@ async fn request(
         assert!(bytes.is_empty(), "unexpected body for {method} {path}");
         Value::Null
     }
+}
+
+async fn assert_problem(response: Response, status: StatusCode, expected: Value) {
+    assert_eq!(response.status(), status);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/json; charset=utf-8"
+    );
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
 }
 
 async fn login(pool: &PgPool, name: &str) -> Login {
@@ -292,14 +316,24 @@ async fn every_user_data_route_is_session_bound_and_checks_access_and_identifier
             StatusCode::FORBIDDEN,
         )
         .await;
-        let invalid = template.replace("{id}", "invalid");
-        request(
+        let invalid = template.replace("{id}", "wrong");
+        let response = send(
             &f.app,
             Some(&f.a),
             method,
             &invalid,
-            body.clone(),
+            body.as_ref().map(Value::to_string),
+        )
+        .await;
+        assert_problem(
+            response,
             StatusCode::BAD_REQUEST,
+            json!({
+                "type":"https://tools.ietf.org/html/rfc9110#section-15.5.1",
+                "title":"One or more validation errors occurred.",
+                "status":400,
+                "errors":{"itemId":["The value 'wrong' is not valid."]}
+            }),
         )
         .await;
         request(
@@ -315,12 +349,19 @@ async fn every_user_data_route_is_session_bound_and_checks_access_and_identifier
     let path = format!("/UserItems/{}/UserData", f.item);
     let owner = Some(&f.b);
     for body in [
-        None,
-        Some(json!({})),
-        Some(json!({"Played":"false"})),
-        Some(json!({"Played":true, "itemId":Uuid::nil()})),
+        json!({}),
+        json!({"Played":"false"}),
+        json!({"Played":true, "itemId":Uuid::nil()}),
     ] {
-        request(&f.app, owner, "POST", &path, body, StatusCode::BAD_REQUEST).await;
+        request(
+            &f.app,
+            owner,
+            "POST",
+            &path,
+            Some(body),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
     }
     let body = json!({"userId":f.a.session.user_id,"Played":true});
     request(
@@ -335,6 +376,80 @@ async fn every_user_data_route_is_session_bound_and_checks_access_and_identifier
     let saved = f.call(&f.b, "GET", &path).await;
     assert_eq!(saved["Played"], false);
     assert_eq!(saved["IsFavorite"], false);
+    let entries: i64 = sqlx::query_scalar("SELECT count(*) FROM user_item_data")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(entries, 0);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn missing_user_data_json_body_returns_both_required_field_errors(pool: PgPool) {
+    let f = Fixture::new(&pool, "movies").await;
+    let path = format!("/UserItems/{}/UserData", f.item);
+    let saved = f
+        .call(&f.a, "POST", &format!("/UserPlayedItems/{}", f.item))
+        .await;
+    let response = send(&f.app, Some(&f.a), "POST", &path, Some(String::new())).await;
+    assert_problem(
+        response,
+        StatusCode::BAD_REQUEST,
+        json!({
+            "type":"https://tools.ietf.org/html/rfc9110#section-15.5.1",
+            "title":"One or more validation errors occurred.",
+            "status":400,
+            "errors":{
+                "":["A non-empty request body is required."],
+                "userDataDto":["The userDataDto field is required."]
+            }
+        }),
+    )
+    .await;
+    let malformed = send(&f.app, Some(&f.a), "POST", &path, Some("{".into())).await;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        to_bytes(malformed.into_body(), 4096)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(f.call(&f.a, "GET", &path).await, saved);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn update_checks_auth_before_media_type_and_media_type_before_id(pool: PgPool) {
+    let f = Fixture::new(&pool, "movies").await;
+    let path = format!("/UserItems/{}/UserData", f.item);
+    let saved = f
+        .call(&f.a, "POST", &format!("/UserFavoriteItems/{}", f.item))
+        .await;
+    for uri in [path.as_str(), "/UserItems/wrong/UserData"] {
+        request(&f.app, None, "POST", uri, None, StatusCode::UNAUTHORIZED).await;
+        let spoof = format!("{uri}?UserId={}", f.b.session.user_id);
+        request(
+            &f.app,
+            Some(&f.a),
+            "POST",
+            &spoof,
+            None,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        let response = send(&f.app, Some(&f.a), "POST", uri, None).await;
+        assert_problem(
+            response,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            json!({
+                "type":"https://tools.ietf.org/html/rfc9110#section-15.5.16",
+                "title":"Unsupported Media Type",
+                "status":415
+            }),
+        )
+        .await;
+        assert_eq!(f.call(&f.a, "GET", &path).await, saved);
+    }
 }
 
 #[sqlx::test(migrations = false)]

@@ -13,6 +13,7 @@ mod progress;
 mod sessions;
 mod startup;
 mod user_data;
+mod validation;
 
 use axum::{
     Router,

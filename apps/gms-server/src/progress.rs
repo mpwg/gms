@@ -4,8 +4,10 @@
 
 use axum::{
     Json, Router,
-    extract::{FromRequestParts, Query, rejection::JsonRejection},
+    body::HttpBody,
+    extract::{FromRequest, FromRequestParts, Query, Request},
     http::{StatusCode, request::Parts},
+    response::Result as HttpResult,
     routing::{get, post},
 };
 use gms_store::progress::{self, Event, Playback};
@@ -14,7 +16,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{ApiResult, browse::Catalog, sessions};
+use crate::{ApiResult, browse::Catalog, sessions, validation};
 
 pub fn routes() -> Router<PgPool> {
     Router::new()
@@ -78,18 +80,21 @@ impl FromRequestParts<PgPool> for Viewer {
     }
 }
 
-type Payload = Result<Json<Report>, JsonRejection>;
-
 impl Viewer {
-    fn playback(&self, body: Payload) -> ApiResult<(Playback, Option<i64>)> {
-        let Json(report) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    async fn playback(&self, request: Request, field: &str) -> HttpResult<(Playback, Option<i64>)> {
+        if request.body().is_end_stream() {
+            return Err(validation::missing(field, true).into());
+        }
+        let Json(report) = Json::<Report>::from_request(request, &())
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
         if report.user_id.is_some_and(|id| id != self.actor)
             || report.session_id.is_some_and(|id| id != self.session_id)
         {
-            return Err(StatusCode::FORBIDDEN);
+            return Err(StatusCode::FORBIDDEN.into());
         }
         if report.position_ticks.is_some_and(|ticks| ticks < 0) {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(StatusCode::BAD_REQUEST.into());
         }
         Ok((
             Playback {
@@ -103,40 +108,40 @@ impl Viewer {
         ))
     }
 
-    async fn report(&self, play: Playback, event: Event) -> ApiResult<StatusCode> {
+    async fn report(&self, play: Playback, event: Event) -> HttpResult<StatusCode> {
         accepted(progress::report(&self.pool, play, event).await)
     }
 }
 
-fn accepted(result: sqlx::Result<bool>) -> ApiResult<StatusCode> {
+fn accepted(result: sqlx::Result<bool>) -> HttpResult<StatusCode> {
     match result {
         Ok(true) => Ok(StatusCode::NO_CONTENT),
-        Ok(false) => Err(StatusCode::FORBIDDEN),
-        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+        Ok(false) => Err(StatusCode::FORBIDDEN.into()),
+        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE.into()),
     }
 }
 
-async fn start(viewer: Viewer, body: Payload) -> ApiResult<StatusCode> {
-    let (play, ticks) = viewer.playback(body)?;
+async fn start(viewer: Viewer, request: Request) -> HttpResult<StatusCode> {
+    let (play, ticks) = viewer.playback(request, "playbackStartInfo").await?;
     viewer.report(play, Event::Start(ticks)).await
 }
 
-async fn update(viewer: Viewer, body: Payload) -> ApiResult<StatusCode> {
-    let (play, ticks) = viewer.playback(body)?;
+async fn update(viewer: Viewer, request: Request) -> HttpResult<StatusCode> {
+    let (play, ticks) = viewer.playback(request, "playbackProgressInfo").await?;
     let position = ticks.ok_or(StatusCode::BAD_REQUEST)?;
     viewer.report(play, Event::Progress(position)).await
 }
 
-async fn stop(viewer: Viewer, body: Payload) -> ApiResult<StatusCode> {
-    let (play, ticks) = viewer.playback(body)?;
+async fn stop(viewer: Viewer, request: Request) -> HttpResult<StatusCode> {
+    let (play, ticks) = viewer.playback(request, "playbackStopInfo").await?;
     viewer.report(play, Event::Stop(ticks)).await
 }
 
-async fn ping(viewer: Viewer) -> ApiResult<StatusCode> {
+async fn ping(viewer: Viewer) -> HttpResult<StatusCode> {
     let play = viewer
         .options
         .play_session_id
-        .ok_or(StatusCode::BAD_REQUEST)?;
+        .ok_or_else(|| validation::missing("playSessionId", false))?;
     accepted(progress::ping(&viewer.pool, viewer.actor, viewer.session_id, play).await)
 }
 

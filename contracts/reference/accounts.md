@@ -52,6 +52,7 @@ GMS does not permit replacing the owner through the wizard.
 | POST /Users/AuthenticateByName | Valid client and password returned 200 with a user, server ID, device session and token. Missing client metadata or an empty credential object returned 400. An incorrect password returned 401. A correct password after administrative disablement returned 403. No rejected sign-in created a usable session. |
 | GET /Users/Me | 200 returned the signed-in account and its policy. The missing, replaced, logged-out or disabled session returned 401. No request body or required path parameters. |
 | POST /Sessions/Logout | A valid session returned 204. A second logout, a subsequent profile request and an anonymous logout returned 401. No request body or required path parameters. |
+| DELETE /Devices | On a disposable device, the current user profile returned 200 before administrator removal. Removal by device ID returned 204. Profile and logout then returned 401 with empty bodies. A separate device still returned 200 for its own profile. |
 
 The GMS [API tests](../../apps/gms-server/tests/api.rs) compare selected
 fields, error responses and the setup role matrix. The [process tests](../../apps/gms-server/tests/identity.rs)
@@ -65,6 +66,8 @@ The product and authentication provider names identify GMS. The local
 address is advertised for a concrete listen address only. Profile
 preferences are defaults. Full policy fields and device capabilities
 remain incomplete. Expiry and explicit administrator revocation have
-[local tests](../../crates/gms-store/tests/sessions.rs). Natural expiry
+[local tests](../../crates/gms-store/tests/sessions.rs). The GMS store revokes
+sessions directly. The HTTP device management routes are tracked in
+[#91](https://github.com/mpwg/gms/issues/91). Natural expiry
 on the upstream server has not been observed. This record does not count
 as an automated replay of every response field.
