@@ -2,7 +2,12 @@
 
 //! The browser console has its own cookies and never consumes client tokens.
 
+#[macro_use]
+mod browser;
+mod users;
 mod view;
+
+use browser::Browser;
 
 use crate::{Hls, Managers, PublicOrigin};
 use axum::{
@@ -35,6 +40,7 @@ const PAGES: [(&str, &str); 5] = [
 
 pub(super) fn routes() -> Router<PgPool> {
     let mut routes = Router::new()
+        .merge(users::routes())
         .route(LOGIN, get(challenge).post(sign_in))
         .route(LOGOUT, post(sign_out))
         .route("/admin/", get(|| async { Redirect::to(HOME) }))
@@ -48,7 +54,9 @@ pub(super) fn routes() -> Router<PgPool> {
             }),
         );
     for (path, _) in PAGES {
-        routes = routes.route(path, get(page));
+        if path != users::USERS {
+            routes = routes.route(path, get(page));
+        }
     }
     routes
         .route_layer(DefaultBodyLimit::max(16 * 1024))
@@ -254,25 +262,12 @@ async fn sign_out(
 
 async fn page(
     State(pool): State<PgPool>,
-    origin: Origin,
-    headers: HeaderMap,
+    browser: Browser,
     uri: Uri,
     managers: Option<Extension<Managers>>,
     hls: Option<Extension<Hls>>,
 ) -> Response {
-    let site = match Site::check(origin, &headers, false) {
-        Ok(site) => site,
-        Err(e) => return reject(e),
-    };
-    let Some(token) = cookie(&headers, site.session) else {
-        return Redirect::to(LOGIN).into_response();
-    };
-    let login = match sessions::resolve_admin(&pool, token).await {
-        Ok(login) => login,
-        Err(SessionError::Unauthorized) => return Redirect::to(LOGIN).into_response(),
-        Err(e) => return denied(e),
-    };
-    let data = match overview::load(&pool, login.user_id).await {
+    let data = match overview::load(&pool, browser.session.user_id).await {
         Ok(data) => data,
         Err(e) => return reject(crate::account_status(e)),
     };
@@ -285,10 +280,8 @@ async fn page(
         data,
         scanning,
         remuxes,
-        user: login.username,
         hls: hls.is_some(),
         managers: managers.is_some(),
-        sign_out: form::proof(token, &site.origin, LOGOUT),
     };
-    Html(model.render(uri.path())).into_response()
+    Html(model.render(&browser, uri.path())).into_response()
 }

@@ -3,7 +3,7 @@
 //! Server-rendered administration. Only encoded text, generated identifiers
 //! and constants may enter HTML. There is no client-side application.
 
-use super::{HOME, LOGIN, LOGOUT, PAGES};
+use super::{Browser, HOME, LOGIN, LOGOUT, PAGES};
 use axum::http::StatusCode;
 use gms_store::overview::Overview;
 use std::{collections::HashSet, fmt::Write};
@@ -71,43 +71,45 @@ pub(super) struct Dashboard {
     pub(super) data: Overview,
     pub(super) scanning: Vec<Uuid>,
     pub(super) remuxes: HashSet<Uuid>,
-    pub(super) user: String,
     pub(super) hls: bool,
     pub(super) managers: bool,
-    pub(super) sign_out: String,
+}
+
+pub(super) fn frame(browser: &Browser, path: &str, refresh: &str, content: &str) -> String {
+    let mut nav = String::new();
+    let mut title = "";
+    for (href, label) in PAGES {
+        let current = if href == path {
+            title = label;
+            r#" aria-current="page""#
+        } else {
+            ""
+        };
+        write!(nav, r#"<a href="{href}"{current}>{label}</a>"#).unwrap();
+    }
+    let body = format!(
+        r##"<a class="skip" href="#content">Skip to content</a>
+        <header>{BRAND}<nav aria-label="Administration">{nav}</nav>
+        <form action="{LOGOUT}" method="post"><input type="hidden" name="proof" value="{}"><span>{}</span><button class="quiet">Sign out</button></form></header>
+        <main id="content" tabindex="-1"><div class="heading"><h1>{title}</h1><a href="{}" class="refresh">Refresh</a></div>{content}</main>"##,
+        browser.proof(LOGOUT),
+        escape(&browser.session.username),
+        escape(refresh)
+    );
+    document(title, &body)
 }
 
 impl Dashboard {
-    pub(super) fn render(&self, path: &str) -> String {
-        let mut nav = String::new();
-        let mut title = "";
-        for (href, label) in PAGES {
-            let current = if href == path {
-                title = label;
-                r#" aria-current="page""#
-            } else {
-                ""
-            };
-            write!(nav, r#"<a href="{href}"{current}>{label}</a>"#).unwrap();
-        }
-        let mut body = format!(
-            r##"<a class="skip" href="#content">Skip to content</a>
-        <header>{BRAND}<nav aria-label="Administration">{nav}</nav>
-        <form action="{LOGOUT}" method="post"><input type="hidden" name="proof" value="{}"><span>{}</span><button class="quiet">Sign out</button></form></header>
-        <main id="content" tabindex="-1"><div class="heading"><h1>{title}</h1><a href="{path}" class="refresh">Refresh</a></div>"##,
-            self.sign_out,
-            escape(&self.user)
-        );
+    pub(super) fn render(&self, browser: &Browser, path: &str) -> String {
+        let mut body = String::new();
         match path {
             HOME=>self.overview(&mut body),
             "/admin/libraries"=>self.libraries(&mut body),
-            "/admin/users"=>write!(body,"<section><h2>Accounts</h2><p>{} registered, including disabled accounts.</p></section>",self.data.users).unwrap(),
             "/admin/migration"=>body.push_str("<section><h2>Plex import</h2><p>Migration is unavailable in this build.</p></section>"),
             "/admin/server"=>self.server(&mut body),
             _=>unreachable!("only registered dashboard routes are rendered"),
         };
-        body.push_str("</main>");
-        document(title, &body)
+        frame(browser, path, path, &body)
     }
 
     fn overview(&self, out: &mut String) {

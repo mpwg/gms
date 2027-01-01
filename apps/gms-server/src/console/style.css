@@ -95,3 +95,15 @@ button:hover { background: #d3ffac; }
     li { flex-wrap: wrap; gap: .6rem; }
     li div:first-child { flex-basis: 100%; }
 }
+
+.columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.2rem; align-items: start; }
+section form, details { margin-top: 1.25rem; }
+li form { margin-top: 0; }
+summary { color: var(--mint); cursor: pointer; padding: .5rem 0; }
+.name { margin: .8rem 0 1.8rem; font-size: 1.55rem; }
+h3 { font-size: 1rem; margin: 1.75rem 0 .4rem; }
+.invite { max-width: 34rem; }
+.invite svg { display: block; width: min(100%, 22rem); height: auto; margin: 1.5rem 0; }
+@media (max-width: 52rem) {
+    .columns { display: block; }
+}

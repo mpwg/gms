@@ -372,6 +372,29 @@ async fn logout_token(
 /// # Errors
 /// Requires an enabled administrator and an unexpired, unrevoked session.
 pub async fn revoke(pool: &PgPool, actor: Uuid, session_id: Uuid) -> Result<(), SessionError> {
+    revoke_session(pool, actor, None, session_id).await
+}
+
+/// Revoke an active device session only if it belongs to the selected account.
+///
+/// # Errors
+/// Requires an enabled administrator. A mismatched account is treated like
+/// a missing, expired or previously revoked session.
+pub async fn revoke_device(
+    pool: &PgPool,
+    actor: Uuid,
+    user: Uuid,
+    session_id: Uuid,
+) -> Result<(), SessionError> {
+    revoke_session(pool, actor, Some(user), session_id).await
+}
+
+async fn revoke_session(
+    pool: &PgPool,
+    actor: Uuid,
+    user: Option<Uuid>,
+    session_id: Uuid,
+) -> Result<(), SessionError> {
     let mut tx = admin_transaction(pool, actor)
         .await
         .map_err(|error| match error {
@@ -380,9 +403,11 @@ pub async fn revoke(pool: &PgPool, actor: Uuid, session_id: Uuid) -> Result<(), 
         })?;
     let result = sqlx::query(
         "UPDATE sessions SET revoked_at = now()
-         WHERE id = $1 AND revoked_at IS NULL AND expires_at > now()",
+         WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2)
+           AND revoked_at IS NULL AND expires_at > now()",
     )
     .bind(session_id)
+    .bind(user)
     .execute(&mut *tx)
     .await?;
     if result.rows_affected() != 1 {

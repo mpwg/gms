@@ -298,3 +298,6 @@ async fn console_requires_configured_origin_and_keeps_malformed_forms_private(po
     );
     assert!(!page.html.contains("<b>Film"));
 }
+
+#[path = "console/users.rs"]
+mod users;

@@ -78,12 +78,16 @@ async fn replace(
     };
     limits::set(&pool, &session, user, limits)
         .await
-        .map_err(|error| match error {
-            Error::Unauthorized => StatusCode::UNAUTHORIZED,
-            Error::Forbidden => StatusCode::FORBIDDEN,
-            Error::Invalid => StatusCode::BAD_REQUEST,
-            Error::NotFound => StatusCode::NOT_FOUND,
-            Error::Database(_) => StatusCode::SERVICE_UNAVAILABLE,
-        })?;
+        .map_err(status)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) fn status(error: Error) -> StatusCode {
+    match error {
+        Error::Unauthorized => StatusCode::UNAUTHORIZED,
+        Error::Forbidden => StatusCode::FORBIDDEN,
+        Error::Invalid => StatusCode::BAD_REQUEST,
+        Error::NotFound => StatusCode::NOT_FOUND,
+        Error::Database(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
 }

@@ -70,6 +70,21 @@ counts for up to 50 roots. Past reports remain visible after a clean scan.
 Server shows configured components. Video transcoding and Plex migration
 are unavailable in this build.
 
+In **Users**, create a local account with a username. New users have no
+library access or password. Open the account and choose **Create invitation**
+to display a one-time link and its QR code. Replacing the invitation
+invalidates the previous one. **Set password directly** also cancels the
+invitation and revokes existing sessions. See [account activation](#account-activation).
+
+Select **Grant access** or **Remove access** for each library. Administrators
+have implicit access to all libraries. The current administrator cannot
+demote their own account. **Revoke** ends one device session.
+
+Enter a language tag such as `de-CH` or leave the field empty to follow the
+library default. [Streaming limits](#streaming-limits) accept positive whole
+numbers. Leave either field empty to remove that limit. The remote bitrate
+is in bits per second per stream. Save each section separately.
+
 ## Integration keys
 
 Set `GMS_KEY_FILE` to a private file containing exactly 32 random binary

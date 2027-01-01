@@ -8,7 +8,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{
-    accounts::{AccountError, admin_transaction},
+    accounts::{AccountError, Role, admin_transaction},
     catalog::ItemKind,
 };
 
@@ -169,14 +169,49 @@ pub async fn set_language(pool: &PgPool, actor: Uuid, language: Option<&str>) ->
     {
         return Err(Error::Forbidden);
     }
+    write_language(tx, actor, language).await
+}
+
+/// Let an enabled administrator set or clear any existing account's preference,
+/// including a disabled account's.
+pub async fn set_user_language(
+    pool: &PgPool,
+    actor: Uuid,
+    user: Uuid,
+    language: Option<&str>,
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    // Two administrators can edit each other. Lock both accounts in ID order.
+    let accounts: Vec<(Uuid, Role, bool)> = sqlx::query_as(
+        "SELECT id,role,enabled FROM users WHERE id IN ($1,$2)
+         ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(actor)
+    .bind(user)
+    .fetch_all(&mut *tx)
+    .await?;
+    if !accounts.contains(&(actor, Role::Admin, true)) {
+        return Err(Error::Forbidden);
+    }
+    if !accounts.iter().any(|(id, _, _)| *id == user) {
+        return Err(Error::Invalid);
+    }
+    write_language(tx, user, language).await
+}
+
+async fn write_language(
+    mut tx: Transaction<'_, Postgres>,
+    user: Uuid,
+    language: Option<&str>,
+) -> Result<(), Error> {
     match language {
         Some(tag) => sqlx::query(
             "INSERT INTO metadata_preferences(user_id,language) VALUES($1,$2)
              ON CONFLICT(user_id) DO UPDATE SET language=excluded.language",
         )
-        .bind(actor)
+        .bind(user)
         .bind(normalize(tag)?),
-        None => sqlx::query("DELETE FROM metadata_preferences WHERE user_id=$1").bind(actor),
+        None => sqlx::query("DELETE FROM metadata_preferences WHERE user_id=$1").bind(user),
     }
     .execute(&mut *tx)
     .await?;

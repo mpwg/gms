@@ -80,7 +80,7 @@ async fn private(mut response: Response) -> Response {
     response
 }
 
-fn status(error: ActivationError) -> StatusCode {
+pub(super) fn status(error: ActivationError) -> StatusCode {
     match error {
         ActivationError::Invalid => StatusCode::BAD_REQUEST,
         ActivationError::Forbidden => StatusCode::FORBIDDEN,
@@ -108,16 +108,17 @@ async fn issue(
     let token = activation::issue(&pool, actor, user)
         .await
         .map_err(status)?;
+    Ok(page("Account activation", &invitation(&origin, &token)?))
+}
+
+pub(super) fn invitation(origin: &str, token: &str) -> ApiResult<String> {
     // Both values have restricted alphabets. Never interpolate user input here.
     let url = format!("{origin}/activate/{token}");
     let image = qr::render(&url).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(page(
-        "Account activation",
-        &format!(
-            r#"<p>Share this link or scan the code. Both expire in 30 minutes or after the first successful password change.</p>
+    Ok(format!(
+        r#"<p>Share this link or scan the code. Both expire in 30 minutes or after the first successful password change.</p>
         <div role="img" aria-label="Scan to set your password">{image}</div>
         <a href="{url}">{url}</a>"#
-        ),
     ))
 }
 
