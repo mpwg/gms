@@ -65,51 +65,91 @@ impl Stamp {
 /// produce new sources requiring review, with old associations left intact.
 pub async fn scan_root(pool: &PgPool, actor: Uuid, root: Uuid) -> Result<(), ScanError> {
     accounts::require_admin(pool, actor).await?;
-    let (library, path, generation): (Uuid, String, i64) =
-        sqlx::query_as("SELECT library_id,path,scan_generation FROM media_roots WHERE id=$1")
+    let prepared = prepare(pool, root).await?;
+    let mut tx = accounts::admin_transaction(pool, actor).await?;
+    prepared.publish(&mut tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct Root {
+    id: Uuid,
+    library_id: Uuid,
+    path: String,
+    scan_generation: i64,
+}
+
+pub(crate) struct Prepared {
+    location: Root,
+    key: (u64, u64),
+    report: ScanReport,
+}
+
+pub(crate) async fn prepare(pool: &PgPool, root: Uuid) -> Result<Prepared, ScanError> {
+    let location: Root =
+        sqlx::query_as("SELECT id,library_id,path,scan_generation FROM media_roots WHERE id=$1")
             .bind(root)
             .fetch_one(pool)
             .await?;
     // No locks or database connections are held while reading the media tree.
-    let directory = std::path::PathBuf::from(&path);
+    let directory = std::path::PathBuf::from(&location.path);
     let (key, report) = tokio::task::spawn_blocking(move || snapshot(&directory))
         .await
         .map_err(|_| ScanError::Stale)??;
-    let mut tx = accounts::admin_transaction(pool, actor).await?;
-    let changed = sqlx::query(
-        "UPDATE media_roots SET scan_generation=scan_generation+1,fs_device=$5,fs_inode=$6
+    Ok(Prepared {
+        location,
+        key,
+        report,
+    })
+}
+
+impl Prepared {
+    pub(crate) async fn publish(self, db: &mut PgConnection) -> Result<(), ScanError> {
+        let Self {
+            location,
+            key,
+            report,
+        } = self;
+        let Root {
+            id: root,
+            library_id: library,
+            path,
+            scan_generation: generation,
+        } = location;
+        let changed = sqlx::query(
+            "UPDATE media_roots SET scan_generation=scan_generation+1,fs_device=$5,fs_inode=$6
          WHERE id=$1 AND library_id=$2 AND path=$3 AND scan_generation=$4 AND
          (fs_device IS NULL OR (fs_device=$5 AND fs_inode=$6))",
-    )
-    .bind(root)
-    .bind(library)
-    .bind(path)
-    .bind(generation)
-    .bind(key.0 as i64)
-    .bind(key.1 as i64)
-    .execute(&mut *tx)
-    .await?;
-    if changed.rows_affected() != 1 {
-        return Err(ScanError::Stale);
-    }
-    if !report.rejected.is_empty() {
-        let (mut containers, mut links) = (0i64, 0i64);
-        for rejection in report.rejected {
-            match rejection.reason {
-                Rejection::InvalidContainer => containers += 1,
-                Rejection::SymbolicLink => links += 1,
-            }
+        )
+        .bind(root)
+        .bind(library)
+        .bind(path)
+        .bind(generation)
+        .bind(key.0 as i64)
+        .bind(key.1 as i64)
+        .execute(&mut *db)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(ScanError::Stale);
         }
-        sqlx::query("INSERT INTO scan_incidents(root_id,generation,rejected_containers,symbolic_links)
+        if !report.rejected.is_empty() {
+            let (mut containers, mut links) = (0i64, 0i64);
+            for rejection in report.rejected {
+                match rejection.reason {
+                    Rejection::InvalidContainer => containers += 1,
+                    Rejection::SymbolicLink => links += 1,
+                }
+            }
+            sqlx::query("INSERT INTO scan_incidents(root_id,generation,rejected_containers,symbolic_links)
             VALUES ($1,$2,$3,$4)
             ON CONFLICT (root_id) DO UPDATE SET generation=EXCLUDED.generation,
                  rejected_containers=EXCLUDED.rejected_containers, symbolic_links=EXCLUDED.symbolic_links,
                  recorded_at=EXCLUDED.recorded_at")
-            .bind(root).bind(generation+1).bind(containers).bind(links).execute(&mut *tx).await?;
+            .bind(root).bind(generation+1).bind(containers).bind(links).execute(&mut *db).await?;
+        }
+        reconcile(db, root, library, report.sources).await
     }
-    reconcile(&mut tx, root, library, report.sources).await?;
-    tx.commit().await?;
-    Ok(())
 }
 
 fn snapshot(path: &Path) -> Result<((u64, u64), ScanReport), ScanError> {

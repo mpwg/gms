@@ -29,6 +29,22 @@ pub(crate) fn parse(headers: &HeaderMap) -> Result<Authorization, StatusCode> {
     parse_credentials(value).ok_or(StatusCode::UNAUTHORIZED)
 }
 
+/// The built-in manager integrations duplicate the same token. Reject
+/// conflicting credentials before either credential can be used.
+pub(crate) fn integration(headers: &HeaderMap) -> Result<Authorization, StatusCode> {
+    let auth = parse(headers)?;
+    let token = auth.token.as_deref().ok_or(StatusCode::UNAUTHORIZED)?;
+    let mut copies = headers.get_all("x-mediabrowser-token").iter();
+    if copies
+        .next()
+        .is_some_and(|v| v.as_bytes() != token.as_bytes())
+        || copies.next().is_some()
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(auth)
+}
+
 fn parse_credentials(value: &str) -> Option<Authorization> {
     let (scheme, mut rest) = value.trim().split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("MediaBrowser") {

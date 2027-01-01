@@ -26,14 +26,20 @@ use crate::{ApiResult, account_status, sessions, validation};
 
 const RESUME: &str = "/UserItems/Resume";
 
-pub fn routes() -> Router<PgPool> {
+pub fn routes(pool: &PgPool) -> Router<PgPool> {
     Router::new()
         .route("/UserViews", get(views))
         .route("/UserViews/GroupingOptions", get(grouping))
         .route("/Library/MediaFolders", get(media_folders))
         .route("/Items/Root", get(root))
         .route("/Items/{itemId}", get(details))
-        .route("/Items", get(items))
+        .route(
+            "/Items",
+            get(items).layer(axum::middleware::from_fn_with_state(
+                pool.clone(),
+                crate::managers::lookup,
+            )),
+        )
         .route("/Search/Hints", get(hints))
         .route("/Shows/{seriesId}/Seasons", get(seasons))
         .route("/Shows/{seriesId}/Episodes", get(episodes))

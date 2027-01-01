@@ -97,6 +97,57 @@ revocation. The response exposes only the server name, language settings,
 wizard completion and Quick Connect availability. The full reference
 configuration schema is tracked in #97.
 
+## Import and recovery
+
+The same Linux arm64 releases used the [configured connections](../docs/development.md#radarr-and-sonarr)
+against GMS 0.1.0 and PostgreSQL 19.0. Empty service instances retrieved
+public movie and series metadata before moving to an isolated network.
+All media came from the original Rust [test generators](reference/README.md).
+Radarr and GMS shared a directory name. Sonarr saw a different path for
+the same read-only GMS mount.
+
+1. Enable the built-in connection on download, upgrade, rename and file
+   deletion. Both `POST /api/v3/notification` calls returned 201.
+   The initial full pull produced zero playable titles.
+2. Use `ManualImport` in copy mode. Assign one MP4 to the movie and one
+   MKV labelled S01E02 to episodes 2 and 3. Both commands returned 201
+   and completed successfully. The notifications triggered scans without
+   manual intervention. GMS served one movie and two distinct episodes
+   sharing one source. Each full response (200) and range 1024–1535
+   (206) matched the corresponding original byte for byte.
+3. Replay each update twice. All four responses were 204. Item, edition
+   and file IDs stayed unchanged. The service lookups each returned one
+   title with its remote directory and provider ID.
+4. Delete the movie file in Radarr. Radarr reported `hasFile: false`
+   and `movieFileId: 0`. The catalog lost the movie and its old playback
+   URL returned 404. Both episodes remained playable.
+5. Disconnect Sonarr and trigger a refresh. Its scan generation and both
+   episodes remained intact. Disconnect GMS during a second movie import
+   to miss the notification. After reconnecting, request a full refresh
+   with each service key. Both returned 204. Exactly one movie reappeared
+   with the original item ID. The new Radarr file number referred to the
+   same hard-linked bytes.
+6. Mark episode 2 played and stop episode 3 at 16:00. Enable renaming in
+   Sonarr and run `RenameFiles`. GMS retained both episode IDs and their
+   separate states at the new S01E02-E03 path. Both still served the same
+   original bytes and byte ranges.
+
+In a separate observation with a disposable listener the applications
+queried `GET /Items` with `Years`, `Fields=Path,ProviderIds`, `Recursive`
+and `IncludeItemTypes`. A new title prompted `POST /Library/Media/Updated`.
+The Sonarr payload included an `Updates` entry with `Path` and
+`UpdateType=Created`. GMS treats paths in that request as hints to
+refresh the registered instance. Only the API v3 response and an exact
+match under an approved root can establish a file link.
+
+The [HTTP tests](../apps/gms-server/tests/managed_notifications.rs)
+exercise unknown and revoked keys, invalid updates, duplicate requests
+and delayed or incomplete responses. The [store tests](../crates/gms-store/tests/managed_lookup.rs)
+cover shared roots and rollback. `POST /Library/Refresh` and
+`POST /Library/Media/Updated` currently require a configured application
+key. Interactive session support is still outstanding. The small media
+used here do not establish resolution or cut changes.
+
 ## Files outside the managed catalog
 
 The [name parser](../crates/gms-arr/src/hints.rs) collects evidence from

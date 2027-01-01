@@ -53,6 +53,12 @@ async fn admin_can_recover_and_revoke_distinct_keys_for_the_same_app(pool: PgPoo
         assert!(before.token == after.token);
         assert_eq!(before.created, after.created);
         assert_eq!(before.last_activity, after.last_activity);
+        assert_eq!(
+            gms_store::api_keys::authenticated_id(&pool, &restarted, &after.token)
+                .await
+                .unwrap(),
+            Some(after.id)
+        );
     }
     for token in ["unknown", &keys[0].token, &keys[0].token] {
         revoke(&pool, actor, token).await.unwrap();

@@ -6,12 +6,57 @@
 //! Instance boundaries, conflict checks and exact source paths are GMS rules.
 
 use gms_arr::{SnapshotError, radarr::snapshot};
+use serde_json::json;
+
+#[test]
+fn movie_year_comes_only_from_the_movie_resource() {
+    let movies = br#"[
+        {"id":1,"title":"Island","path":"/movies/Island (2024)","movieFile":{"id":7,"relativePath":"1991.mkv","year":1991}},
+        {"id":2,"title":"Wave","path":"/movies/Wave","hasFile":false,"year":0},
+        {"id":3,"title":"Sky","path":"/movies/Sky","hasFile":false,"year":1},
+        {"id":4,"title":"Oak","path":"/movies/Oak","hasFile":false,"year":9999}
+    ]"#;
+    let parsed = snapshot(movies, b"[]").unwrap();
+    assert_eq!(
+        parsed.iter().map(|movie| movie.year).collect::<Vec<_>>(),
+        [None, None, Some(1), Some(9999)]
+    );
+}
+
+#[test]
+fn malformed_movie_year_rejects_the_snapshot() {
+    for year in [
+        json!(-1),
+        json!(10000),
+        json!("2025"),
+        json!(2025.5),
+        json!(true),
+        json!(null),
+    ] {
+        let movies =
+            json!([{"id":1,"title":"Island","path":"/movies/Island","hasFile":false,"year":year}]);
+        assert_eq!(
+            snapshot(movies.to_string().as_bytes(), b"[]"),
+            Err(SnapshotError::InvalidData),
+            "year {year}"
+        );
+    }
+}
+
+#[test]
+fn repeated_movie_cannot_silently_change_year() {
+    let movies = br#"[
+        {"id":1,"title":"Island","path":"/movies/Island","hasFile":false,"year":2024},
+        {"id":1,"title":"Island","path":"/movies/Island","hasFile":false,"year":2025}
+    ]"#;
+    assert_eq!(snapshot(movies, b"[]"), Err(SnapshotError::Conflict));
+}
 
 #[test]
 fn t1_inline_file_keeps_the_api_title_and_exact_path_despite_an_unrelated_filename() {
     let movies = br#"[{
         "id":15, "title":"The Crossing", "path":"/movies/15", "tmdbId":72,
-        "hasFile":true, "movieFileId":32, "futureField":{"enabled":true},
+        "hasFile":true, "movieFileId":32, "year":2025, "futureField":{"enabled":true},
         "movieFile":{"id":32, "movieId":15, "relativePath":"Unknown.1991.mkv", "size":99}
     }]"#;
     let parsed = snapshot(movies, b"[]").unwrap();
@@ -19,6 +64,7 @@ fn t1_inline_file_keeps_the_api_title_and_exact_path_despite_an_unrelated_filena
     let movie = &parsed[0];
     assert_eq!(movie.id.get(), 15);
     assert_eq!(movie.title, "The Crossing");
+    assert_eq!(movie.year, Some(2025));
     assert_eq!(movie.path, "/movies/15");
     assert_eq!(movie.tmdb_id, Some(72));
     let file = movie.file.as_ref().unwrap();

@@ -223,15 +223,24 @@ pub async fn revoke(pool: &PgPool, actor: Uuid, token: &str) -> Result<(), Error
 /// Validate only the application credential. A successful result grants
 /// neither a login session nor the identity of the issuing administrator.
 pub async fn authenticate(pool: &PgPool, master: &MasterKey, token: &str) -> Result<bool, Error> {
+    Ok(authenticated_id(pool, master, token).await?.is_some())
+}
+
+/// Identify the registered application, never the issuing user.
+pub async fn authenticated_id(
+    pool: &PgPool,
+    master: &MasterKey,
+    token: &str,
+) -> Result<Option<i64>, Error> {
     if token.len() != 32 {
-        return Ok(false);
+        return Ok(None);
     }
     let mut tx = pool.begin().await?;
     let stored = sqlx::query_as::<_, Stored>(
         "SELECT id,app,token_digest,nonce,ciphertext FROM api_keys WHERE token_digest=$1 FOR UPDATE",
     ).bind(token_digest(token).as_slice()).fetch_optional(&mut *tx).await?;
     let Some(stored) = stored else {
-        return Ok(false);
+        return Ok(None);
     };
     // The authenticated digest links the decrypted value to the exact lookup.
     drop(stored.open(master)?);
@@ -242,5 +251,5 @@ pub async fn authenticate(pool: &PgPool, master: &MasterKey, token: &str) -> Res
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(Some(stored.id))
 }

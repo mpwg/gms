@@ -91,6 +91,54 @@ fn changed(input: &[u8], field: &str, value: Value) -> Vec<u8> {
 }
 
 #[test]
+fn series_year_comes_only_from_the_series_resource() {
+    let episodes = changed(EPISODES, "year", json!(1991));
+    let absent = snapshot(SERIES, &episodes, FILES).unwrap();
+    assert_eq!(absent[0].year, None);
+    for (year, expected) in [
+        (0, None),
+        (1, Some(1)),
+        (2025, Some(2025)),
+        (9999, Some(9999)),
+    ] {
+        let series = changed(SERIES, "year", json!(year));
+        let shows = snapshot(&series, &episodes, FILES).unwrap();
+        assert_eq!(shows[0].year, expected);
+    }
+}
+
+#[test]
+fn malformed_series_year_rejects_the_snapshot() {
+    for year in [
+        json!(-1),
+        json!(10000),
+        json!("2025"),
+        json!(2025.5),
+        json!(true),
+        json!(null),
+    ] {
+        let series = changed(SERIES, "year", year.clone());
+        assert_eq!(
+            snapshot(&series, EPISODES, FILES),
+            Err(SnapshotError::InvalidData),
+            "year {year}"
+        );
+    }
+}
+
+#[test]
+fn repeated_series_cannot_silently_change_year() {
+    let series = br#"[
+        {"id":7,"title":"Wave","path":"/shows/Wave","year":2024},
+        {"id":7,"title":"Wave","path":"/shows/Wave","year":2025}
+    ]"#;
+    assert_eq!(
+        snapshot(series, EPISODES, FILES),
+        Err(SnapshotError::Conflict)
+    );
+}
+
+#[test]
 fn explicitly_fileless_specials_are_kept_without_an_external_id() {
     let series = changed(SERIES, "tvdbId", json!(0));
     let special = br#"[{"id":11,"seriesId":7,"seasonNumber":0,"episodeNumber":1,"title":"Behind the scenes","hasFile":false}]"#;

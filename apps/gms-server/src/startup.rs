@@ -80,18 +80,8 @@ pub async fn system_configuration(
     master: Option<Extension<Arc<MasterKey>>>,
     headers: HeaderMap,
 ) -> ApiResult<Json<SystemConfiguration>> {
-    // Both observed media managers send the same credential twice.
-    // A conflicting secondary header must never select a different identity.
-    let auth = authorization::parse(&headers)?;
+    let auth = authorization::integration(&headers)?;
     let token = auth.token.as_deref().ok_or(StatusCode::UNAUTHORIZED)?;
-    let mut copies = headers.get_all("x-mediabrowser-token").iter();
-    if copies
-        .next()
-        .is_some_and(|v| v.as_bytes() != token.as_bytes())
-        || copies.next().is_some()
-    {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
     let application = match master {
         Some(Extension(master)) => api_keys::authenticate(&pool, &master, token)
             .await

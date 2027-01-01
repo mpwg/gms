@@ -71,6 +71,51 @@ An application key can read the supported fields of
 `GET /System/Configuration` for the [built-in connection tests](../contracts/arr.md#built-in-jellyfin-connection).
 It grants no user session or key management rights.
 
+## Radarr and Sonarr
+
+1. Register a movies or shows library and its [media roots](#media-roots).
+   As an enabled administrator, call [`managed::register`](../crates/gms-store/src/managed.rs)
+   once per service instance. Use `managed::map_root` for each pair of
+   remote directory and GMS root, even if both paths are identical.
+2. Set `GMS_KEY_FILE` and create a separate [GMS key](#integration-keys)
+   for each service. In that service's built-in Emby / Jellyfin connection,
+   enter the GMS address and token. Enable library updates on import,
+   upgrade, rename and file deletion. Save the numeric key ID for step 4.
+3. For the reverse direction, mount the service's own API key as a
+   private read-only text file inside GMS. The client sends it in
+   `X-Api-Key`. Use a dedicated, isolated network. The client currently
+   uses plain HTTP and accepts only loopback, private IPv4 or unique
+   local IPv6 addresses. It rejects redirects.
+4. Set `GMS_MANAGERS_FILE` to a trusted, read-only JSON file containing
+   one entry per instance. Replace the example IDs with the registration
+   UUID, enabled administrator UUID and numeric GMS key ID. Restart GMS
+   after editing the file or replacing a service key.
+
+```json
+[
+  {
+    "instance": "00000000-0000-4000-8000-000000000001",
+    "operator": "00000000-0000-4000-8000-000000000002",
+    "keyId": 1,
+    "origin": "http://radarr:7878",
+    "apiKeyFile": "/run/secrets/radarr"
+  }
+]
+```
+
+For Sonarr use a separate entry with its own instance, key ID, key file
+and origin, for example `http://sonarr:8989`. Test each connection and
+check an actual [import](../contracts/arr.md#import-and-recovery).
+GMS reads each instance on startup, after 15 idle minutes and on an
+authenticated update or refresh. Multiple notifications during one
+refresh queue at most one more run. A 204 acknowledges the request.
+The [client](../apps/gms-server/src/manager_client.rs) allows 10 seconds
+per request, 15 minutes per fetch and 64 MiB across response bodies.
+
+The GMS key grants access to the configured instance's title lookup and
+refresh routes. Revoking it disables new inbound requests. To stop
+periodic reads as well, remove the entry and restart GMS.
+
 ## Account activation
 
 Use an administrator's MediaBrowser header for the following POST requests.

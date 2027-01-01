@@ -10,6 +10,7 @@ pub mod browse;
 pub mod catalog;
 pub mod library_scan;
 pub mod managed;
+pub mod managed_lookup;
 pub mod next_up;
 pub mod policy;
 pub mod posters;

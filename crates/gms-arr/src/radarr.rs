@@ -30,6 +30,8 @@ impl MovieFileId {
 pub struct Movie {
     pub id: MovieId,
     pub title: String,
+    /// Release year reported by Radarr. Zero or omitted means unknown.
+    pub year: Option<i32>,
     pub path: String,
     pub tmdb_id: Option<i32>,
     pub file: Option<MovieFile>,
@@ -46,6 +48,8 @@ pub struct MovieFile {
 struct MovieResource {
     id: i32,
     title: String,
+    #[serde(default)]
+    year: i32,
     path: String,
     tmdb_id: Option<i32>,
     movie_file_id: Option<i32>,
@@ -74,6 +78,7 @@ impl Pending {
         if row.id <= 0
             || row.title.trim().is_empty()
             || row.title.contains('\0')
+            || !(0..=9999).contains(&row.year)
             || row.tmdb_id.is_some_and(|id| id < 0)
             || row.movie_file_id.is_some_and(|id| id < 0)
         {
@@ -90,6 +95,7 @@ impl Pending {
             movie: Movie {
                 id: MovieId(row.id),
                 title: row.title,
+                year: (row.year != 0).then_some(row.year),
                 path: row.path,
                 tmdb_id: row.tmdb_id.filter(|id| *id > 0),
                 file: None,

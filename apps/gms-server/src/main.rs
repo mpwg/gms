@@ -56,11 +56,21 @@ async fn run() -> Result<(), &'static str> {
         .connect(&url)
         .await
         .map_err(|_| "could not connect to PostgreSQL")?;
-    let app = gms_server::router(pool)
+    let app = gms_server::router(pool.clone())
         .await
         .map_err(|_| "could not initialize PostgreSQL")?;
     let app = match origin {
         Some(origin) => app.layer(axum::Extension(origin)),
+        None => app,
+    };
+    let app = match env::var_os("GMS_MANAGERS_FILE") {
+        Some(path) => {
+            if key.is_none() {
+                return Err("GMS_MANAGERS_FILE requires GMS_KEY_FILE");
+            }
+            let managers = gms_server::Managers::start(&pool, std::path::Path::new(&path))?;
+            app.layer(axum::Extension(managers))
+        }
         None => app,
     };
     let app = match key {

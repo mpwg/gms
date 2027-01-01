@@ -12,12 +12,15 @@ axum = { version = "0.8.9", default-features = false, features = ["form", "http1
 gms-files = { path = "../../crates/gms-files" }
 gms-store = { path = "../../crates/gms-store" }
 gms-types.workspace = true
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client","http1"] }
+hyper-util = { version = "0.1.23", features = ["tokio"] }
 percent-encoding = "2.3.2"
 qrcode = { version = "0.15.0", default-features = false, features = ["std", "svg"] }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.158"
+serde_json = { version = "1.0.158", features = ["raw_value"] }
 sqlx.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "net", "signal"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "signal", "time"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
 url = "2.5.9"
 uuid.workspace = true

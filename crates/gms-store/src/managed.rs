@@ -3,13 +3,15 @@
 //! Transactional imports from administrator-configured media managers.
 //! Paths from services only select existing, scanned rows.
 
-use gms_arr::paths;
+use gms_arr::{paths, radarr::Movie, sonarr::Series};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{
     accounts::{AccountError, admin_transaction},
     catalog::{self, ExternalId, Item, ItemKind},
+    managed_lookup::Scope,
+    scan,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
@@ -36,6 +38,10 @@ pub enum Error {
     Conflict,
     #[error("invalid service response")]
     Response(#[from] gms_arr::SnapshotError),
+    #[error("the mapped media snapshot changed during import")]
+    Stale,
+    #[error("could not scan a mapped directory")]
+    Scan,
     #[error("catalog storage unavailable")]
     Database,
 }
@@ -319,10 +325,97 @@ impl<'a> Import<'a> {
         Ok(())
     }
 
-    async fn finish(self) -> Result<Report, Error> {
+    async fn finish(mut self) -> Result<Report, Error> {
+        sqlx::query("UPDATE managed_instances SET revision=revision+1 WHERE id=$1")
+            .bind(self.instance)
+            .execute(&mut *self.tx)
+            .await?;
         self.tx.commit().await?;
         Ok(self.report)
     }
+}
+
+/// One complete read of the resources for a single API v3 instance.
+pub enum Snapshot {
+    Radarr {
+        movies: Vec<u8>,
+        files: Vec<u8>,
+    },
+    Sonarr {
+        series: Vec<u8>,
+        episodes: Vec<u8>,
+        files: Vec<u8>,
+    },
+}
+
+enum Catalog {
+    Movies(Vec<Movie>),
+    Shows(Vec<Series>),
+}
+
+/// Validate the entire remote response, read mapped files without holding
+/// locks, then publish the scans and the authoritative links atomically.
+pub async fn refresh(
+    pool: &PgPool,
+    actor: Uuid,
+    instance: Uuid,
+    scope: &Scope,
+    snapshot: Snapshot,
+) -> Result<Report, Error> {
+    let rows = match snapshot {
+        Snapshot::Radarr { movies, files } if scope.service == Service::Radarr => {
+            Catalog::Movies(gms_arr::radarr::snapshot(&movies, &files)?)
+        }
+        Snapshot::Sonarr {
+            series,
+            episodes,
+            files,
+        } if scope.service == Service::Sonarr => {
+            Catalog::Shows(gms_arr::sonarr::snapshot(&series, &episodes, &files)?)
+        }
+        _ => return Err(Error::Invalid),
+    };
+    if scope.roots.is_empty() {
+        return Err(Error::Invalid);
+    }
+    // Two instances can share a root. If another scan published between
+    // reading and locking, read the files again once after releasing the
+    // transaction. Never retry a stale manager response.
+    let import = match begin_scanned(pool, actor, instance, scope).await {
+        Err(Error::Stale) => begin_scanned(pool, actor, instance, scope).await?,
+        result => result?,
+    };
+    match rows {
+        Catalog::Movies(rows) => apply_movies(import, rows).await,
+        Catalog::Shows(rows) => apply_shows(import, rows).await,
+    }
+}
+
+async fn begin_scanned<'a>(
+    pool: &'a PgPool,
+    actor: Uuid,
+    instance: Uuid,
+    scope: &Scope,
+) -> Result<Import<'a>, Error> {
+    crate::accounts::require_admin(pool, actor).await?;
+    let mut scans = Vec::with_capacity(scope.roots.len());
+    for &root in &scope.roots {
+        scans.push(scan::prepare(pool, root).await.map_err(|_| Error::Scan)?);
+    }
+    let mut import = Import::begin(pool, actor, instance, scope.service).await?;
+    if crate::managed_lookup::configured(&mut import.tx, instance).await? != *scope {
+        return Err(Error::Conflict);
+    }
+    for prepared in scans {
+        prepared
+            .publish(&mut import.tx)
+            .await
+            .map_err(|err| match err {
+                scan::ScanError::Stale => Error::Stale,
+                _ => Error::Scan,
+            })?;
+    }
+    Ok(import)
 }
 
 /// Apply a validated Radarr snapshot. Missing rows do not imply deletion.
@@ -334,11 +427,25 @@ pub async fn radarr(
     files: &[u8],
 ) -> Result<Report, Error> {
     let rows = gms_arr::radarr::snapshot(movies, files)?;
-    let mut import = Import::begin(pool, actor, instance, Service::Radarr).await?;
+    let import = Import::begin(pool, actor, instance, Service::Radarr).await?;
+    apply_movies(import, rows).await
+}
+
+async fn apply_movies(mut import: Import<'_>, rows: Vec<Movie>) -> Result<Report, Error> {
+    let instance = import.instance;
     for movie in rows {
         let id = import
             .item(Item::Movie, &movie.id.get().to_string(), &movie.title)
             .await?;
+        crate::managed_lookup::save(
+            &mut import.tx,
+            instance,
+            id,
+            &movie.path,
+            movie.year,
+            movie.tmdb_id,
+        )
+        .await?;
         import
             .attach(
                 id,
@@ -359,11 +466,25 @@ pub async fn sonarr(
     files: &[u8],
 ) -> Result<Report, Error> {
     let rows = gms_arr::sonarr::snapshot(series, episodes, files)?;
-    let mut import = Import::begin(pool, actor, instance, Service::Sonarr).await?;
+    let import = Import::begin(pool, actor, instance, Service::Sonarr).await?;
+    apply_shows(import, rows).await
+}
+
+async fn apply_shows(mut import: Import<'_>, rows: Vec<Series>) -> Result<Report, Error> {
+    let instance = import.instance;
     for show in rows {
         let series_id = import
             .item(Item::Series, &show.id.get().to_string(), &show.title)
             .await?;
+        crate::managed_lookup::save(
+            &mut import.tx,
+            instance,
+            series_id,
+            &show.path,
+            show.year,
+            show.tvdb_id,
+        )
+        .await?;
         let mut seasons = std::collections::BTreeMap::new();
         for ep in show.episodes {
             let number = ep.season_number;

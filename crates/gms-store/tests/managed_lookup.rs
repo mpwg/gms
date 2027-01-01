@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! #48/#49. Synthetic Radarr 7.1.2.11103 and Sonarr 4.0.20.3014 API v3
+//! responses, per contracts/arr.md. Only a service's own active titles
+//! should appear in its Jellyfin 12.4.0 Items lookup.
+
+use std::fs;
+
+use gms_store::{
+    catalog::{self, ExternalId, ItemKind},
+    managed::{self, Error, Service},
+    managed_lookup::{Hit, lookup, scope},
+    scan::scan_root,
+};
+use sqlx::PgPool;
+use tempfile::TempDir;
+use uuid::Uuid;
+
+// Matroska v4 with track 1, two-channel Opus.
+const MKV: &[u8] = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\
+                  \x18\x53\x80\x67\x9e\x16\x54\xae\x6b\x99\xae\x97\
+                  \xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x02\x86\x86A_OPUS\
+                  \xe1\x83\x9f\x81\x02";
+
+struct Library {
+    actor: Uuid,
+    library: Uuid,
+    instance: Uuid,
+    root: Uuid,
+    dir: TempDir,
+}
+
+async fn setup(pool: &PgPool, service: Service) -> Library {
+    let actor = sqlx::query_scalar(
+        "INSERT INTO users(username,role,enabled) VALUES ('Operator','admin',true) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let kind = match service {
+        Service::Radarr => "movies",
+        Service::Sonarr => "shows",
+    };
+    let library =
+        sqlx::query_scalar("INSERT INTO libraries(name,kind) VALUES ('Test',$1) RETURNING id")
+            .bind(kind)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for folder in ["Amber", "Blue"] {
+        fs::create_dir(dir.path().join(folder)).unwrap();
+        fs::write(dir.path().join(folder).join("Clip.mkv"), MKV).unwrap();
+    }
+    let local = dir.path().canonicalize().unwrap();
+    let root = catalog::register_root(
+        &mut pool.acquire().await.unwrap(),
+        library,
+        local.to_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    scan_root(pool, actor, root).await.unwrap();
+    let instance = managed::register(pool, actor, library, service)
+        .await
+        .unwrap();
+    managed::map_root(pool, actor, instance, "/media", root)
+        .await
+        .unwrap();
+    Library {
+        actor,
+        library,
+        instance,
+        root,
+        dir,
+    }
+}
+
+const MOVIES: &[u8] = br#"[
+    {"id":1,"title":"Blue","path":"/media/Blue","year":2001,"tmdbId":890,"movieFileId":81},
+    {"id":2,"title":"Amber","path":"/media/Amber","year":2024,"tmdbId":123,"movieFileId":82}
+]"#;
+const FILES: &[u8] = br#"[
+    {"id":81,"movieId":1,"relativePath":"Clip.mkv"},
+    {"id":82,"movieId":2,"relativePath":"Clip.mkv"}
+]"#;
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn radarr_returns_service_paths_and_movie_ids_with_optional_year_filter(pool: PgPool) {
+    let lib = setup(&pool, Service::Radarr).await;
+    let import = || managed::radarr(&pool, lib.actor, lib.instance, MOVIES, FILES);
+    for _ in 0..2 {
+        assert_eq!(import().await.unwrap().linked, 2);
+    }
+    let movie = async |value: &str| {
+        catalog::find_item(
+            &mut pool.acquire().await.unwrap(),
+            lib.library,
+            ExternalId {
+                source: "radarr",
+                instance: &lib.instance.simple().to_string(),
+                kind: ItemKind::Movie,
+                value,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let amber = Hit {
+        id: movie("2").await,
+        name: "Amber".into(),
+        path: "/media/Amber".into(),
+        year: Some(2024),
+        provider: Some(123),
+    };
+    let blue = Hit {
+        id: movie("1").await,
+        name: "Blue".into(),
+        path: "/media/Blue".into(),
+        year: Some(2001),
+        provider: Some(890),
+    };
+    let find = async |years: &[i32]| {
+        lookup(&pool, lib.actor, lib.instance, ItemKind::Movie, years)
+            .await
+            .unwrap()
+    };
+    assert_eq!(find(&[]).await, [amber.clone(), blue.clone()]);
+    assert_eq!(find(&[2024, 2024]).await, std::slice::from_ref(&amber));
+    assert_eq!(find(&[2001, 2024]).await, [amber.clone(), blue]);
+    assert!(find(&[1987]).await.is_empty());
+    fs::remove_file(lib.dir.path().join("Blue/Clip.mkv")).unwrap();
+    scan_root(&pool, lib.actor, lib.root).await.unwrap();
+    assert_eq!(find(&[]).await, [amber]);
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn scope_excludes_other_roots_in_the_same_library(pool: PgPool) {
+    let lib = setup(&pool, Service::Radarr).await;
+    let other = managed::register(&pool, lib.actor, lib.library, Service::Radarr)
+        .await
+        .unwrap();
+    let mut db = pool.acquire().await.unwrap();
+    let second = catalog::register_root(&mut db, lib.library, "/fixture/second")
+        .await
+        .unwrap();
+    let third = catalog::register_root(&mut db, lib.library, "/fixture/third")
+        .await
+        .unwrap();
+    drop(db);
+    managed::map_root(&pool, lib.actor, lib.instance, "/more", second)
+        .await
+        .unwrap();
+    managed::map_root(&pool, lib.actor, other, "/media", third)
+        .await
+        .unwrap();
+    let mut roots = vec![lib.root, second];
+    roots.sort();
+    let active = scope(&pool, lib.actor, lib.instance).await.unwrap();
+    assert_eq!(active.service, Service::Radarr);
+    assert_eq!(active.roots, roots);
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn a_second_instance_with_the_same_ids_and_files_has_its_own_metadata(pool: PgPool) {
+    let lib = setup(&pool, Service::Radarr).await;
+    managed::radarr(&pool, lib.actor, lib.instance, MOVIES, FILES)
+        .await
+        .unwrap();
+    let other = managed::register(&pool, lib.actor, lib.library, Service::Radarr)
+        .await
+        .unwrap();
+    assert!(
+        scope(&pool, lib.actor, other)
+            .await
+            .unwrap()
+            .roots
+            .is_empty()
+    );
+    managed::map_root(&pool, lib.actor, other, "/second", lib.root)
+        .await
+        .unwrap();
+    let movie = br#"[{"id":1,"title":"Sky","path":"/second/Blue","year":2015,"tmdbId":444,"movieFileId":81}]"#;
+    let file = br#"[{"id":81,"movieId":1,"relativePath":"Clip.mkv"}]"#;
+    managed::radarr(&pool, lib.actor, other, movie, file)
+        .await
+        .unwrap();
+    let find = async |instance| {
+        lookup(&pool, lib.actor, instance, ItemKind::Movie, &[])
+            .await
+            .unwrap()
+    };
+    let first = find(lib.instance).await;
+    let second = find(other).await;
+    assert_eq!(first.len(), 2);
+    assert_eq!(second.len(), 1);
+    assert!(first.iter().all(|row| row.id != second[0].id));
+    assert_eq!(second[0].path, "/second/Blue");
+    assert_eq!(second[0].provider, Some(444));
+
+    let corrected = br#"[{"id":1,"title":"Sky II","path":"/second/Amber","movieFileId":82}]"#;
+    let replacement = br#"[{"id":82,"movieId":1,"relativePath":"Clip.mkv"}]"#;
+    managed::radarr(&pool, lib.actor, other, corrected, replacement)
+        .await
+        .unwrap();
+    assert_eq!(
+        find(other).await,
+        [Hit {
+            id: second[0].id,
+            name: "Sky II".into(),
+            path: "/second/Amber".into(),
+            year: None,
+            provider: None,
+        }]
+    );
+    assert!(
+        lookup(&pool, lib.actor, other, ItemKind::Movie, &[2015])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let absent = br#"[{"id":1,"title":"Sky II","path":"/second/Amber","hasFile":false}]"#;
+    managed::radarr(&pool, lib.actor, other, absent, b"[]")
+        .await
+        .unwrap();
+    assert!(find(other).await.is_empty());
+    assert_eq!(find(lib.instance).await, first);
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn sonarr_returns_one_series_with_the_tvdb_id_for_two_shared_episodes(pool: PgPool) {
+    let lib = setup(&pool, Service::Sonarr).await;
+    let series = br#"[{"id":7,"title":"Wave","path":"/media/Blue","year":2020,"tvdbId":999}]"#;
+    let episodes = br#"[
+        {"id":22,"seriesId":7,"seasonNumber":1,"episodeNumber":2,"title":"Two","episodeFileId":81},
+        {"id":23,"seriesId":7,"seasonNumber":1,"episodeNumber":3,"title":"Three","episodeFileId":81}
+    ]"#;
+    let files = br#"[{"id":81,"seriesId":7,"relativePath":"Clip.mkv"}]"#;
+    let report = managed::sonarr(&pool, lib.actor, lib.instance, series, episodes, files)
+        .await
+        .unwrap();
+    assert_eq!(report.linked, 2);
+    let rows = lookup(&pool, lib.actor, lib.instance, ItemKind::Series, &[2020])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "Wave");
+    assert_eq!(rows[0].year, Some(2020));
+    assert_eq!(rows[0].path, "/media/Blue");
+    assert_eq!(rows[0].provider, Some(999));
+    assert_eq!(
+        scope(&pool, lib.actor, lib.instance).await.unwrap().service,
+        Service::Sonarr
+    );
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn both_queries_require_a_live_admin_and_a_matching_instance(pool: PgPool) {
+    let lib = setup(&pool, Service::Radarr).await;
+    let wrong = Uuid::new_v4();
+    assert_eq!(scope(&pool, lib.actor, wrong).await, Err(Error::Invalid));
+    assert_eq!(
+        lookup(&pool, lib.actor, wrong, ItemKind::Movie, &[]).await,
+        Err(Error::Invalid)
+    );
+    for kind in [ItemKind::Series, ItemKind::Season, ItemKind::Episode] {
+        assert_eq!(
+            lookup(&pool, lib.actor, lib.instance, kind, &[]).await,
+            Err(Error::Invalid)
+        );
+    }
+    for (enabled, role) in [(true, "user"), (false, "admin")] {
+        sqlx::query("UPDATE users SET enabled=$1,role=$2 WHERE id=$3")
+            .bind(enabled)
+            .bind(role)
+            .bind(lib.actor)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            scope(&pool, lib.actor, lib.instance).await,
+            Err(Error::Forbidden)
+        );
+        assert_eq!(
+            lookup(&pool, lib.actor, lib.instance, ItemKind::Movie, &[]).await,
+            Err(Error::Forbidden)
+        );
+    }
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn metadata_cannot_point_to_an_item_in_another_library(pool: PgPool) {
+    let lib = setup(&pool, Service::Radarr).await;
+    managed::radarr(&pool, lib.actor, lib.instance, MOVIES, FILES)
+        .await
+        .unwrap();
+    let other: Uuid = sqlx::query_scalar(
+        "INSERT INTO libraries(name,kind) VALUES ('Other','movies') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let movie = catalog::create_item(
+        &mut pool.acquire().await.unwrap(),
+        other,
+        catalog::Item::Movie,
+        "Other",
+    )
+    .await
+    .unwrap();
+    let error =
+        sqlx::query("UPDATE managed_titles SET item_id=$1 WHERE instance_id=$2 AND provider=123")
+            .bind(movie)
+            .bind(lib.instance)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+    assert!(
+        error
+            .as_database_error()
+            .unwrap()
+            .is_foreign_key_violation()
+    );
+    let other_instance = managed::register(&pool, lib.actor, other, Service::Radarr)
+        .await
+        .unwrap();
+    let error = sqlx::query("UPDATE managed_titles SET instance_id=$1 WHERE instance_id=$2")
+        .bind(other_instance)
+        .bind(lib.instance)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .as_database_error()
+            .unwrap()
+            .is_foreign_key_violation()
+    );
+    assert!(
+        lookup(&pool, lib.actor, other_instance, ItemKind::Movie, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn a_manual_cut_cannot_keep_a_withdrawn_radarr_title_in_the_lookup(pool: PgPool) {
+    let lib = setup(&pool, Service::Radarr).await;
+    managed::radarr(&pool, lib.actor, lib.instance, MOVIES, FILES)
+        .await
+        .unwrap();
+    let movie = lookup(&pool, lib.actor, lib.instance, ItemKind::Movie, &[2001])
+        .await
+        .unwrap()[0]
+        .id;
+    let mut db = pool.acquire().await.unwrap();
+    let manual = catalog::edition(&mut db, movie, "Manual").await.unwrap();
+    let source = catalog::choices(&mut db, lib.library, movie).await.unwrap()[0].file_id;
+    catalog::link_file(&mut db, manual, source).await.unwrap();
+    drop(db);
+    let absent = br#"[{"id":1,"title":"Blue","path":"/media/Blue","hasFile":false}]"#;
+    managed::radarr(&pool, lib.actor, lib.instance, absent, b"[]")
+        .await
+        .unwrap();
+    assert!(
+        gms_store::browse::detail(&pool, lib.actor, movie)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let hits = lookup(&pool, lib.actor, lib.instance, ItemKind::Movie, &[])
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "Amber");
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn simultaneous_manager_updates_of_a_shared_directory_both_publish(pool: PgPool) {
+    use std::time::Duration;
+    let lib = setup(&pool, Service::Radarr).await;
+    let other = managed::register(&pool, lib.actor, lib.library, Service::Radarr)
+        .await
+        .unwrap();
+    managed::map_root(&pool, lib.actor, other, "/media", lib.root)
+        .await
+        .unwrap();
+    let mut barrier = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM media_roots WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(lib.root)
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    let operator: Uuid = sqlx::query_scalar(
+        "INSERT INTO users(username,role,enabled) VALUES ('Second','admin',true) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let launch = |id, actor| {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let initial = scope(&pool, actor, id).await.unwrap();
+            let remote = managed::Snapshot::Radarr {
+                movies: MOVIES.to_vec(),
+                files: FILES.to_vec(),
+            };
+            managed::refresh(&pool, actor, id, &initial, remote).await
+        })
+    };
+    let a = launch(lib.instance, lib.actor);
+    let b = launch(other, operator);
+    // Each publisher has read the filesystem but cannot yet take the root lock.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let waiters: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                 AND wait_event_type='Lock' AND query LIKE '%FOR NO KEY UPDATE OF r%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiters == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both scans reached publication");
+    barrier.commit().await.unwrap();
+    for job in [a, b] {
+        assert_eq!(job.await.unwrap().unwrap().linked, 2);
+    }
+    for id in [lib.instance, other] {
+        assert_eq!(
+            lookup(&pool, lib.actor, id, ItemKind::Movie, &[])
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn a_catalog_write_failure_rolls_back_the_scanned_directories(pool: PgPool) {
+    let lib = setup(&pool, Service::Radarr).await;
+    let initial = scope(&pool, lib.actor, lib.instance).await.unwrap();
+    fs::remove_file(lib.dir.path().join("Amber/Clip.mkv")).unwrap();
+    // Reject the second title after the scan and the first movie were written.
+    sqlx::query("ALTER TABLE items ADD CHECK (name <> 'Amber')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let remote = managed::Snapshot::Radarr {
+        movies: MOVIES.to_vec(),
+        files: FILES.to_vec(),
+    };
+    assert_eq!(
+        managed::refresh(&pool, lib.actor, lib.instance, &initial, remote).await,
+        Err(Error::Database)
+    );
+    let state: (i64, i64, i64) = sqlx::query_as(
+        "SELECT scan_generation, (SELECT count(*) FROM media_files WHERE available),
+         (SELECT count(*) FROM items) FROM media_roots WHERE id=$1",
+    )
+    .bind(lib.root)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, (1, 2, 0));
+}

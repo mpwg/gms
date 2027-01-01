@@ -39,6 +39,8 @@ impl EpisodeFileId {
 pub struct Series {
     pub id: SeriesId,
     pub title: String,
+    /// Series year reported by Sonarr. Zero or omitted means unknown.
+    pub year: Option<i32>,
     pub path: String,
     pub tvdb_id: Option<i32>,
     pub episodes: Vec<Episode>,
@@ -64,6 +66,8 @@ pub struct EpisodeFile {
 struct SeriesResource {
     id: i32,
     title: String,
+    #[serde(default)]
+    year: i32,
     path: String,
     tvdb_id: Option<i32>,
 }
@@ -197,7 +201,7 @@ pub fn snapshot(
     let mut shows = BTreeMap::new();
     for (id, row) in resources::<SeriesResource>(series, |s| s.id)? {
         paths::validate_directory(&row.path)?;
-        if row.tvdb_id.is_some_and(|n| n < 0) {
+        if !(0..=9999).contains(&row.year) || row.tvdb_id.is_some_and(|n| n < 0) {
             return Err(SnapshotError::InvalidData);
         }
         shows.insert(
@@ -205,6 +209,7 @@ pub fn snapshot(
             Series {
                 id: SeriesId(id),
                 title: title(row.title)?,
+                year: (row.year != 0).then_some(row.year),
                 path: row.path,
                 tvdb_id: row.tvdb_id.filter(|n| *n > 0),
                 episodes: Vec::new(),
