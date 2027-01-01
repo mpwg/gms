@@ -7,13 +7,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::{env, fs, io};
 
-const USAGE: &str = "inventory <openapi.json> <zuordnung.tsv> [<vorherige-openapi.json>]";
+const USAGE: &str = "inventory <openapi.json> <mapping.tsv> [<previous-openapi.json>]";
 const HEADER: &str = "# method\tpath\toperationId\tdeprecated\tissue";
 
 fn main() -> ExitCode {
     let paths: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
     if paths.iter().any(|p| p == "-h" || p == "--help") {
-        println!("{USAGE}\nPrüft die HTTP-Zuordnung und schreibt das Inventar als JSON.");
+        println!("{USAGE}\nValidate the HTTP operation mapping and write the inventory as JSON.");
         return ExitCode::SUCCESS;
     }
     if !(2..=3).contains(&paths.len()) {
@@ -62,16 +62,14 @@ impl<'de> Visitor<'de> for ContractMap {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("ein OpenAPI-Objekt")
+        formatter.write_str("an OpenAPI object")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let mut object = serde_json::Map::new();
         while let Some(key) = map.next_key::<String>()? {
             if object.contains_key(&key) {
-                return Err(A::Error::custom(format!(
-                    "Doppelter OpenAPI-Schlüssel {key}"
-                )));
+                return Err(A::Error::custom(format!("Duplicate OpenAPI key {key}")));
             }
             let value = match self {
                 Self::Root if key == "paths" => map.next_value_seed(Self::Paths)?,
@@ -110,19 +108,19 @@ fn assignments<'a>(
 ) -> Result<BTreeMap<Key<'a>, Assignment<'a>>, String> {
     let mut lines = table.lines();
     if lines.next() != Some("# SPDX-License-Identifier: AGPL-3.0-or-later") {
-        return Err("TSV: SPDX-Kopf fehlt".into());
+        return Err("TSV: missing SPDX header".into());
     }
     let declared = lines
         .next()
         .and_then(|line| line.strip_prefix("# version "))
-        .ok_or("TSV: Version fehlt")?;
+        .ok_or("TSV: missing version")?;
     if declared != version {
         return Err(format!(
-            "TSV-Version {declared} passt nicht zum Vertrag {version}"
+            "TSV version {declared} does not match contract version {version}"
         ));
     }
     if lines.next() != Some(HEADER) {
-        return Err(format!("TSV: erwartet {HEADER}"));
+        return Err(format!("TSV: expected {HEADER}"));
     }
 
     let mut owners = BTreeMap::new();
@@ -130,17 +128,17 @@ fn assignments<'a>(
         let line = index + 4;
         let fields: Vec<_> = row.split('\t').collect();
         let [method, path, id, flag, issue] = fields.as_slice() else {
-            return Err(format!("TSV-Zeile {line}: fünf Spalten erwartet"));
+            return Err(format!("TSV line {line}: expected five columns"));
         };
         let deprecated = flag
             .parse()
-            .map_err(|_| format!("TSV-Zeile {line}: deprecated muss true oder false sein"))?;
+            .map_err(|_| format!("TSV line {line}: deprecated must be true or false"))?;
         // HTTP test owners listed in #2, including deprecated operations.
         let issue = match issue.parse() {
             Ok(number @ (35 | 36 | 41..=44 | 47 | 88..=103)) => number,
             _ => {
                 return Err(format!(
-                    "TSV-Zeile {line}: #{issue} ist keine Teilaufgabe des HTTP-Vertrags"
+                    "TSV line {line}: #{issue} is not a subtask of the HTTP contract"
                 ));
             }
         };
@@ -153,7 +151,7 @@ fn assignments<'a>(
             .is_some()
         {
             return Err(format!(
-                "TSV-Zeile {line}: doppelte Zuordnung für {method} {path}"
+                "TSV line {line}: duplicate assignment for {method} {path}"
             ));
         }
     }
@@ -163,7 +161,7 @@ fn assignments<'a>(
 fn operations(document: &Value) -> Result<BTreeMap<Key<'_>, Metadata<'_>>, String> {
     let paths = document["paths"]
         .as_object()
-        .ok_or("OpenAPI: paths fehlt")?;
+        .ok_or("OpenAPI: missing paths object")?;
     let mut operations = BTreeMap::new();
     let mut ids = BTreeSet::new();
     for (path, item) in paths {
@@ -171,30 +169,30 @@ fn operations(document: &Value) -> Result<BTreeMap<Key<'_>, Metadata<'_>>, Strin
             continue;
         }
         if !path.starts_with('/') {
-            return Err(format!("Ungültige Pfadvorlage {path}"));
+            return Err(format!("Invalid path template {path}"));
         }
         for (verb, operation) in item
             .as_object()
-            .ok_or_else(|| format!("{path}: Pfadobjekt fehlt"))?
+            .ok_or_else(|| format!("{path}: missing path item object"))?
         {
             match verb.as_str() {
                 "get" | "post" | "put" | "delete" | "head" | "options" | "patch" | "trace" => {}
                 "parameters" | "description" | "summary" | "servers" => continue,
                 extension if extension.starts_with("x-") => continue,
-                _ => return Err(format!("Unbekanntes Pfadfeld {verb} an {path}")),
+                _ => return Err(format!("Unknown path item field {verb} at {path}")),
             }
             let method = verb.to_ascii_uppercase();
             let id = operation["operationId"]
                 .as_str()
                 .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| format!("{method} {path}: operationId fehlt"))?;
+                .ok_or_else(|| format!("{method} {path}: missing operationId"))?;
             if !ids.insert(id) {
-                return Err(format!("{method} {path}: doppelte operationId {id}"));
+                return Err(format!("{method} {path}: duplicate operationId {id}"));
             }
             let deprecated = match operation.get("deprecated") {
                 None => false,
                 Some(Value::Bool(value)) => *value,
-                _ => return Err(format!("{method} {path}: ungültiges deprecated")),
+                _ => return Err(format!("{method} {path}: deprecated must be a boolean")),
             };
             operations.insert((method, path.as_str()), Metadata { id, deprecated });
         }
@@ -298,11 +296,11 @@ impl Difference {
             }
             let pointer = reference
                 .strip_prefix('#')
-                .ok_or_else(|| format!("Externer Verweis {reference} wird nicht unterstützt"))?;
+                .ok_or_else(|| format!("Unsupported external reference {reference}"))?;
             let (left, right) = old
                 .pointer(pointer)
                 .zip(new.pointer(pointer))
-                .ok_or_else(|| format!("{method} {path}: Ziel {reference} fehlt"))?;
+                .ok_or_else(|| format!("{method} {path}: missing reference target {reference}"))?;
             diff.compare(&reference, Some(left), Some(right));
         }
         Ok(diff.fields)
@@ -337,7 +335,7 @@ fn version(document: &Value) -> Result<&str, &'static str> {
     document["info"]["version"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
-        .ok_or("OpenAPI: info.version fehlt")
+        .ok_or("OpenAPI: missing info.version")
 }
 
 fn inventory(document: &Value, mapping: &str, previous: Option<&Value>) -> Result<Value, String> {
@@ -352,12 +350,12 @@ fn inventory(document: &Value, mapping: &str, previous: Option<&Value>) -> Resul
     for (key, meta) in &operations {
         let (method, path) = key;
         let Some(owner) = owners.remove(key) else {
-            errors.push(format!("Fehlende Zuordnung für {method} {path}"));
+            errors.push(format!("Missing assignment for {method} {path}"));
             continue;
         };
         if owner.expected != *meta {
             errors.push(format!(
-                "{method} {path}: operationId/deprecated in TSV {}/{}, im Vertrag {}/{}",
+                "{method} {path}: operationId/deprecated is {}/{} in the TSV and {}/{} in the contract",
                 owner.expected.id, owner.expected.deprecated, meta.id, meta.deprecated
             ));
             continue;
@@ -371,11 +369,11 @@ fn inventory(document: &Value, mapping: &str, previous: Option<&Value>) -> Resul
             "operationId": meta.id,
             "deprecated": meta.deprecated,
             "issue": owner.issue,
-            "status": "ungeprüft",
+            "status": "untested",
         }));
     }
     for (method, path) in owners.keys() {
-        errors.push(format!("Veraltete Zuordnung für {method} {path}"));
+        errors.push(format!("Stale assignment for {method} {path}"));
     }
     if !errors.is_empty() {
         return Err(errors.join("\n"));
@@ -426,14 +424,14 @@ mod tests {
             rows[0],
             json!({
                 "method":"GET", "path":"/items", "issue":41, "operationId":"List",
-                "deprecated":false, "status":"ungeprüft", "version":"1",
+                "deprecated":false, "status":"untested", "version":"1",
             })
         );
         assert_eq!(
             rows[1],
             json!({
                 "method":"POST", "path":"/items", "issue":42, "operationId":"Create",
-                "deprecated":true, "status":"ungeprüft", "version":"1",
+                "deprecated":true, "status":"untested", "version":"1",
             })
         );
     }
@@ -442,7 +440,8 @@ mod tests {
     fn reports_both_missing_and_stale_keys_even_when_counts_match() {
         let error = inventory(&example(), &TABLE.replace("POST", "PUT"), None).unwrap_err();
         assert!(
-            error.contains("POST /items") && error.contains("PUT /items"),
+            error.contains("Missing assignment for POST /items")
+                && error.contains("Stale assignment for PUT /items"),
             "{error}"
         );
     }

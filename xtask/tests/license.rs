@@ -92,7 +92,7 @@ fn accepts_rust_sql_and_markdown_without_adding_files() {
 #[test]
 fn rejects_missing_wrong_or_misplaced_headers_with_path_and_expected_license() {
     let project = Project::new("invalid");
-    let path = "tests/falscher Kopf.rs";
+    let path = "tests/invalid header.rs";
     for data in [
         "fn main() {}\n",
         "// SPDX-License-Identifier: AGPL-3.0-only\n",
@@ -101,7 +101,10 @@ fn rejects_missing_wrong_or_misplaced_headers_with_path_and_expected_license() {
         "# SPDX-License-Identifier: AGPL-3.0-or-later\n",
     ] {
         project.write(path, data);
-        project.expect_error(path, "// SPDX-License-Identifier: AGPL-3.0-or-later");
+        project.expect_error(
+            path,
+            "Expected header: // SPDX-License-Identifier: AGPL-3.0-or-later",
+        );
     }
 }
 
@@ -286,6 +289,6 @@ fn keeps_required_first_lines_before_the_header() {
         "test.sh",
         "# SPDX-License-Identifier: AGPL-3.0-or-later\n#!/bin/sh\n",
     );
-    project.expect_error("Dockerfile", "Parserdirektive");
-    project.expect_error("test.sh", "Shebang");
+    project.expect_error("Dockerfile", "parser directive must precede the header");
+    project.expect_error("test.sh", "shebang must precede the header");
 }

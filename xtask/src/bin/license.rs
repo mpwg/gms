@@ -23,7 +23,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     if let Some(root) = args.next() {
         if args.next().is_some() {
-            return Err("Aufruf: license [Projektverzeichnis]".into());
+            return Err("Usage: license [project-directory]".into());
         }
         env::set_current_dir(root)?;
     }
@@ -51,13 +51,13 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
     if failures > 0 {
-        return Err(format!("{failures} Lizenzfehler").into());
+        return Err(format!("License errors: {failures}").into());
     }
     Ok(())
 }
 
-// Nur unveränderte Fremdquellen und erzeugte Ausgaben in diesen Verzeichnissen ablegen.
-// Lizenztexte, Lockdateien und Formate ohne Kommentarsyntax behalten ihren Originalinhalt.
+// Reserve these directories for unmodified third-party sources and generated files.
+// Leave license texts, lockfiles and formats without comment syntax intact.
 fn exempt(path: &Path, name: &str, extension: &str) -> bool {
     ["vendor", "third_party", "target", "generated", "dist"]
         .iter()
@@ -86,7 +86,7 @@ fn shebang(line: &str) -> bool {
 }
 
 fn check(path: &Path) -> Result<(), Box<dyn Error>> {
-    // Der Git-Index enthält auch gelöschte Dateien und Links auf fremde Quellen.
+    // The Git index can include deleted files and symlinks to external sources.
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
@@ -102,7 +102,7 @@ fn check(path: &Path) -> Result<(), Box<dyn Error>> {
         .and_then(|s| s.to_str())
         .unwrap_or_default();
     if name.ends_with(".license") {
-        return Err("Keine .license-Begleitdateien verwenden.".into());
+        return Err("Do not use .license sidecar files.".into());
     }
     if exempt(path, name, ext) {
         return Ok(());
@@ -130,10 +130,12 @@ fn check(path: &Path) -> Result<(), Box<dyn Error>> {
         {
             format!("# {tag}")
         }
-        // Binärdaten ohne bekannte Dateiendung anhand eines Nullbytes erkennen.
+        // A null byte identifies binary data when the extension is unknown.
         _ if bytes.contains(&0) => return Ok(()),
         _ => {
-            return Err("Unbekanntes Dateiformat. Kommentarsyntax oder Ausnahme festlegen.".into());
+            return Err(
+                "Unknown file format. Define its comment syntax or add an exemption.".into(),
+            );
         }
     };
     if docker {
@@ -147,14 +149,14 @@ fn check(path: &Path) -> Result<(), Box<dyn Error>> {
         lines.next();
     }
     if lines.next() != Some(&expected) {
-        return Err(format!("Erwarteter Dateikopf: {expected}").into());
+        return Err(format!("Expected header: {expected}").into());
     }
     if let Some(next) = lines.next() {
         if docker && docker_directive(next) {
-            return Err("Die Parserdirektive muss vor dem Dateikopf stehen.".into());
+            return Err("The parser directive must precede the header.".into());
         }
         if script && shebang(next) {
-            return Err("Die Shebang muss vor dem Dateikopf stehen.".into());
+            return Err("The shebang must precede the header.".into());
         }
     }
     if name == "Cargo.toml" {
@@ -186,7 +188,7 @@ fn check_manifest(path: &Path) -> Result<(), Box<dyn Error>> {
     if let Some(license) = manifest.get("workspace").and_then(workspace_license)
         && license.as_str() != Some(LICENSE)
     {
-        return Err(format!("workspace.package.license muss {LICENSE} sein.").into());
+        return Err(format!("workspace.package.license must be {LICENSE}.").into());
     }
     let Some(package) = manifest.get("package") else {
         return Ok(());
@@ -203,5 +205,5 @@ fn check_manifest(path: &Path) -> Result<(), Box<dyn Error>> {
     {
         return Ok(());
     }
-    Err(format!("package.license muss {LICENSE} sein oder diesen Wert erben.").into())
+    Err(format!("package.license must specify {LICENSE} or inherit it from the workspace.").into())
 }

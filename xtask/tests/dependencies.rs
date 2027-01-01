@@ -102,7 +102,7 @@ fn distinguishes_inactive_optional_codec_from_enabled_features() {
     let media = packages
         .iter()
         .find(|p| p["name"] == "media")
-        .expect("media fehlt im Abhängigkeitsbericht");
+        .expect("missing media package in the dependency report");
     assert_eq!(media["features"], serde_json::json!(["std"]));
     assert_eq!(media["license"], "AGPL-3.0-or-later");
     assert_eq!(media["build_script"], "build_media.rs");
@@ -120,10 +120,10 @@ fn rejects_forbidden_features_and_links_in_neutrally_named_packages() {
         let output = audit(feature);
         let errors = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
-        assert!(
-            errors.contains("player v1.0.0 -> media v1.0.0") && errors.contains(finding),
-            "{errors}"
-        );
+        let violation = format!("Forbidden dependency {finding} via player v1.0.0 -> media v1.0.0");
+        assert!(errors.contains(&violation), "{errors}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["violations"], serde_json::json!([violation]));
     }
 }
 

@@ -37,7 +37,10 @@ impl Package {
         else {
             return Ok(None);
         };
-        let dir = self.manifest_path.parent().ok_or("Manifestpfad fehlt")?;
+        let dir = self
+            .manifest_path
+            .parent()
+            .ok_or("Missing manifest directory")?;
         Ok(Some(script.src_path.strip_prefix(dir)?))
     }
 }
@@ -79,8 +82,8 @@ fn cargo(args: &[&str]) -> Result<String, Box<dyn Error>> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-// Bei schwachen Features wie "indexmap?/std" kann Cargo in den Metadaten auch
-// inaktive Pakete auflösen. cargo tree liefert die gewählten Kanten und Features.
+// With weak features such as "indexmap?/std", Cargo metadata can include
+// inactive packages. Use cargo tree to find the active dependencies and features.
 fn selection(tree: &str) -> Result<BTreeMap<String, Selection>, Box<dyn Error>> {
     let mut active = BTreeMap::<String, Selection>::new();
     let mut path = Vec::new();
@@ -88,21 +91,27 @@ fn selection(tree: &str) -> Result<BTreeMap<String, Selection>, Box<dyn Error>> 
     let mut dependencies = BTreeSet::new();
     for line in tree.lines().filter(|s| !s.is_empty()) {
         let mut fields = line.splitn(3, '\t');
-        let depth: usize = fields.next().ok_or("Cargo-Tiefe fehlt")?.parse()?;
-        let features = fields.next().ok_or("Cargo-Features fehlen")?;
-        let mut package = fields.next().ok_or("Cargo-Paket fehlt")?.split_whitespace();
-        let name = package.next().ok_or("Paketname fehlt")?;
-        let version = package.next().ok_or("Paketversion fehlt")?;
+        let depth: usize = fields
+            .next()
+            .ok_or("Missing dependency depth in cargo tree")?
+            .parse()?;
+        let features = fields.next().ok_or("Missing features in cargo tree")?;
+        let mut package = fields
+            .next()
+            .ok_or("Missing package in cargo tree")?
+            .split_whitespace();
+        let name = package.next().ok_or("Missing package name")?;
+        let version = package.next().ok_or("Missing package version")?;
         let label = format!("{name} {version}");
         if depth > path.len() {
-            return Err(format!("Ungültiger Abhängigkeitspfad für {label}").into());
+            return Err(format!("Invalid dependency path for {label}").into());
         }
         path.truncate(depth);
         if let Some(parent) = path.last() {
             dependencies.insert(label.clone());
             active
                 .get_mut(parent)
-                .ok_or("Elternpaket fehlt")?
+                .ok_or("Missing parent package")?
                 .dependencies
                 .insert(label.clone());
         } else {
@@ -113,13 +122,15 @@ fn selection(tree: &str) -> Result<BTreeMap<String, Selection>, Box<dyn Error>> 
         node.features
             .extend(features.split_terminator(',').map(str::to_owned));
     }
-    // Cargo kürzt bereits gezeigte Teilbäume mit (*) ab. Für die Pfade zunächst
-    // von den Anwendungen ausgehen, dann übrige Mitglieder (z.B. dev-Zyklen).
+    // Cargo marks repeated subtrees with (*). Trace paths from applications first,
+    // then from the remaining members to cover cycles in dev-dependencies.
     roots.sort_by_key(|name| dependencies.contains(name));
     for root in roots {
         let mut pending = VecDeque::from([(root, Vec::new())]);
         while let Some((name, mut path)) = pending.pop_front() {
-            let node = active.get_mut(&name).ok_or("Paket fehlt im Baum")?;
+            let node = active
+                .get_mut(&name)
+                .ok_or("Package missing from the dependency tree")?;
             if !node.path.is_empty() {
                 continue;
             }
@@ -153,7 +164,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     for pkg in &metadata.packages {
         let label = format!("{} v{}", pkg.name, pkg.version);
         if packages.insert(label.clone(), pkg).is_some() {
-            return Err(format!("Mehrere Quellen für {label}, Zuordnung uneindeutig").into());
+            return Err(format!("Cannot identify {label} uniquely across multiple sources").into());
         }
     }
 
@@ -162,7 +173,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     for (label, node) in &selected {
         let pkg = packages
             .get(label)
-            .ok_or_else(|| format!("Metadaten fehlen für {label}"))?;
+            .ok_or_else(|| format!("Missing metadata for {label}"))?;
         let inactive: BTreeSet<_> = pkg
             .dependencies
             .iter()
@@ -181,7 +192,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         {
             if forbidden(token) {
                 violations.push(format!(
-                    "Verbotene Abhängigkeit {token} über {}",
+                    "Forbidden dependency {token} via {}",
                     node.path.join(" -> ")
                 ));
             }
@@ -202,7 +213,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         }));
     }
     if report.is_empty() {
-        return Err("Leerer Cargo-Abhängigkeitsbaum".into());
+        return Err("The Cargo dependency tree is empty".into());
     }
     println!("{}", json!({"packages": report, "violations": violations}));
     if !violations.is_empty() {
@@ -235,8 +246,8 @@ fn forbidden(name: &str) -> bool {
         return true;
     }
 
-    // Rust-Portierungen tragen teils dieselben Codec-Namen wie die C-Vorlage.
-    // Nur bekannte Bibliotheken und ihre nativen Bindungen ausschliessen.
+    // Rust ports can share codec names with their C counterparts.
+    // Exclude only known native libraries and their bindings.
     const CODECS: &[&str] = &[
         "x264", "x265", "openh264", "dav1d", "aom", "vpx", "de265", "fdk-aac", "mp3lame", "opus",
         "audiopus", "vorbis", "avif", "heif", "webp", "jpeg",

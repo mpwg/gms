@@ -34,7 +34,7 @@ fn published_jellyfin_12_4_inventory() {
     let mut owners = BTreeMap::<u64, (usize, usize)>::new();
     for row in report["operations"].as_array().unwrap() {
         assert_eq!(row["version"], "12.4.0");
-        assert_eq!(row["status"], "ungeprüft");
+        assert_eq!(row["status"], "untested");
         let counts = owners.entry(row["issue"].as_u64().unwrap()).or_default();
         counts.0 += 1;
         counts.1 += usize::from(row["deprecated"].as_bool().unwrap());
