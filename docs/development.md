@@ -67,8 +67,10 @@ the configured library managers. A ready HLS remux is labelled separately
 from Direct Play. The stream count includes all active slots. The list
 shows up to 50. Scan reports show rejected container and skipped symlink
 counts for up to 50 roots. Past reports remain visible after a clean scan.
-Server shows configured components. Video transcoding and Plex migration
-are unavailable in this build.
+Overview and Server check the configured worker over its private socket
+with a 200 ms deadline. `GET /v1/health` confirms the worker identity and
+protocol version. It starts no jobs and cannot confirm codec support or GPU
+capacity. Video transcoding and Plex migration are unavailable in this build.
 
 In **Users**, create a local account with a username. New users have no
 library access or password. Open the account and choose **Create invitation**

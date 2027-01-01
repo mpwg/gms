@@ -67,11 +67,18 @@ pub(super) fn error(status: StatusCode) -> String {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Worker {
+    Unconfigured,
+    Reachable,
+    Unavailable,
+}
+
 pub(super) struct Dashboard {
     pub(super) data: Overview,
     pub(super) scanning: Vec<Uuid>,
     pub(super) remuxes: HashSet<Uuid>,
-    pub(super) hls: bool,
+    pub(super) worker: Worker,
     pub(super) managers: bool,
 }
 
@@ -114,6 +121,9 @@ impl Dashboard {
 
     fn overview(&self, out: &mut String) {
         let data = &self.data;
+        if self.worker == Worker::Unavailable {
+            out.push_str(r#"<section role="status"><h2>HLS worker · Unavailable</h2><p>Direct Play remains available. Check the worker and socket configuration.</p></section>"#);
+        }
         write!(out,r#"<dl class="stats"><div><dt>Active streams</dt><dd>{}</dd></div><div><dt>Libraries</dt><dd>{}</dd></div><div><dt>Accounts</dt><dd>{}</dd></div></dl>"#,data.active_streams,data.libraries.len(),data.users).unwrap();
         out.push_str(r#"<section><h2>Now playing</h2>"#);
         if data.streams.is_empty() {
@@ -198,9 +208,14 @@ impl Dashboard {
 
     fn server(&self, out: &mut String) {
         let configured = |set| if set { "Configured" } else { "Not configured" };
+        let worker = match self.worker {
+            Worker::Unconfigured => "Not configured",
+            Worker::Reachable => "Reachable",
+            Worker::Unavailable => "Unavailable",
+        };
         write!(out,r#"<section><h2>Server configuration</h2><dl class="settings">
         <div><dt>Géhri Media Server</dt><dd>{}</dd></div><div><dt>HLS worker</dt><dd>{}</dd></div>
         <div><dt>Library managers</dt><dd>{}</dd></div><div><dt>Video transcoding</dt><dd>Unavailable</dd></div>
-        </dl></section>"#,env!("CARGO_PKG_VERSION"),configured(self.hls),configured(self.managers)).unwrap();
+        </dl></section>"#,env!("CARGO_PKG_VERSION"),worker,configured(self.managers)).unwrap();
     }
 }

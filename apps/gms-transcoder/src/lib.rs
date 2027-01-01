@@ -12,17 +12,28 @@ use axum::{
     routing::{get, post},
 };
 use engine::Engine;
-use gms_types::jobs::{Job, Status};
+use gms_types::{
+    Component,
+    jobs::{Health, Job, Status, VERSION},
+};
 use uuid::Uuid;
 
 pub fn router(engine: Engine) -> Router {
     Router::new()
+        .route("/v1/health", get(health))
         .route("/v1/jobs", post(start))
         .route("/v1/jobs/{id}", get(status).delete(cancel))
         .route("/v1/jobs/{id}/init", get(init))
         .route("/v1/jobs/{id}/segments/{index}", get(fragment))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(engine)
+}
+
+async fn health() -> Json<Health> {
+    Json(Health {
+        component: Component::Transcoder.binary_name().into(),
+        version: VERSION,
+    })
 }
 
 async fn start(
@@ -68,4 +79,31 @@ async fn fragment(
         [(CONTENT_TYPE, "video/iso.segment")],
         engine.fragment(id, index).await?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn health_reports_only_worker_identity_and_protocol_version() {
+        let root = tempfile::tempdir().unwrap();
+        let worker = router(Engine::new(root.path().to_owned()));
+        let response = worker
+            .oneshot(Request::get("/v1/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        let bytes = to_bytes(response.into_body(), 128).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"component": "gms-transcoder", "version": 1})
+        );
+    }
 }

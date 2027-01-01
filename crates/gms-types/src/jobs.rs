@@ -8,6 +8,14 @@ use uuid::Uuid;
 pub const VERSION: u16 = 1;
 pub const MAX_SEGMENTS: usize = 16_384;
 
+/// Identity returned by the worker without inspecting any media or jobs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Health {
+    pub component: String,
+    pub version: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Job {

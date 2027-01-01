@@ -301,3 +301,47 @@ async fn console_requires_configured_origin_and_keeps_malformed_forms_private(po
 
 #[path = "console/users.rs"]
 mod users;
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn empty_console_survives_a_stopped_worker_and_reports_the_outage(pool: PgPool) {
+    let app = gms_server::router(pool.clone())
+        .await
+        .unwrap()
+        .layer(axum::Extension(ORIGIN.parse::<PublicOrigin>().unwrap()));
+    gms_store::accounts::setup_admin(&pool, "Robin", "fixture".into())
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let process = super::worker::Running::start(&root);
+    let socket = process.socket();
+    let app = app.layer(axum::Extension(gms_server::Hls::new(root, socket.clone())));
+    let cookie = sign_in(&app).await;
+    assert!(
+        get(&app, "/admin/server", &cookie)
+            .await
+            .html
+            .contains("Reachable")
+    );
+    drop(process);
+    for path in ["/admin", "/admin/server"] {
+        let page = get(&app, path, &cookie).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(page.html.contains("HLS worker") && page.html.contains("Unavailable"));
+        assert!(!page.html.contains(socket.to_str().unwrap()));
+        assert!(!page.html.contains("class=\"live\"") && !page.html.contains("Remux"));
+    }
+    assert!(
+        get(&app, "/admin", &cookie)
+            .await
+            .html
+            .contains("No active streams.")
+    );
+    assert!(
+        get(&app, "/admin/libraries", &cookie)
+            .await
+            .html
+            .contains("No libraries configured.")
+    );
+}

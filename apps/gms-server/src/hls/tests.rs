@@ -13,6 +13,36 @@ use uuid::Uuid;
 mod worker;
 
 #[tokio::test]
+async fn health_distinguishes_a_running_worker_from_a_stopped_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let process = worker::Running::start(&root);
+    let hls = Hls::new(root, process.socket());
+    assert!(hls.reachable().await);
+    drop(process);
+    assert!(!hls.reachable().await);
+}
+
+#[tokio::test]
+async fn health_drops_a_stalled_socket_before_the_normal_job_timeout() {
+    use tokio::{io::AsyncReadExt, net::UnixListener, time::timeout};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worker");
+    let listener = UnixListener::bind(&path).unwrap();
+    let hls = Hls::new(dir.path().into(), path);
+    timeout(Duration::from_secs(1), async {
+        assert!(!hls.reachable().await);
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = String::new();
+        socket.read_to_string(&mut request).await.unwrap();
+        assert!(request.starts_with("GET /v1/health HTTP/1.1\r\n"));
+    })
+    .await
+    .expect("health check waited for the stalled worker or left its socket open");
+}
+
+#[tokio::test]
 async fn overview_observes_ready_generations_without_starting_or_extending_them() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

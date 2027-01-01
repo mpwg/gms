@@ -90,6 +90,15 @@ pub(crate) fn unavailable(error: Error) -> StatusCode {
 }
 
 impl Hls {
+    /// Probe the worker without starting or renewing a job. The deadline
+    /// covers connection setup as well as reading the entire response.
+    pub(crate) async fn reachable(&self) -> bool {
+        matches!(
+            timeout(Duration::from_millis(200), self.worker.health()).await,
+            Ok(Ok(()))
+        )
+    }
+
     pub fn new(root: PathBuf, socket: PathBuf) -> Self {
         Self {
             root,

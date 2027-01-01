@@ -3,7 +3,10 @@
 //! Private HTTP/1.1 client for the transcoder's versioned Unix socket protocol.
 
 use axum::http::request::Builder;
-use gms_types::jobs::{Job, MAX_SEGMENTS, State, Status, VERSION};
+use gms_types::{
+    Component,
+    jobs::{Health, Job, MAX_SEGMENTS, State, Status, VERSION},
+};
 use http_body_util::{BodyExt, Full};
 use hyper::{
     Request, Response, StatusCode, Version,
@@ -42,6 +45,18 @@ pub struct Worker {
 impl Worker {
     pub fn new(socket: PathBuf) -> Self {
         Self { socket }
+    }
+
+    pub(crate) async fn health(&self) -> Result<(), Error> {
+        let body = self.send(Request::get("/v1/health"), None, JSON).await?;
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(Error::Protocol);
+        }
+        let health: Health = serde_json::from_slice(&body).map_err(|_| Error::Protocol)?;
+        if health.component != Component::Transcoder.binary_name() || health.version != VERSION {
+            return Err(Error::Protocol);
+        }
+        Ok(())
     }
 
     pub async fn start(&self, job: &Job) -> Result<Status, Error> {
@@ -277,6 +292,27 @@ mod tests {
             request
         });
         (client, task)
+    }
+
+    #[tokio::test]
+    async fn health_rejects_other_services_and_wrong_protocol_versions() {
+        for reply in [
+            response(404, JSON, ""),
+            response(200, JSON, r#"{"component":"gms-server","version":1}"#),
+            response(200, JSON, r#"{"component":"gms-transcoder","version":2}"#),
+            response(
+                200,
+                JSON,
+                r#"{"component":"gms-transcoder","version":1,"jobs":[]}"#,
+            ),
+            response(200, JSON, r#"["gms-transcoder",1]"#),
+        ] {
+            let (client, request) = peer(reply);
+            assert!(client.health().await.is_err());
+            let request = request.await.unwrap();
+            assert!(request.starts_with("GET /v1/health HTTP/1.1\r\n"));
+            assert!(request.ends_with("\r\n\r\n"));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -273,14 +273,24 @@ async fn page(
     };
     let scanning = managers.as_ref().map(|m| m.scanning()).unwrap_or_default();
     let remuxes = match &hls {
-        Some(worker) => worker.active_remuxes().await,
-        None => Default::default(),
+        Some(worker) if uri.path() == HOME => worker.active_remuxes().await,
+        _ => Default::default(),
+    };
+    let worker = match &hls {
+        Some(worker) if matches!(uri.path(), HOME | "/admin/server") => {
+            if worker.reachable().await {
+                view::Worker::Reachable
+            } else {
+                view::Worker::Unavailable
+            }
+        }
+        _ => view::Worker::Unconfigured,
     };
     let model = view::Dashboard {
         data,
         scanning,
         remuxes,
-        hls: hls.is_some(),
+        worker,
         managers: managers.is_some(),
     };
     Html(model.render(&browser, uri.path())).into_response()
