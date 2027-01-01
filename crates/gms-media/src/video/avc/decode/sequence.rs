@@ -20,11 +20,14 @@ impl Sequence {
             || params.nal_unit_type != NalUnitType::Pps
             || header.rbsp.len() > 1024
             || params.rbsp.len() > 1024
-            || header.rbsp.first() != Some(&66)
-            || header.rbsp.get(1).is_none_or(|flags| flags & 0x43 != 0x40)
         {
             return Err(unsupported());
         }
+        let high = match header.rbsp.as_ref() {
+            [66, flags, ..] if flags & 0x43 == 0x40 => false,
+            [100, 0, ..] => true,
+            _ => return Err(unsupported()),
+        };
         let info = rust_h264::nal::parse_sps_info(header).map_err(codec_error)?;
         if !info.progressive
             || (
@@ -33,8 +36,16 @@ impl Sequence {
                 info.bit_depth_chroma,
             ) != (1, 8, 8)
             || !matches!(
-                (info.width, info.height, info.coded_width, info.coded_height),
-                (1920, 1080, 1920, 1088) | (1280, 720, 1280, 720)
+                (
+                    high,
+                    info.width,
+                    info.height,
+                    info.coded_width,
+                    info.coded_height
+                ),
+                (_, 1920, 1080, 1920, 1088)
+                    | (false, 1280, 720, 1280, 720)
+                    | (true, 3840, 2160, 3840, 2160)
             )
         {
             return Err(unsupported());
@@ -44,6 +55,7 @@ impl Sequence {
         let sps = Sps::parse(&header.rbsp).map_err(syntax)?;
         let vui = sps.vui.as_ref().ok_or_else(unsupported)?;
         if sps.max_num_ref_frames != 1
+            || sps.scaling_matrix_present
             || sps.gaps_in_frame_num_allowed
             || sps.pic_order_cnt_type != 0
             || sps.crop.top != 0
@@ -68,13 +80,13 @@ impl Sequence {
         }
         let pps = Pps::parse(&params.rbsp, Some(&sps)).map_err(syntax)?;
         if pps.sps_id != sps.id
-            || pps.entropy_coding_mode_flag
+            || pps.entropy_coding_mode_flag != high
             || pps.pic_order_present_flag
             || pps.num_ref_idx_l0_default_active_minus1 != 0
             || pps.weighted_pred_flag
             || pps.weighted_bipred_idc != 0
             || pps.redundant_pic_cnt_present_flag
-            || pps.transform_8x8_mode_flag
+            || pps.transform_8x8_mode_flag != high
             || pps.scaling_lists.is_some()
         {
             return Err(unsupported());
@@ -140,6 +152,12 @@ impl Sequence {
         {
             return Err(unsupported());
         }
+        if !idr
+            && self.pps.entropy_coding_mode_flag
+            && bits.read_ue("cabac_init_idc").map_err(syntax)? > 2
+        {
+            return Err(invalid());
+        }
         let delta = bits.read_se("slice_qp_delta").map_err(syntax)?;
         let qp = 26 + i64::from(self.pps.pic_init_qp_minus26) + i64::from(delta);
         if !(0..=51).contains(&qp) {
@@ -158,6 +176,16 @@ impl Sequence {
                         return Err(invalid());
                     }
                 }
+            }
+        }
+        if self.pps.entropy_coding_mode_flag {
+            while !bits.is_byte_aligned() {
+                if !bits.read_bit("cabac_alignment_one_bit").map_err(syntax)? {
+                    return Err(invalid());
+                }
+            }
+            if bits.bits_remaining() < 9 {
+                return Err(super::incomplete());
             }
         }
         if !bits.more_rbsp_data() {

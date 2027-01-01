@@ -18,9 +18,13 @@ const COLORS: [[u8; 3]; 3] = [[114, 108, 138], [178, 138, 76], [184, 154, 19]];
 type Clip = [Vec<u8>; 3];
 
 fn encode(width: usize, height: usize, location: ChromaLocation) -> Clip {
+    encode_as(width, height, location, Profile::ConstrainedBaseline)
+}
+
+fn encode_as(width: usize, height: usize, location: ChromaLocation, profile: Profile) -> Clip {
     let mut config = EncoderConfig::new(width as u32, height as u32);
     config.annexb = true;
-    config.profile = Profile::ConstrainedBaseline;
+    config.profile = profile;
     config.color.chroma_location = location;
     config.fps_num = 25;
     config.fps_den = 1;
@@ -94,6 +98,36 @@ fn check(frame: &Frame8, width: usize, height: usize, index: usize) {
                 "picture {index} expected {expected}, got {actual}"
             );
         }
+    }
+}
+
+#[test]
+fn high_profile_uhd_and_full_hd_seek_independently_across_the_same_marker() {
+    use gms_media::video::avc::decode::seek;
+    use rust_h264::nal::{parse_annex_b, parse_sps_info};
+    for (width, height) in [(1920, 1080), (3840, 2160)] {
+        let clip = encode_as(width, height, ChromaLocation::Center, Profile::High);
+        let units = parse_annex_b(&clip[0]);
+        let header = parse_sps_info(&units[0]).unwrap();
+        let sps = h264r_common::params::sps::Sps::parse(&units[0].rbsp).unwrap();
+        let pps = h264r_common::params::pps::Pps::parse(&units[1].rbsp, Some(&sps)).unwrap();
+        assert!(pps.entropy_coding_mode_flag && pps.transform_8x8_mode_flag);
+        assert_eq!(header.profile, 100);
+        assert_eq!(
+            (header.width as usize, header.height as usize),
+            (width, height)
+        );
+        let group = samples(&clip);
+        for (mark, expected) in [(1_600_001, 2), (1_599_999, 1), (0, 0)] {
+            let frame = seek(&group, 3, mark).unwrap().unwrap();
+            check(&frame, width, height, expected);
+        }
+        let mut damaged = samples(&clip);
+        damaged[2].annex_b = &clip[2][..clip[2].len() / 2];
+        assert_eq!(
+            decode(&damaged, 3).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 }
 
