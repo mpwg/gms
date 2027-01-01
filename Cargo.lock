@@ -582,12 +582,25 @@ dependencies = [
 name = "gms-transcoder"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "gms-files",
+ "gms-media",
  "gms-types",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+ "uuid",
 ]
 
 [[package]]
 name = "gms-types"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
+]
 
 [[package]]
 name = "hashbrown"

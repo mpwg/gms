@@ -243,7 +243,10 @@ Its Apple bindings link SystemConfiguration and CoreFoundation. The Rust
 `libc` crate also links the system iconv library on this platform. The
 checker accepts these exact system paths for the server only. Inspect the
 dependency chain with `cargo tree -i objc2-system-configuration` and the
-release binary with `otool -L target/release/gms-server`.
+release binary with `otool -L target/release/gms-server`. The worker
+also uses the `libc` bindings through Tokio and rustix. It imports no
+iconv functions. The macOS worker build drops unused dynamic libraries,
+and `otool -L target/release/gms-transcoder` must only list libSystem.
 
 ## Focused checks
 
@@ -572,3 +575,57 @@ libraries to populate these fields. PlaybackInfo omits unknown values.
 The [playback tests](../apps/gms-server/tests/playback.rs) show how to scan
 the [generated media](../contracts/reference/README.md), assign editions,
 log in and read the original bytes with a disposable database.
+
+## Media worker
+
+The worker indexes one [supported Matroska
+source](../contracts/media/README.md#selected-track-remux) per job. It
+copies the selected compressed packets on demand. It has no TCP
+listener, database or user session. Keep the two processes under the
+same unprivileged user. Mount the physical media root read-only and
+expose a dedicated private directory for the Unix socket. Do not mount
+server credentials or the PostgreSQL data directory in the worker.
+
+Build both programs from the repository root. Start the worker in a
+separate environment. For a local test with an existing physical media
+directory and a new private socket directory use the following commands.
+
+```sh
+cargo build --locked -p gms-server -p gms-transcoder
+mkdir -m 700 /absolute/path/to/run
+env -i GMS_MEDIA_ROOT=/absolute/path/to/media \
+  GMS_WORKER_SOCKET=/absolute/path/to/run/worker.sock \
+  ./target/debug/gms-transcoder
+```
+
+The socket directory must have mode 0700 and be outside the media
+root. Both paths must be absolute and physical. The worker locks the
+directory, refuses an active listener and can recover a stale socket
+after a crash. It keeps jobs in memory. Restarting loses all jobs.
+No fragments or decoder caches are written to disk.
+
+The [private v1 contract](../crates/gms-types/src/jobs.rs) accepts
+`POST /v1/jobs` with a random ID, a relative file name, the original
+device, inode, length and modification time, Matroska track numbers,
+the start in nanoseconds and target `fragmented_mp4`. Expect 201 for
+creation, 200 for a retry, 409 for conflicting reuse and 422 for a
+version mismatch. No absolute path or parent traversal is accepted.
+An inaccessible file or unsupported combination enters `failed`.
+
+Read or cancel a job with GET or DELETE on `/v1/jobs/{id}`.
+A ready job lists the actual first sync time and fragment durations in
+nanoseconds. Read `/init` and `/segments/{index}` relative to the job,
+starting at zero. Progress counts distinct fragments generated. A
+client disconnect can occur after generation. The worker checks the
+file identity on the original handle and at the current path before
+returning media. Cancellation prevents further reads. An in-flight
+filesystem operation can hold a slot until it returns.
+
+The current bounds are eight active jobs, sixteen concurrent reads
+and 64 records per worker. Jobs expire after 90 idle seconds. Failed
+and cancelled IDs are retained for 20 seconds to handle late retries.
+These are resource bounds for this worker, separate from account limits.
+
+Run `cargo test --locked -p gms-transcoder` for lifecycle and socket
+checks. Run `cargo test --locked -p gms-server --test worker` for the
+server client talking to a separate worker with a synthetic MKV.

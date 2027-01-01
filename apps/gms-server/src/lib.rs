@@ -30,6 +30,7 @@ mod tvdb_art;
 mod user_data;
 mod user_images;
 mod validation;
+pub mod worker;
 
 pub use activation::PublicOrigin;
 pub use managers::Managers;

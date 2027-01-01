@@ -8,4 +8,14 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+gms-files = { path = "../../crates/gms-files" }
+gms-media = { path = "../../crates/gms-media" }
 gms-types.workspace = true
+tokio = { workspace = true, features = ["net", "signal", "time"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+serde_json = "1.0.158"
+tower = { version = "0.5.3", features = ["util"] }
