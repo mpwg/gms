@@ -3,6 +3,32 @@
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Command};
 
 #[test]
+fn malformed_oidc_files_fail_before_connecting_without_disclosing_the_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private-path");
+    std::fs::write(&path, r#"{"client_secret":"private-marker"}"#).unwrap();
+    for (origin, expected) in [
+        (None, "GMS_PUBLIC_ORIGIN"),
+        (Some("https://media.example"), "GMS_OIDC_FILE"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gms-server"));
+        command
+            .env_clear()
+            .env("DATABASE_URL", "postgresql://localhost:invalid/postgres")
+            .env("GMS_OIDC_FILE", &path);
+        if let Some(origin) = origin {
+            command.env("GMS_PUBLIC_ORIGIN", origin);
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+        for bytes in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("private-"));
+        }
+    }
+}
+
+#[test]
 fn malformed_key_files_fail_before_connecting_without_disclosing_the_path_or_contents() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("private-path");

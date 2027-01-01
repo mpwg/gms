@@ -82,6 +82,10 @@ This build always reports zero video encoding jobs available and never
 offers video transcoding to clients. Direct Play and lossless HLS remuxing
 are independent of this setting. The worker can be offline when saving.
 
+For [OpenID Connect](openid-connect.md), **Server** can check provider
+discovery and signing keys on demand. The worker refuses to start with
+`GMS_OIDC_FILE`. Mount the client configuration only on the server.
+
 **Migration** lists registered Plex sources. A trial request creates a
 review with separate totals by account, library and category. Select a
 category to inspect individual matches, exclusions and conflicts. Unknown

@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Server settings and isolated manual manager checks.
+//! Server settings and isolated manual integration checks.
 
 use super::{Library, PgPool, StatusCode, get, header, sign_in, submit, web};
 use axum::{Extension, Json, Router, routing::get as route};
-use gms_server::Managers;
+use gms_server::{Managers, Oidc};
 use gms_store::{
     api_keys::MasterKey,
     managed::{self, Service},
 };
 use serde_json::json;
 use std::{fs, sync::Arc};
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::{
+    io::AsyncReadExt,
+    net::{TcpListener, TcpSocket},
+};
 use uuid::Uuid;
 
 const SERVER: &str = "/admin/server";
@@ -99,6 +102,98 @@ async fn one_unreachable_manager_leaves_the_other_connected_without_exposing_cre
 
 const VIDEO: &str = "/admin/server/video";
 const REFRESH: &str = "/admin/server/refresh";
+const OIDC_CHECK: &str = "/admin/server/oidc/check";
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn disabled_oidc_explains_configuration_without_offering_a_check(pool: PgPool) {
+    let movie = Library::new(&pool, "mp4").await;
+    let app = web(&movie);
+    let cookie = sign_in(&app).await;
+    let page = get(&app, SERVER, &cookie).await;
+    for requirement in [
+        "OpenID Connect",
+        "GMS_OIDC_FILE",
+        "HTTPS",
+        "GMS_PUBLIC_ORIGIN",
+    ] {
+        assert!(page.html.contains(requirement), "missing {requirement}");
+    }
+    assert!(!page.html.contains(OIDC_CHECK));
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn only_an_explicit_admin_check_contacts_oidc_and_reports_a_private_failure(pool: PgPool) {
+    let movie = Library::new(&pool, "mp4").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = tempfile::NamedTempFile::new().unwrap();
+    serde_json::to_writer(
+        &config,
+        &json!({
+            "issuer": format!("https://{addr}/private-realm"),
+            "client_id": "private-client",
+            "client_secret": "private-secret"
+        }),
+    )
+    .unwrap();
+    // Close each connection as soon as the TLS handshake starts.
+    let (tx, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    let provider = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tx.send(stream.read_u8().await.unwrap()).unwrap();
+        }
+    });
+    let oidc = Oidc::from_file(config.path(), &super::ORIGIN.parse().unwrap()).unwrap();
+    let app = web(&movie).layer(Extension(oidc));
+    let cookie = sign_in(&app).await;
+    let page = get(&app, SERVER, &cookie).await;
+    assert!(page.html.contains("No manual check since startup"));
+    assert_eq!(
+        submit(&app, "", &page, OIDC_CHECK, "").await.status,
+        StatusCode::FORBIDDEN
+    );
+    let forged = super::send(
+        &app,
+        OIDC_CHECK,
+        &cookie,
+        super::ORIGIN,
+        Some(format!("proof={}", page.proof_for(VIDEO))),
+    )
+    .await;
+    assert_eq!(forged.status, StatusCode::FORBIDDEN);
+    // A form opened before the provider was disabled cannot run a check.
+    let stale = submit(&web(&movie), &cookie, &page, OIDC_CHECK, "").await;
+    assert_eq!(stale.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        submit(&app, &cookie, &page, REFRESH, "minutes=37")
+            .await
+            .status,
+        StatusCode::SEE_OTHER
+    );
+    assert!(attempts.is_empty());
+
+    let result = submit(&app, &cookie, &page, OIDC_CHECK, "").await;
+    assert_eq!(result.status, StatusCode::SEE_OTHER);
+    assert_eq!(result.headers[header::LOCATION], SERVER);
+    assert_eq!(attempts.try_recv(), Ok(0x16)); // TLS handshake record
+    let after = get(&app, SERVER, &sign_in(&app).await).await;
+    assert!(after.html.contains("Last manual check failed"));
+    assert!(after.html.contains(r#"name="minutes" value="37""#));
+    assert!(attempts.is_empty());
+    for private in [
+        "127.0.0.1",
+        "private-realm",
+        "private-client",
+        "private-secret",
+        config.path().to_str().unwrap(),
+        "OIDC request failed",
+    ] {
+        assert!(!page.html.contains(private) && !after.html.contains(private));
+    }
+    provider.abort();
+}
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]

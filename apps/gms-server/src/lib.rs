@@ -9,6 +9,7 @@ mod api_keys;
 mod artwork_admin;
 mod authorization;
 mod browse;
+mod browser;
 mod console;
 mod direct;
 mod display_preferences;
@@ -21,6 +22,7 @@ mod manager_client;
 mod managers;
 mod metadata;
 mod next_up;
+mod oidc;
 mod playback;
 mod playlist;
 mod policy;
@@ -42,6 +44,7 @@ pub use activation::PublicOrigin;
 pub use hls::Hls;
 pub use library_root::LibraryRoot;
 pub use managers::Managers;
+pub use oidc::Oidc;
 
 use axum::{
     Router,
@@ -89,6 +92,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .merge(limits::routes())
         .merge(managers::routes())
         .merge(metadata::routes())
+        .merge(oidc::routes())
         .merge(playback::routes())
         .merge(policy::routes())
         .merge(progress::routes())

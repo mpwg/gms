@@ -64,13 +64,12 @@ pub fn routes() -> Router<PgPool> {
         .route_layer(map_response(private))
 }
 
-async fn private(mut response: Response) -> Response {
+pub(super) async fn private(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("no-referrer"));
     headers.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static(
         "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; style-src 'unsafe-inline'"));
     headers.insert(
@@ -188,7 +187,7 @@ const FORM: &str = r#"<form method="post">
     <button>Set password</button>
 </form>"#;
 
-fn page(title: &str, content: &str) -> Html<String> {
+pub(super) fn page(title: &str, content: &str) -> Html<String> {
     Html(format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -201,7 +200,7 @@ h1{{font:normal clamp(2.15rem,8vw,3rem)/1.08 Georgia,serif;letter-spacing:-.04em
 label{{display:block;margin:1.2rem 0;font-weight:600}}input,button{{display:block;width:100%;font:inherit;padding:.75rem;border-radius:.25rem}}
 input{{border:1px solid #6c7874;background:white;margin-top:.35rem}}button{{border:0;background:#173f39;color:white;font-weight:700;cursor:pointer}}
 button:hover{{background:#205b51}}:focus-visible{{outline:3px solid #bc4b24;outline-offset:3px}}
-a{{color:#17504a;overflow-wrap:anywhere}}svg{{display:block;margin:1.5rem auto;max-width:100%;height:auto}}
+bdi{{overflow-wrap:anywhere}}a{{color:#17504a;overflow-wrap:anywhere}}svg{{display:block;margin:1.5rem auto;max-width:100%;height:auto}}
 </style></head>
 <body><main><header>Géhri Media Server</header><h1>{title}</h1>{content}</main></body></html>"#
     ))

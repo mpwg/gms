@@ -81,6 +81,7 @@ fn neither_an_exposed_directory_nor_a_database_credential_is_accepted() {
     fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
     rejected(program(&root, &socket).env("DATABASE_URL", "private-marker"));
     rejected(program(&root, &socket).env("DATABASE_URL_FILE", "private-file"));
+    rejected(program(&root, &socket).env("GMS_OIDC_FILE", "private-provider"));
     rejected(&mut program(&root, &root.join("worker")));
     assert!(!socket.exists());
     fs::write(&socket, b"retain").unwrap();

@@ -9,7 +9,7 @@ use super::{
     view::{self, Worker},
 };
 use crate::{
-    Hls, Managers,
+    Hls, Managers, Oidc,
     managers::{Check, Status},
 };
 use axum::{
@@ -31,12 +31,14 @@ use uuid::Uuid;
 pub(super) const INDEX: &str = "/admin/server";
 const VIDEO: &str = "/admin/server/video";
 const REFRESH: &str = "/admin/server/refresh";
+const OIDC_CHECK: &str = "/admin/server/oidc/check";
 
 pub(super) fn routes() -> Router<PgPool> {
     Router::new()
         .route(INDEX, get(page))
         .route(VIDEO, post(video))
         .route(REFRESH, post(refresh))
+        .route(OIDC_CHECK, post(check_oidc))
         .route("/admin/server/managers/{instance}/check", post(check))
 }
 
@@ -46,6 +48,7 @@ async fn page(
     managers: Option<Extension<Managers>>,
     master: Option<Extension<Arc<MasterKey>>>,
     hls: Option<Extension<Hls>>,
+    oidc: Option<Extension<Oidc>>,
 ) -> Result<Html<String>, Response> {
     let settings = server_settings::load(&pool, browser.session.user_id)
         .await
@@ -89,8 +92,30 @@ async fn page(
     }
     out.push_str("</section>");
     controls(&mut out, &browser, settings);
+    oidc_panel(&mut out, &browser, oidc.as_deref());
     out.push_str("</div>");
     Ok(Html(view::frame(&browser, INDEX, INDEX, &out)))
+}
+
+fn oidc_panel(out: &mut String, browser: &Browser, provider: Option<&Oidc>) {
+    out.push_str("<section><h2>OpenID Connect</h2>");
+    if let Some(provider) = provider {
+        let status = match provider.discovery_status() {
+            None => "No manual check since startup.",
+            Some(true) => "Last manual check passed.",
+            Some(false) => "Last manual check failed.",
+        };
+        write!(
+            out,
+            r#"<p>{status} Results reset when GMS restarts.</p>
+            {}<button>Check discovery and signing keys</button></form>"#,
+            browser.start_form(OIDC_CHECK)
+        )
+        .unwrap();
+    } else {
+        out.push_str("<p>To enable OpenID Connect, set GMS_OIDC_FILE and use HTTPS for GMS_PUBLIC_ORIGIN.</p>");
+    }
+    out.push_str("</section>");
 }
 
 fn controls(out: &mut String, browser: &Browser, settings: Settings) {
@@ -184,6 +209,15 @@ fn manager(out: &mut String, browser: &Browser, row: Status) {
 }
 
 signed_form!(Probe {});
+
+async fn check_oidc(
+    provider: Option<Extension<Oidc>>,
+    Change(_, _): Change<Probe>,
+) -> Result<Redirect, Response> {
+    let provider = provider.ok_or_else(|| reject(StatusCode::NOT_FOUND))?;
+    provider.check_discovery().await.map_err(reject)?;
+    Ok(Redirect::to(INDEX))
+}
 
 async fn check(
     State(pool): State<PgPool>,

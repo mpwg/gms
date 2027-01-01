@@ -116,6 +116,14 @@ async fn run() -> Result<(), &'static str> {
     let bound = library_root(media.as_deref(), configured.as_deref())?;
     let hls = hls(media.as_deref())?;
     let key = master_key()?;
+    let oidc = env::var_os("GMS_OIDC_FILE")
+        .map(|path| {
+            let origin = origin
+                .as_ref()
+                .ok_or("GMS_OIDC_FILE requires GMS_PUBLIC_ORIGIN")?;
+            gms_server::Oidc::from_file(Path::new(&path), origin)
+        })
+        .transpose()?;
     let pool = PgPoolOptions::new()
         .connect(&url)
         .await
@@ -124,6 +132,10 @@ async fn run() -> Result<(), &'static str> {
     let app = gms_server::router(pool.clone())
         .await
         .map_err(|_| "could not initialize PostgreSQL")?;
+    let app = match oidc {
+        Some(oidc) => app.layer(axum::Extension(oidc)),
+        None => app,
+    };
     let app = match origin {
         Some(origin) => app.layer(axum::Extension(origin)),
         None => app,

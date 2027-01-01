@@ -4,27 +4,13 @@
 //! and constants may enter HTML. There is no client-side application.
 
 use super::{Browser, HOME, LOGIN, LOGOUT, PAGES};
+pub(super) use crate::browser::escape;
 use axum::http::StatusCode;
 use gms_store::overview::Overview;
 use std::{collections::HashSet, fmt::Write};
 use uuid::Uuid;
 
 const BRAND: &str = r#"<div class="brand"><svg aria-hidden="true" width="36" height="36" viewBox="0 0 40 40" fill="currentColor"><path d="M37 18H20l7-13a17 17 0 0 1 10 13ZM9 6a17 17 0 0 1 15-2l-8 15ZM4 26A17 17 0 0 1 7 8l9 15ZM5 29l13-4 9 10a17 17 0 0 1-22-6ZM37 21a17 17 0 0 1-7 13L19 21Z"/></svg><span>Géhri <small>Media Server</small></span></div>"#;
-
-pub(super) fn escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for c in value.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
 
 fn document(title: &str, body: &str) -> String {
     format!(

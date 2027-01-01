@@ -12,6 +12,7 @@ mod titles;
 mod users;
 mod view;
 
+use crate::browser::cookie;
 use browser::Browser;
 
 use crate::{Hls, Managers, PublicOrigin};
@@ -103,22 +104,7 @@ impl Site {
     fn check(origin: Origin, headers: &HeaderMap, post: bool) -> Result<Self, StatusCode> {
         let Extension(official) = origin.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let canonical = official.as_str();
-        let (_, authority) = canonical
-            .split_once("://")
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if headers.get_all(header::HOST).iter().count() != 1
-            || !headers[header::HOST]
-                .as_bytes()
-                .eq_ignore_ascii_case(authority.as_bytes())
-        {
-            return Err(StatusCode::MISDIRECTED_REQUEST);
-        }
-        if post
-            && (headers.get_all(header::ORIGIN).iter().count() != 1
-                || headers[header::ORIGIN] != canonical)
-        {
-            return Err(StatusCode::FORBIDDEN);
-        }
+        official.check(headers, post)?;
         let (challenge, session, flags) = if canonical.starts_with("https://") {
             (
                 "__Host-gms-start",
@@ -150,25 +136,6 @@ impl Site {
         cookie.set_sensitive(true);
         response.headers_mut().append(header::SET_COOKIE, cookie);
     }
-}
-
-fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let mut found = None;
-    for line in headers.get_all(header::COOKIE) {
-        for piece in line.to_str().ok()?.split(';') {
-            let Some((key, value)) = piece.trim().split_once('=') else {
-                continue;
-            };
-            if key == name
-                && (found.replace(value).is_some()
-                    || value.len() != 64
-                    || !value.bytes().all(|b| b.is_ascii_hexdigit()))
-            {
-                return None;
-            }
-        }
-    }
-    found
 }
 
 fn reject(status: StatusCode) -> Response {

@@ -56,6 +56,7 @@ async fn run() -> Result<(), &'static str> {
         "DATABASE_URL_FILE",
         "GMS_KEY_FILE",
         "GMS_MANAGERS_FILE",
+        "GMS_OIDC_FILE",
     ]
     .iter()
     .any(|key| env::var_os(key).is_some())
