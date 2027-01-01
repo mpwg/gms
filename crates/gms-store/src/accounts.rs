@@ -135,19 +135,13 @@ pub async fn create_user(
 }
 
 pub async fn can_read(pool: &PgPool, user: Uuid, library: Uuid) -> Result<bool, AccountError> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT FROM users u CROSS JOIN libraries l
-            WHERE u.id = $1 AND u.enabled AND l.id = $2 AND
-            (u.role = 'admin' OR EXISTS (
-                SELECT FROM library_grants WHERE user_id = u.id AND library_id = l.id
-            ))
-        )",
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM gms_readable_libraries($1) WHERE id = $2)")
+            .bind(user)
+            .bind(library)
+            .fetch_one(pool)
+            .await?,
     )
-    .bind(user)
-    .bind(library)
-    .fetch_one(pool)
-    .await?)
 }
 
 pub async fn set_grant(

@@ -150,3 +150,34 @@ async fn users_cannot_promote_themselves_or_grant_access(pool: PgPool) {
     assert!(can_read(&pool, user, films).await.unwrap());
     assert!(!can_read(&pool, user, shows).await.unwrap());
 }
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn readable_libraries_match_per_item_checks_and_exclude_disabled_users(pool: PgPool) {
+    let admin = setup_admin(&pool, "Robin", "fixture".into()).await.unwrap();
+    let user = create_user(&pool, admin, "Lee", "fixture".into())
+        .await
+        .unwrap();
+    let movies = library(&pool, "movies").await;
+    let shows = library(&pool, "shows").await;
+    set_grant(&pool, admin, user, movies, true).await.unwrap();
+    for actor in [admin, user, Uuid::new_v4()] {
+        let ids = sqlx::query_scalar::<_, Uuid>("SELECT id FROM gms_readable_libraries($1)")
+            .bind(actor)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        for lib in [movies, shows] {
+            assert_eq!(
+                ids.contains(&lib),
+                can_read(&pool, actor, lib).await.unwrap()
+            );
+        }
+    }
+    sqlx::query("UPDATE users SET enabled=false WHERE id=$1")
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!can_read(&pool, user, movies).await.unwrap());
+}
