@@ -21,6 +21,11 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "browse/selection.rs"]
+mod selection;
+#[path = "browse/suggestions.rs"]
+mod suggestions;
+
 async fn send(app: &Router, path: &str, token: Option<&str>) -> Response {
     let mut request = Request::get(path);
     if let Some(token) = token {
@@ -362,11 +367,22 @@ async fn first_episodes_of_two_seasons_keep_distinct_ids_and_parents(pool: PgPoo
         assert_eq!(details["ParentId"], season_id.simple().to_string());
         assert_eq!(details["IndexNumber"], 1);
         assert_eq!(details["ParentIndexNumber"], number);
+        assert_eq!(details["SortName"], format!("{number:03} - 0001 - Opening"));
+        assert_eq!(details["Genres"], serde_json::json!([]));
         for query in [format!("seasonId={season_id}"), format!("Season={number}")] {
             let path = format!("/Shows/{series_id}/Episodes?{query}");
             let result = catalog.read(&path).await;
             assert_eq!(result["TotalRecordCount"], 1);
-            assert_eq!(result["Items"][0], details);
+            assert!(result["Items"][0].get("Genres").is_none());
+            assert!(result["Items"][0].get("SortName").is_none());
+            let mut projected = details.clone();
+            projected.as_object_mut().unwrap().remove("Genres");
+            projected.as_object_mut().unwrap().remove("SortName");
+            assert_eq!(result["Items"][0], projected);
+            let with_fields = catalog
+                .read(&format!("{path}&Fields=SortName,Genres"))
+                .await;
+            assert_eq!(with_fields["Items"][0], details);
         }
     }
     accounts::set_grant(&pool, catalog.admin, catalog.reader, shows, false)

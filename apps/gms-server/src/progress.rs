@@ -182,7 +182,7 @@ struct ResumePage {
 
 // Jellyfin 12.4.0 OpenAPI, BaseItemKind and MediaType. A valid but
 // unsupported inclusion (e.g. Season) differs from an unknown spelling.
-const ITEM_KINDS: &[&str] = &[
+pub(crate) const ITEM_KINDS: &[&str] = &[
     "AggregateFolder",
     "Audio",
     "AudioBook",
@@ -221,7 +221,7 @@ const ITEM_KINDS: &[&str] = &[
     "Video",
     "Year",
 ];
-const MEDIA_TYPES: &[&str] = &["Unknown", "Video", "Audio", "Photo", "Book"];
+pub(crate) const MEDIA_TYPES: &[&str] = &["Unknown", "Video", "Audio", "Photo", "Book"];
 
 fn video_kinds(query: &str) -> VideoKinds {
     let mut media = HashSet::new();

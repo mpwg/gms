@@ -3,6 +3,8 @@
 //! Authenticated library views and catalog queries for movies and shows.
 
 pub(super) mod inventory;
+mod selection;
+mod suggestions;
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -39,6 +41,7 @@ pub fn routes(pool: &PgPool) -> Router<PgPool> {
         )
         .route("/Items/Root", get(root))
         .route("/Items/Latest", get(inventory::latest))
+        .route("/Items/Suggestions", get(suggestions::get))
         .route("/Items/{itemId}", get(details))
         .route(
             "/Items",
@@ -127,6 +130,8 @@ struct TextFields {
     overview: bool,
     original_title: bool,
     taglines: bool,
+    sort_name: bool,
+    genres: bool,
 }
 
 impl TextFields {
@@ -138,6 +143,8 @@ impl TextFields {
                     fields.overview |= field.eq_ignore_ascii_case("Overview");
                     fields.original_title |= field.eq_ignore_ascii_case("OriginalTitle");
                     fields.taglines |= field.eq_ignore_ascii_case("Taglines");
+                    fields.sort_name |= field.eq_ignore_ascii_case("SortName");
+                    fields.genres |= field.eq_ignore_ascii_case("Genres");
                 }
             }
         }
@@ -145,6 +152,12 @@ impl TextFields {
     }
 
     fn insert(&self, entry: &Entry, result: &mut Value) {
+        if self.sort_name {
+            result["SortName"] = json!(entry.sort_name.as_ref().unwrap_or(&entry.name));
+        }
+        if self.genres {
+            result["Genres"] = json!(entry.genres);
+        }
         if self.overview
             && let Some(value) = &entry.overview
         {
@@ -165,6 +178,7 @@ impl TextFields {
 
 pub(super) struct Catalog {
     text_fields: TextFields,
+    selection: selection::Selection,
     pub(super) pool: PgPool,
     pub(super) actor: Uuid,
     role: Role,
@@ -275,6 +289,20 @@ impl FromRequestParts<PgPool> for Catalog {
                 })
         };
         Ok(Self {
+            selection: if parts.uri.path() == "/Items" {
+                selection::Selection::parse(parts.uri.query().unwrap_or_default()).map_err(
+                    |_| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                            "Error processing request.",
+                        )
+                            .into_response()
+                    },
+                )?
+            } else {
+                Default::default()
+            },
             text_fields: TextFields::requested(parts.uri.query().unwrap_or_default()),
             pool: pool.clone(),
             actor: session.user_id,
@@ -434,6 +462,8 @@ async fn details(mut catalog: Catalog, requested: RequestedId) -> HttpResult<Jso
             overview: true,
             original_title: true,
             taglines: true,
+            sort_name: true,
+            genres: true,
         };
         let mut result = catalog.present(&entry);
         if catalog.include_user_data() {
@@ -474,6 +504,9 @@ impl Catalog {
         result["SeriesName"] = json!(entry.series_name);
         result["SeasonName"] = json!(entry.season_name);
         self.text_fields.insert(entry, &mut result);
+        if let Some(year) = entry.production_year {
+            result["ProductionYear"] = json!(year);
+        }
         if let Some(date) = &entry.premiere_date {
             result["PremiereDate"] = json!(date);
         }
@@ -542,6 +575,12 @@ impl Catalog {
             parent_id: self.parent_id(),
             is_favorite: options.is_favorite,
             search_term: options.search_term.as_deref(),
+            genres: &self.selection.genres,
+            years: &self.selection.years,
+            sort_name: self.selection.sort_name.or_else(|| {
+                matches!(kinds.as_slice(), ["movie"] | ["series"])
+                    .then_some(browse::SortDirection::Ascending)
+            }),
             kinds: &kinds,
             recursive,
             start_index: options.start_index,
@@ -561,6 +600,8 @@ async fn items(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
         && catalog.options.search_term.is_none()
         && catalog.include_item_types.is_none()
         && catalog.options.is_favorite.is_none()
+        && catalog.selection.genres.is_empty()
+        && catalog.selection.years.is_empty()
     {
         return views(catalog).await;
     }

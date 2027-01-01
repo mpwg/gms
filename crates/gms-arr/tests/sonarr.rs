@@ -91,6 +91,59 @@ fn changed(input: &[u8], field: &str, value: Value) -> Vec<u8> {
 }
 
 #[test]
+fn malformed_series_categories_reject_the_snapshot() {
+    for (field, value) in [
+        ("sortTitle", json!(42)),
+        ("sortTitle", json!("Wave\t")),
+        ("genres", json!(false)),
+        ("genres", json!(["Drama", ""])),
+        ("genres", json!(["Drama", "Sci\u{85}Fi"])),
+        ("genres", json!(["Mystery", null])),
+    ] {
+        let series = changed(SERIES, field, value);
+        assert_eq!(
+            snapshot(&series, EPISODES, FILES),
+            Err(SnapshotError::InvalidData),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn repeated_series_cannot_silently_change_categories() {
+    for (field, value) in [("sortTitle", json!("Wave")), ("genres", json!(["Drama"]))] {
+        let mut rows: Vec<Value> = serde_json::from_slice(SERIES).unwrap();
+        rows.push(rows[0].clone());
+        rows[1][field] = value;
+        assert_eq!(
+            snapshot(&serde_json::to_vec(&rows).unwrap(), EPISODES, FILES),
+            Err(SnapshotError::Conflict)
+        );
+    }
+}
+
+#[test]
+fn series_categories_are_normalized_before_merging_and_ignore_episode_fields() {
+    let rows = br#"[
+        {"id":7,"title":"Wave","path":"/shows/Wave","sortTitle":" Wave, The ",
+         "genres":[" Drama ","Mystery","drama"]},
+        {"id":7,"title":"Wave","path":"/shows/Wave","sortTitle":"Wave, The",
+         "genres":["Drama","Mystery"]}
+    ]"#;
+    let shows = snapshot(rows, EPISODES, FILES).unwrap();
+    assert_eq!(shows.len(), 1);
+    assert_eq!(shows[0].sort_title.as_deref(), Some("Wave, The"));
+    assert_eq!(shows[0].genres, ["Drama", "Mystery"]);
+    let episodes = changed(EPISODES, "genres", json!(["Ignore"]));
+    for title in [json!(null), json!("  ")] {
+        let rows = changed(SERIES, "sortTitle", title);
+        let shows = snapshot(&rows, &episodes, FILES).unwrap();
+        assert_eq!(shows[0].sort_title, None);
+        assert!(shows[0].genres.is_empty());
+    }
+}
+
+#[test]
 fn series_year_comes_only_from_the_series_resource() {
     let episodes = changed(EPISODES, "year", json!(1991));
     let absent = snapshot(SERIES, &episodes, FILES).unwrap();

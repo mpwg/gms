@@ -30,6 +30,8 @@ impl MovieFileId {
 pub struct Movie {
     pub id: MovieId,
     pub title: String,
+    pub sort_title: Option<String>,
+    pub genres: Vec<String>,
     /// Release year reported by Radarr. Zero or omitted means unknown.
     pub year: Option<i32>,
     pub path: String,
@@ -48,6 +50,10 @@ pub struct MovieFile {
 struct MovieResource {
     id: i32,
     title: String,
+    #[serde(default, deserialize_with = "crate::sort_title")]
+    sort_title: Option<String>,
+    #[serde(default, deserialize_with = "crate::genres")]
+    genres: Vec<String>,
     #[serde(default)]
     year: i32,
     path: String,
@@ -95,6 +101,8 @@ impl Pending {
             movie: Movie {
                 id: MovieId(row.id),
                 title: row.title,
+                sort_title: row.sort_title,
+                genres: row.genres,
                 year: (row.year != 0).then_some(row.year),
                 path: row.path,
                 tmdb_id: row.tmdb_id.filter(|id| *id > 0),

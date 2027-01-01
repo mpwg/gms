@@ -9,6 +9,60 @@ use gms_arr::{SnapshotError, radarr::snapshot};
 use serde_json::json;
 
 #[test]
+fn malformed_movie_categories_reject_the_snapshot() {
+    for (field, value) in [
+        ("sortTitle", json!(false)),
+        ("sortTitle", json!("Island\n")),
+        ("genres", json!("Drama")),
+        ("genres", json!(["Drama", "  "])),
+        ("genres", json!(["Mystery", "D\0rama"])),
+        ("genres", json!(["Drama", 42])),
+    ] {
+        let mut rows = json!([{"id":1,"title":"Island","path":"/movies/Island","hasFile":false}]);
+        rows[0][field] = value;
+        assert_eq!(
+            snapshot(rows.to_string().as_bytes(), b"[]"),
+            Err(SnapshotError::InvalidData),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn repeated_movie_cannot_silently_change_categories() {
+    for (field, value) in [("sortTitle", json!("Island")), ("genres", json!(["Drama"]))] {
+        let movie = json!({"id":1,"title":"Island","path":"/movies/Island","hasFile":false});
+        let mut rows = vec![movie; 2];
+        rows[1][field] = value;
+        assert_eq!(
+            snapshot(&serde_json::to_vec(&rows).unwrap(), b"[]"),
+            Err(SnapshotError::Conflict)
+        );
+    }
+}
+
+#[test]
+fn movie_categories_keep_the_first_spelling_and_allow_missing_data() {
+    let rows = br#"[
+        {"id":1,"title":"Island","path":"/a","hasFile":false,"sortTitle":" Island, The ",
+         "genres":[" Mystery ","Drama","Mystery","drama"]},
+        {"id":1,"title":"Island","path":"/a","hasFile":false,"sortTitle":"Island, The",
+         "genres":["Mystery","Drama"]},
+        {"id":2,"title":"Oak","path":"/b","hasFile":false,"sortTitle":"  ","genres":null},
+        {"id":3,"title":"Wave","path":"/c","movieFile":{"id":7,"relativePath":"Clip.mkv",
+         "sortTitle":"Ignore","genres":["Ignore"]}}
+    ]"#;
+    let movies = snapshot(rows, b"[]").unwrap();
+    assert_eq!(movies.len(), 3);
+    assert_eq!(movies[0].sort_title.as_deref(), Some("Island, The"));
+    assert_eq!(movies[0].genres, ["Mystery", "Drama"]);
+    for movie in &movies[1..] {
+        assert_eq!(movie.sort_title, None);
+        assert!(movie.genres.is_empty());
+    }
+}
+
+#[test]
 fn movie_year_comes_only_from_the_movie_resource() {
     let movies = br#"[
         {"id":1,"title":"Island","path":"/movies/Island (2024)","movieFile":{"id":7,"relativePath":"1991.mkv","year":1991}},

@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::{
     accounts::{AccountError, admin_transaction},
     catalog::{self, ExternalId, Item, ItemKind},
-    managed_lookup::Scope,
+    managed_lookup::{Scope, Title},
     scan,
 };
 
@@ -441,9 +441,13 @@ async fn apply_movies(mut import: Import<'_>, rows: Vec<Movie>) -> Result<Report
             &mut import.tx,
             instance,
             id,
-            &movie.path,
-            movie.year,
-            movie.tmdb_id,
+            Title {
+                path: movie.path,
+                year: movie.year,
+                provider: movie.tmdb_id,
+                sort_title: movie.sort_title,
+                genres: movie.genres,
+            },
         )
         .await?;
         import
@@ -480,9 +484,13 @@ async fn apply_shows(mut import: Import<'_>, rows: Vec<Series>) -> Result<Report
             &mut import.tx,
             instance,
             series_id,
-            &show.path,
-            show.year,
-            show.tvdb_id,
+            Title {
+                path: show.path,
+                year: show.year,
+                provider: show.tvdb_id,
+                sort_title: show.sort_title,
+                genres: show.genres,
+            },
         )
         .await?;
         let mut seasons = std::collections::BTreeMap::new();

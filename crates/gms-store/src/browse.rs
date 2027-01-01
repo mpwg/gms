@@ -27,7 +27,7 @@ pub struct Entry {
     pub season_name: Option<String>,
     pub premiere_date: Option<String>,
     pub primary_tag: Option<Uuid>,
-    // Older projections used while upgrading lack backdrops and translations.
+    // Older projections lack translations, artwork or manager fields.
     #[sqlx(default)]
     pub backdrop_tag: Option<Uuid>,
     #[sqlx(default)]
@@ -36,6 +36,18 @@ pub struct Entry {
     pub original_title: Option<String>,
     #[sqlx(default)]
     pub tagline: Option<String>,
+    #[sqlx(default)]
+    pub sort_name: Option<String>,
+    #[sqlx(default)]
+    pub genres: Vec<String>,
+    #[sqlx(default)]
+    pub production_year: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
 }
 
 #[derive(Debug, Default)]
@@ -53,6 +65,11 @@ pub struct Filter<'a> {
     pub season: Option<i32>,
     /// Lowercase catalog kinds. An empty slice includes every kind.
     pub kinds: &'a [&'a str],
+    /// Match any listed production year and any listed genre.
+    /// Empty slices leave their respective filters disabled.
+    pub years: &'a [i32],
+    pub genres: &'a [String],
+    pub sort_name: Option<SortDirection>,
     pub search_term: Option<&'a str>,
     /// Include descendants beyond the given parent's immediate children.
     pub recursive: bool,
@@ -94,9 +111,36 @@ pub async fn detail(pool: &PgPool, actor: Uuid, item_id: Uuid) -> sqlx::Result<O
 pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Result<Page> {
     // The final left join preserves the total in the same snapshot even
     // for an offset past the last row.
+    // A title can be present in more than one manager namespace. Respect
+    // explicit instance IDs and keep only unambiguous fields for this item.
     let rows = sqlx::query(
-        r#"WITH matches AS (
-             SELECT i.* FROM gms_catalog_entries($1) i
+        r#"WITH visible AS (
+             SELECT i.*,
+                    CASE i.kind
+                        WHEN 'season' THEN lpad(i.index_number::text,greatest(4,length(i.index_number::text)),'0')
+                        WHEN 'episode' THEN
+                            lpad(i.parent_index_number::text,greatest(3,length(i.parent_index_number::text)),'0')
+                            || ' - ' || lpad(i.index_number::text,greatest(4,length(i.index_number::text)),'0')
+                            || ' - ' || i.name
+                        ELSE gms_sort_name(coalesce(m.sort_title,i.name))
+                    END AS sort_name,
+                    coalesce(m.genres,'{}'::text[]) AS genres,
+                    coalesce(m.year,extract(year FROM i.premiere_at AT TIME ZONE 'UTC')::integer)
+                        AS production_year
+             FROM gms_catalog_entries($1) i
+             LEFT JOIN LATERAL (
+                 SELECT CASE WHEN min(t.sort_title)=max(t.sort_title) THEN min(t.sort_title) END AS sort_title,
+                        CASE WHEN min(t.year)=max(t.year) THEN min(t.year) END AS year,
+                        CASE WHEN min(t.genres)=max(t.genres) THEN min(t.genres) END AS genres
+                 FROM managed_titles t
+                 WHERE t.item_id=i.id AND t.library_id=i.library_id AND t.kind=i.kind
+                   AND coalesce((
+                       SELECT bool_or(x.instance=replace(t.instance_id::text,'-',''))
+                       FROM external_ids x
+                       WHERE x.item_id=t.item_id
+                         AND x.source=CASE t.kind WHEN 'movie' THEN 'radarr' ELSE 'sonarr' END
+                   ),true)
+             ) m ON i.kind IN ('movie','series')
              WHERE (cardinality($2::uuid[]) = 0 OR i.id = ANY($2))
                AND ($3::uuid IS NULL OR i.series_id = $3)
                AND ($4::uuid IS NULL OR i.season_id = $4)
@@ -111,9 +155,20 @@ pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Res
                    WHERE d.user_id = $1 AND d.item_id = i.id AND d.is_favorite
                ))
                AND (NOT $13 OR (i.kind='episode' AND i.premiere_at >= now()))
+         ), matches AS (
+             SELECT * FROM visible
+             WHERE (cardinality($14::integer[])=0 OR production_year=ANY($14))
+               AND (cardinality($15::text[])=0 OR EXISTS (
+                   SELECT FROM unnest(genres) g(name)
+                   JOIN unnest($15) requested(name)
+                     ON casefold(g.name COLLATE "pg_unicode_fast")
+                        = casefold(requested.name COLLATE "pg_unicode_fast")
+               ))
          ), page AS (
              SELECT *, row_number() OVER (
-                 ORDER BY CASE WHEN $13 THEN premiere_at END,
+                 ORDER BY CASE WHEN NOT $16::boolean THEN sort_name COLLATE "pg_unicode_fast" END,
+                          CASE WHEN $16 THEN sort_name COLLATE "pg_unicode_fast" END DESC,
+                          CASE WHEN $13 THEN premiere_at END,
                           parent_index_number, index_number, name, id
              ) AS position
              FROM matches ORDER BY position LIMIT $10 OFFSET $11
@@ -135,6 +190,9 @@ pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Res
     .bind(i64::from(filter.start_index))
     .bind(filter.is_favorite)
     .bind(filter.upcoming)
+    .bind(filter.years)
+    .bind(filter.genres)
+    .bind(filter.sort_name.map(|direction| direction == SortDirection::Descending))
     .fetch_all(pool)
     .await?;
     page_from_rows(rows)

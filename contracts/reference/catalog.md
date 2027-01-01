@@ -42,6 +42,58 @@ poster and stream. The access policy differs from the reference.
 Test denied requests against synthetic GMS data. Missing and forbidden
 items must reveal the same information.
 
+## Combined filters
+
+The [GetItems contract](https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json)
+and a separate offline 12.4.0 library provide these expected results.
+Create copies of the synthetic Amber MP4 in separate movie folders.
+Use local movie NFO files for the title, sort title, release date and
+genres. Disable online fetchers. The test account can read Films only.
+GMS takes the equivalent data from the configured library managers.
+
+| Library | Title | Sort title | Year | Genres |
+| --- | --- | --- | --- | --- |
+| Films | Indigo | A | 2025 | Drama |
+| Films | Azure | B | 2026 | Drama, Action |
+| Films | Gold | C | 2025 | Action |
+| Private | Hidden | AA | 2025 | Drama |
+
+For `/Items?Recursive=true&IncludeItemTypes=Movie`, append these parameters.
+All successful responses returned 200 JSON with the UTF-8 charset.
+
+| Parameters | Page | Total |
+| --- | --- | --- |
+| SortBy=SortName&SortOrder=Ascending&Limit=2 | Indigo, Azure | 3 |
+| SortBy=SortName&SortOrder=Ascending&Limit=2&StartIndex=2 | Gold | 3 |
+| SortBy=SortName&SortOrder=Descending | Gold, Azure, Indigo | 3 |
+| Genres=Drama&Years=2025 | Indigo | 1 |
+| Genres=Drama%7CAction&Years=2027,2025&SortBy=SortName | Indigo, Gold | 2 |
+| Genres=Action&Years=2026&StartIndex=9 | Empty | 1 |
+
+Repeated years and genres gave the same union within each filter.
+An invalid year returned 400 with a plain text error. Lists included
+the production year. Requesting `Fields=SortName,Genres` added both
+fields. The movie sort keys were lowercase. Additional title fixtures
+verified English article removal, accents and zero padding, including
+Moon 7 before Moon 11. In a separate synthetic show the season key
+was `0002` and the episode key was `002 - 0003 - Sunset`.
+
+The [HTTP tests](../../apps/gms-server/tests/browse/selection.rs)
+check the two pages, combined filters, selected fields, header and
+invalid year. Only the primary SortName order is implemented here.
+Other sort fields, configurable language rules and complete field
+parity remain unverified.
+
+For `/Items/Suggestions`, a Movie type filter selected movies and a
+Video media type selected movies and episodes. A one-entry limit on
+a two-entry selection gave a count of one by default and two with
+`enableTotalRecordCount=true`. Invalid start indexes returned 400 with
+JSON validation errors. The anonymous result was an empty 401.
+GMS uses catalog order for the four supported item kinds. The
+[GMS permission tests](../../apps/gms-server/tests/browse/suggestions.rs)
+require both suggestions and next episodes to respect current grants
+on every request. Suggestion ranking and ordering parity remain open.
+
 ## Original files
 
 On both titles GET and POST to `/Items/{itemId}/PlaybackInfo` returned

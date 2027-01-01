@@ -88,6 +88,63 @@ const FILES: &[u8] = br#"[
     {"id":82,"movieId":2,"relativePath":"Clip.mkv"}
 ]"#;
 
+async fn categories(pool: &PgPool, instance: Uuid, item: Uuid) -> (Option<String>, Vec<String>) {
+    sqlx::query_as(
+        "SELECT sort_title,genres FROM managed_titles WHERE instance_id=$1 AND item_id=$2",
+    )
+    .bind(instance)
+    .bind(item)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn radarr_categories_follow_the_item_in_only_the_refreshed_instance(pool: PgPool) {
+    let lib = setup(&pool, Service::Radarr).await;
+    let other = managed::register(&pool, lib.actor, lib.library, Service::Radarr)
+        .await
+        .unwrap();
+    managed::map_root(&pool, lib.actor, other, "/media", lib.root)
+        .await
+        .unwrap();
+    let initial = br#"[{"id":1,"title":"Blue","path":"/media/Blue","year":2001,
+        "sortTitle":" Blue, The ", "genres":["Adventure"," Drama ","Adventure"],
+        "movieFile":{"id":81,"relativePath":"Clip.mkv"}}]"#;
+    let changed = br#"[{"id":1,"title":"Blue","path":"/media/Blue","year":2001,
+        "sortTitle":"Blue","genres":["Comedy"],
+        "movieFile":{"id":81,"relativePath":"Clip.mkv"}}]"#;
+    let import = async |instance, data: &[u8]| {
+        managed::radarr(&pool, lib.actor, instance, data, b"[]")
+            .await
+            .unwrap();
+        let hits = lookup(&pool, lib.actor, instance, ItemKind::Movie, &[2001])
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        hits[0].id
+    };
+    let movie = import(lib.instance, initial).await;
+    let second = import(other, initial).await;
+    assert_ne!(movie, second);
+    let original = (
+        Some("Blue, The".into()),
+        vec!["Adventure".into(), "Drama".into()],
+    );
+    assert_eq!(categories(&pool, lib.instance, movie).await, original);
+    assert_eq!(import(lib.instance, changed).await, movie);
+    assert_eq!(
+        categories(&pool, lib.instance, movie).await,
+        (Some("Blue".into()), vec!["Comedy".into()])
+    );
+    managed::radarr(&pool, lib.actor, lib.instance, MOVIES, FILES)
+        .await
+        .unwrap();
+    assert_eq!(categories(&pool, lib.instance, movie).await, (None, vec![]));
+    assert_eq!(categories(&pool, other, second).await, original);
+}
+
 #[sqlx::test]
 #[ignore = "requires a disposable PostgreSQL cluster"]
 async fn radarr_returns_service_paths_and_movie_ids_with_optional_year_filter(pool: PgPool) {
@@ -237,6 +294,43 @@ async fn wave(pool: &PgPool, lib: &Library, instance: Uuid) -> Uuid {
         .find(|row| row.provider == Some(999))
         .unwrap()
         .id
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn sonarr_categories_are_published_with_the_episode_links_or_rolled_back(pool: PgPool) {
+    let lib = setup(&pool, Service::Sonarr).await;
+    let show = wave(&pool, &lib, lib.instance).await;
+    let series = br#"[{"id":7,"title":"Wave","path":"/media/Blue","tvdbId":999,
+                       "sortTitle":" Wave, The ","genres":[" Drama ","Drama","Mystery"]}]"#;
+    let files = br#"[{"id":81,"seriesId":7,"relativePath":"Clip.mkv"}]"#;
+    // Episode 22 already belongs to TVDB 301. A reassignment fails *after*
+    // the series metadata has been saved in the publishing transaction.
+    let import = async |tvdb: i32| {
+        let episode = format!(
+            r#"[{{"id":22,"seriesId":7,"seasonNumber":0,"episodeNumber":2,
+            "title":"Extra","episodeFileId":81,"tvdbId":{tvdb}}}]"#
+        );
+        managed::sonarr(
+            &pool,
+            lib.actor,
+            lib.instance,
+            series,
+            episode.as_bytes(),
+            files,
+        )
+        .await
+    };
+    assert_eq!(import(302).await, Err(Error::Conflict));
+    assert_eq!(categories(&pool, lib.instance, show).await, (None, vec![]));
+    assert_eq!(import(301).await.unwrap().linked, 1);
+    assert_eq!(
+        categories(&pool, lib.instance, show).await,
+        (
+            Some("Wave, The".into()),
+            vec!["Drama".into(), "Mystery".into()]
+        )
+    );
 }
 
 // #53. Bazarr 1.6.3 posts the title directory returned by Items as the

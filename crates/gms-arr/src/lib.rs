@@ -2,11 +2,11 @@
 
 //! Parse complete Radarr and Sonarr API v3 responses before changing a catalog.
 
-use std::{fmt, marker::PhantomData};
+use std::{collections::HashSet, fmt, marker::PhantomData};
 
 use serde::{
     Deserialize, Deserializer,
-    de::{DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer},
+    de::{DeserializeOwned, Error as _, MapAccess, Visitor, value::MapAccessDeserializer},
 };
 
 pub mod hints;
@@ -61,4 +61,32 @@ fn records<T: DeserializeOwned>(bytes: &[u8]) -> Result<impl Iterator<Item = T>,
         }
     })?;
     Ok(rows.into_iter().map(|Object(row)| row))
+}
+
+// Normalize before comparing repeated rows, including Sonarr's series resources.
+fn sort_title<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let Some(value) = Option::<String>::deserialize(input)? else {
+        return Ok(None);
+    };
+    if value.contains(char::is_control) {
+        return Err(D::Error::custom("invalid sort title"));
+    }
+    let title = value.trim();
+    Ok((!title.is_empty()).then(|| title.to_owned()))
+}
+
+fn genres<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<String>, D::Error> {
+    let mut genres = Vec::new();
+    let mut seen = HashSet::new();
+    for value in Option::<Vec<String>>::deserialize(input)?.unwrap_or_default() {
+        let genre = value.trim();
+        if genre.is_empty() || value.contains(char::is_control) {
+            return Err(D::Error::custom("invalid genre"));
+        }
+        // Keep the first spelling in the provider's order.
+        if seen.insert(genre.to_lowercase()) {
+            genres.push(genre.to_owned());
+        }
+    }
+    Ok(genres)
 }

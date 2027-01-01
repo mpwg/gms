@@ -196,30 +196,39 @@ pub async fn episodes(
     Ok(episodes)
 }
 
+pub(crate) struct Title {
+    pub path: String,
+    pub year: Option<i32>,
+    pub provider: Option<i32>,
+    pub sort_title: Option<String>,
+    pub genres: Vec<String>,
+}
+
 pub(crate) async fn save(
     db: &mut PgConnection,
     instance: Uuid,
     item: Uuid,
-    path: &str,
-    year: Option<i32>,
-    provider: Option<i32>,
+    title: Title,
 ) -> Result<(), Error> {
-    gms_arr::paths::validate_directory(path)?;
+    gms_arr::paths::validate_directory(&title.path)?;
     let result = sqlx::query(
-        "INSERT INTO managed_titles(library_id,instance_id,item_id,kind,path,year,provider)
-         SELECT DISTINCT x.library_id,m.id,x.item_id,x.kind,$3,$4,$5
+        "INSERT INTO managed_titles(library_id,instance_id,item_id,kind,path,year,provider,sort_title,genres)
+         SELECT DISTINCT x.library_id,m.id,x.item_id,x.kind,$3,$4,$5,$6,$7
          FROM managed_instances m JOIN external_ids x
            ON x.library_id=m.library_id AND x.source=m.service
            AND x.instance=replace(m.id::text,'-','')
          WHERE m.id=$1 AND x.item_id=$2 AND x.kind IN ('movie','series')
          ON CONFLICT (instance_id,item_id) DO UPDATE
-           SET path=excluded.path,year=excluded.year,provider=excluded.provider",
+           SET path=excluded.path,year=excluded.year,provider=excluded.provider,
+               sort_title=excluded.sort_title,genres=excluded.genres",
     )
     .bind(instance)
     .bind(item)
-    .bind(path)
-    .bind(year)
-    .bind(provider)
+    .bind(title.path)
+    .bind(title.year)
+    .bind(title.provider)
+    .bind(title.sort_title)
+    .bind(title.genres)
     .execute(db)
     .await?;
     if result.rows_affected() != 1 {

@@ -9,7 +9,7 @@ use std::fs;
 use gms_arr::identify::{Evidence, ReviewReason};
 use gms_store::{
     accounts,
-    catalog::{self, Item},
+    catalog::{self, ExternalId, Item, ItemKind},
     identification::{self, Outcome},
     managed::{self, Service},
     scan::scan_root,
@@ -38,11 +38,51 @@ const BOTH_FILES: &[u8] = br#"[
     {"id":81,"movieId":7,"relativePath":"Amber (2024).mp4"},
     {"id":82,"movieId":8,"relativePath":"Blue (2025).mp4"}
 ]"#;
-const WITHDRAWN: &[u8] = br#"[
-    {"id":7,"title":"Amber","year":2024,"path":"/movies/Amber","movieFileId":0,"hasFile":false},
-    {"id":8,"title":"Blue","year":2025,"path":"/movies/Blue","movieFileId":82}
-]"#;
-const BLUE_FILE: &[u8] = br#"[{"id":82,"movieId":8,"relativePath":"Blue (2025).mp4"}]"#;
+
+// Reproduce a 0025 import without depending on the current managed_titles
+// columns. At that time only the generated edition name and the Radarr ID
+// identified an old, withdrawn source.
+async fn import_0025(pool: &PgPool, library: Uuid, instance: Uuid) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    for movie in gms_arr::radarr::snapshot(BOTH, BOTH_FILES).unwrap() {
+        let remote = movie.file.unwrap();
+        let file: Uuid = sqlx::query_scalar(
+            "SELECT id FROM media_files WHERE library_id=$1 AND relative_path=$2",
+        )
+        .bind(library)
+        .bind(remote.path.strip_prefix("/movies/").unwrap())
+        .fetch_one(&mut *tx)
+        .await?;
+        let item = catalog::create_item(&mut tx, library, Item::Movie, &movie.title).await?;
+        let key = ExternalId {
+            source: "radarr",
+            instance: &instance.simple().to_string(),
+            kind: ItemKind::Movie,
+            value: &movie.id.get().to_string(),
+        };
+        catalog::save_external_id(&mut tx, item, key).await?;
+        let cut = catalog::edition(&mut tx, item, &format!("Source {}", file.simple())).await?;
+        catalog::link_file(&mut tx, cut, file).await?;
+        sqlx::query(
+            "INSERT INTO managed_titles(library_id,instance_id,item_id,kind,path,year)
+             VALUES ($1,$2,$3,'movie',$4,$5)",
+        )
+        .bind(library)
+        .bind(instance)
+        .bind(item)
+        .bind(movie.path)
+        .bind(movie.year)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO managed_sources(library_id,instance_id,item_id,edition_id,file_id,remote_file_id)
+             VALUES ($1,$2,$3,$4,$5,$6)",
+        )
+        .bind(library).bind(instance).bind(item).bind(cut).bind(file).bind(remote.id.get())
+        .execute(&mut *tx).await?;
+    }
+    tx.commit().await
+}
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
@@ -78,12 +118,7 @@ async fn upgrade_preserves_prior_radarr_ownership_without_claiming_unmanaged_fil
     managed::map_root(&pool, admin, instance, "/movies", root)
         .await
         .unwrap();
-    let import = async |movies: &[u8], files: &[u8]| {
-        managed::radarr(&pool, admin, instance, movies, files)
-            .await
-            .unwrap()
-    };
-    assert_eq!(import(BOTH, BOTH_FILES).await.linked, 2);
+    import_0025(&pool, library, instance).await?;
     let source = async |remote: i32| {
         sqlx::query_as::<_, (Uuid, Uuid)>(
             "SELECT item_id,file_id FROM managed_sources
@@ -109,8 +144,19 @@ async fn upgrade_preserves_prior_radarr_ownership_without_claiming_unmanaged_fil
     assert_eq!(original.len(), 1);
     assert_eq!(original[0].relative_path, "Amber/Amber (2024).mp4");
     assert_eq!(original[0].file_id, retired);
-    let report = import(WITHDRAWN, BLUE_FILE).await;
-    assert_eq!((report.absent, report.linked), (1, 1));
+    let withdrawal = sqlx::query(
+        "WITH old AS (
+             DELETE FROM managed_sources WHERE instance_id=$1 AND remote_file_id=81
+             RETURNING edition_id,file_id
+         )
+         UPDATE edition_files f SET retired=true FROM old
+         WHERE f.edition_id=old.edition_id AND f.file_id=old.file_id",
+    )
+    .bind(instance)
+    .execute(&pool)
+    .await?;
+    assert_eq!(withdrawal.rows_affected(), 1);
+    assert_eq!(source(82).await?, (blue, active));
     assert!(choices(amber).await?.is_empty());
     let before = choices(blue).await?;
     assert_eq!(before.len(), 1);

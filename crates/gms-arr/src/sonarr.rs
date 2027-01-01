@@ -39,6 +39,8 @@ impl EpisodeFileId {
 pub struct Series {
     pub id: SeriesId,
     pub title: String,
+    pub sort_title: Option<String>,
+    pub genres: Vec<String>,
     /// Series year reported by Sonarr. Zero or omitted means unknown.
     pub year: Option<i32>,
     pub path: String,
@@ -68,6 +70,10 @@ pub struct EpisodeFile {
 struct SeriesResource {
     id: i32,
     title: String,
+    #[serde(default, deserialize_with = "crate::sort_title")]
+    sort_title: Option<String>,
+    #[serde(default, deserialize_with = "crate::genres")]
+    genres: Vec<String>,
     #[serde(default)]
     year: i32,
     path: String,
@@ -212,6 +218,8 @@ pub fn snapshot(
             Series {
                 id: SeriesId(id),
                 title: title(row.title)?,
+                sort_title: row.sort_title,
+                genres: row.genres,
                 year: (row.year != 0).then_some(row.year),
                 path: row.path,
                 tvdb_id: row.tvdb_id.filter(|n| *n > 0),

@@ -394,6 +394,21 @@ cargo test --locked -p gms-store -p gms-server -- --ignored
 The regular workspace tests skip these cases. The PostgreSQL job in CI runs
 them against a fresh service container.
 
+## Catalog filters
+
+On the next manager refresh, movie and series records pick up the optional
+`sortTitle` and `genres` fields alongside the year. A new complete snapshot
+replaces these values. Use `/Items?IncludeItemTypes=Movie&Genres=Drama&Years=2025`
+to combine filters. Separate genres with a pipe (`%7C` in a URL) and years
+with commas. A title must match at least one requested value in each group.
+
+Use `SortBy=SortName&SortOrder=Ascending` or `Descending`. Movie and series
+names follow the observed English sorting rules. For example, Moon 7 sorts
+before Moon 11. Seasons and episodes sort by number. An item detail includes
+its sort key and genres. Request `Fields=SortName,Genres` to see them in an
+item list. The [reference cases](../contracts/reference/catalog.md#combined-filters)
+cover list totals, page contents and current library grants.
+
 ## Library administration
 
 Open **Libraries** and select an existing library. **Review assignments**
@@ -504,8 +519,10 @@ for an existing item ID through `metadata::ingest`. A partial update
 retains fields absent from that response. At each language, a manual
 correction takes precedence, followed by providers in the configured
 order. Without a translated title, the original catalog name remains.
-Search, sort order, parent titles and episode names use the viewer's
-selection. A translation cannot move an episode or assign its number.
+Search, parent titles and episode names use the viewer's selection.
+The [sort key](#catalog-filters) falls back to that title when a manager
+has not supplied a sort title. A translation cannot move an episode or
+assign its number.
 
 An administrator can inspect the selected fields, their source and
 update time with `GET /Admin/Items/{itemId}/Text`. To lock a field in
@@ -517,7 +534,7 @@ The supported field names are `Title`, `OriginalTitle`, `Overview` and
 These settings endpoints are specific to GMS.
 
 For Jellyfin clients, item details include the available text. List
-requests can select `Fields=Overview,OriginalTitle,Taglines`.
+requests can select `Fields=Overview,OriginalTitle,Taglines,SortName,Genres`.
 The [catalog tests](../apps/gms-server/tests/metadata.rs) use synthetic
 provider inputs. The [refresh API](../apps/gms-server/src/providers.rs)
 accepts a Rust transport for TMDB v3 movie and series translations, and
