@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Authenticated library views and catalog queries for movies and shows.
+
+use axum::{
+    Json, Router,
+    extract::{FromRequestParts, Path, Query, rejection::PathRejection},
+    http::{StatusCode, request::Parts},
+    routing::get,
+};
+use gms_store::{
+    accounts::Role,
+    browse::{self, Entry, Filter, Library},
+    startup,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::{ApiResult, account_status, sessions};
+
+pub fn routes() -> Router<PgPool> {
+    Router::new()
+        .route("/UserViews", get(views))
+        .route("/UserViews/GroupingOptions", get(grouping))
+        .route("/Library/MediaFolders", get(media_folders))
+        .route("/Items/Root", get(root))
+        .route("/Items/{itemId}", get(details))
+        .route("/Items", get(items))
+        .route("/Search/Hints", get(hints))
+        .route("/Shows/{seriesId}/Seasons", get(seasons))
+        .route("/Shows/{seriesId}/Episodes", get(episodes))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Options {
+    #[serde(alias = "UserId")]
+    user_id: Option<Uuid>,
+    #[serde(alias = "SearchTerm")]
+    search_term: Option<String>,
+    #[serde(alias = "IncludeItemTypes")]
+    include_item_types: Option<String>,
+    #[serde(alias = "ParentId")]
+    parent_id: Option<Uuid>,
+    #[serde(alias = "Recursive")]
+    recursive: Option<bool>,
+    #[serde(alias = "StartIndex", default)]
+    start_index: u32,
+    #[serde(alias = "Limit")]
+    limit: Option<u32>,
+    #[serde(alias = "SeasonId")]
+    season_id: Option<Uuid>,
+    #[serde(alias = "Season")]
+    season: Option<i32>,
+    #[serde(alias = "IsHidden")]
+    is_hidden: Option<bool>,
+}
+
+struct Catalog {
+    pool: PgPool,
+    actor: Uuid,
+    role: Role,
+    server: Uuid,
+    options: Options,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct ItemPage {
+    items: Vec<Value>,
+    total_record_count: i64,
+    start_index: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct SearchResult {
+    search_hints: Vec<Value>,
+    total_record_count: i64,
+}
+
+// A requested user ID can confirm the current account, never select another.
+impl FromRequestParts<PgPool> for Catalog {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> ApiResult<Self> {
+        let session = sessions::current(pool, &parts.headers).await?;
+        let Query(options) = Query::<Options>::from_request_parts(parts, pool)
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        if options.user_id.is_some_and(|id| id != session.user_id) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if options.start_index > i32::MAX as u32
+            || options.limit.is_some_and(|n| n > i32::MAX as u32)
+            || options.season.is_some_and(|n| n < 0)
+            || options
+                .search_term
+                .as_ref()
+                .is_some_and(|term| term.contains('\0'))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(Self {
+            pool: pool.clone(),
+            actor: session.user_id,
+            role: session.role,
+            server: startup::settings(pool).await.map_err(account_status)?.id,
+            options,
+        })
+    }
+}
+
+fn id(value: Uuid) -> String {
+    value.simple().to_string()
+}
+
+fn collection(library: Library, server: Uuid) -> Value {
+    let kind = if library.kind == "shows" {
+        "tvshows"
+    } else {
+        "movies"
+    };
+    json!({
+        "Name": library.name, "Id": id(library.id), "ServerId": id(server),
+        "Type": "CollectionFolder", "CollectionType": kind, "IsFolder": true,
+        "ParentId": id(server)
+    })
+}
+
+fn summary(entry: &Entry) -> Value {
+    let (kind, folder) = match entry.kind.as_str() {
+        "movie" => ("Movie", false),
+        "series" => ("Series", true),
+        "season" => ("Season", true),
+        "episode" => ("Episode", false),
+        _ => ("Video", false),
+    };
+    json!({
+        "Id": id(entry.id), "Name": entry.name, "Type": kind, "IsFolder": folder,
+        "MediaType": if folder { "Unknown" } else { "Video" },
+        "IndexNumber": entry.index_number, "ParentIndexNumber": entry.parent_index_number,
+    })
+}
+
+fn item(entry: Entry, server: Uuid) -> Value {
+    let mut result = summary(&entry);
+    result["ServerId"] = json!(id(server));
+    result["ParentId"] = json!(id(entry.parent_id.unwrap_or(entry.library_id)));
+    result["SeriesId"] = json!(entry.series_id.map(id));
+    result["SeasonId"] = json!(entry.season_id.map(id));
+    result["SeriesName"] = json!(entry.series_name);
+    result["SeasonName"] = json!(entry.season_name);
+    result
+}
+
+fn unavailable(_: sqlx::Error) -> StatusCode {
+    StatusCode::SERVICE_UNAVAILABLE
+}
+
+async fn root(catalog: Catalog) -> Json<Value> {
+    Json(json!({
+        "Name":"Root", "Id": id(catalog.server), "ServerId": id(catalog.server),
+        "Type":"UserRootFolder", "IsFolder":true
+    }))
+}
+
+async fn views(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
+    let libraries = catalog.libraries().await?;
+    let total_record_count =
+        i64::try_from(libraries.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let start = catalog.options.start_index;
+    let items: Vec<_> = libraries
+        .into_iter()
+        .skip(start as usize)
+        .take(catalog.options.limit.unwrap_or(u32::MAX) as usize)
+        .map(|l| collection(l, catalog.server))
+        .collect();
+    Ok(Json(ItemPage {
+        items,
+        total_record_count,
+        start_index: start,
+    }))
+}
+
+async fn grouping(catalog: Catalog) -> ApiResult<Json<Vec<Value>>> {
+    Ok(Json(
+        catalog
+            .libraries()
+            .await?
+            .into_iter()
+            .map(|library| json!({"Id": id(library.id), "Name": library.name}))
+            .collect(),
+    ))
+}
+
+async fn media_folders(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
+    if catalog.role != Role::Admin {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    // GMS currently has no hidden libraries.
+    if catalog.options.is_hidden == Some(true) {
+        return Ok(Json(ItemPage {
+            items: Vec::new(),
+            total_record_count: 0,
+            start_index: 0,
+        }));
+    }
+    views(catalog).await
+}
+
+type RequestedId = Result<Path<Uuid>, PathRejection>;
+
+async fn details(catalog: Catalog, requested: RequestedId) -> ApiResult<Json<Value>> {
+    let Path(requested) = requested.map_err(|_| StatusCode::BAD_REQUEST)?;
+    if requested == catalog.server {
+        return Ok(root(catalog).await);
+    }
+    if let Some(entry) = browse::detail(&catalog.pool, catalog.actor, requested)
+        .await
+        .map_err(unavailable)?
+    {
+        return Ok(Json(item(entry, catalog.server)));
+    }
+    catalog
+        .libraries()
+        .await?
+        .into_iter()
+        .find(|l| l.id == requested)
+        .map(|l| Json(collection(l, catalog.server)))
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+impl Catalog {
+    async fn libraries(&self) -> ApiResult<Vec<Library>> {
+        browse::libraries(&self.pool, self.actor)
+            .await
+            .map_err(unavailable)
+    }
+
+    fn page(&self, page: browse::Page) -> Json<ItemPage> {
+        let items: Vec<_> = page
+            .items
+            .into_iter()
+            .map(|entry| item(entry, self.server))
+            .collect();
+        Json(ItemPage {
+            items,
+            total_record_count: page.total,
+            start_index: self.options.start_index,
+        })
+    }
+
+    async fn search(&self, recursive: bool) -> ApiResult<browse::Page> {
+        let options = &self.options;
+        let mut kinds = Vec::new();
+        if let Some(types) = &options.include_item_types {
+            for kind in types.split(',') {
+                kinds.push(match kind.trim() {
+                    "Movie" => "movie",
+                    "Series" => "series",
+                    "Season" => "season",
+                    "Episode" => "episode",
+                    _ => return Err(StatusCode::BAD_REQUEST),
+                });
+            }
+        }
+        let filter = Filter {
+            parent_id: options.parent_id.filter(|&parent| parent != self.server),
+            search_term: options.search_term.as_deref(),
+            kinds: &kinds,
+            recursive,
+            start_index: options.start_index,
+            limit: options.limit,
+            ..Filter::default()
+        };
+        browse::items(&self.pool, self.actor, &filter)
+            .await
+            .map_err(unavailable)
+    }
+}
+
+async fn items(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
+    let recursive = catalog.options.recursive.unwrap_or_default();
+    if catalog.options.parent_id == Some(catalog.server)
+        && !recursive
+        && catalog.options.search_term.is_none()
+        && catalog.options.include_item_types.is_none()
+    {
+        return views(catalog).await;
+    }
+    Ok(catalog.page(catalog.search(recursive).await?))
+}
+
+async fn seasons(catalog: Catalog, series: RequestedId) -> ApiResult<Json<ItemPage>> {
+    show_items(catalog, series, "season").await
+}
+
+async fn episodes(catalog: Catalog, series: RequestedId) -> ApiResult<Json<ItemPage>> {
+    show_items(catalog, series, "episode").await
+}
+
+async fn show_items(
+    catalog: Catalog,
+    series: RequestedId,
+    kind: &str,
+) -> ApiResult<Json<ItemPage>> {
+    let Path(series) = series.map_err(|_| StatusCode::BAD_REQUEST)?;
+    browse::detail(&catalog.pool, catalog.actor, series)
+        .await
+        .map_err(unavailable)?
+        .filter(|entry| entry.kind == "series")
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let mut filter = Filter {
+        series_id: Some(series),
+        kinds: &[kind],
+        ..Filter::default()
+    };
+    if kind == "episode" {
+        filter.season_id = catalog.options.season_id;
+        filter.season = catalog.options.season;
+        filter.start_index = catalog.options.start_index;
+        filter.limit = catalog.options.limit;
+    }
+    let page = browse::items(&catalog.pool, catalog.actor, &filter)
+        .await
+        .map_err(unavailable)?;
+    Ok(catalog.page(page))
+}
+
+async fn hints(catalog: Catalog) -> ApiResult<Json<SearchResult>> {
+    let term = catalog
+        .options
+        .search_term
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let page = catalog.search(true).await?;
+    let search_hints = page
+        .items
+        .into_iter()
+        .map(|entry| {
+            let mut hint = summary(&entry);
+            hint["MatchedTerm"] = json!(term);
+            hint["Series"] = json!(entry.series_name);
+            hint
+        })
+        .collect();
+    Ok(Json(SearchResult {
+        search_hints,
+        total_record_count: page.total,
+    }))
+}

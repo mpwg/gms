@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Local HTTP contracts for #41 against Jellyfin OpenAPI 12.4.0
+//! (https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json).
+//! The assertions specify GMS behaviour. No reference server is involved.
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode, header},
+};
+use gms_store::{
+    accounts,
+    catalog::{self, Item},
+    sessions::{self, Device},
+};
+use serde_json::Value;
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+async fn get(app: &Router, path: &str, token: Option<&str>, expected: StatusCode) -> Value {
+    let mut request = Request::get(path);
+    if let Some(token) = token {
+        request = request.header(
+            header::AUTHORIZATION,
+            format!(r#"MediaBrowser Token="{token}""#),
+        );
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), expected, "GET {path}");
+    if expected == StatusCode::OK {
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    }
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    if expected.is_success() {
+        serde_json::from_slice(&bytes).unwrap()
+    } else {
+        assert!(bytes.is_empty(), "unexpected error content for GET {path}");
+        Value::Null
+    }
+}
+
+async fn token(pool: &PgPool, name: &str) -> String {
+    sessions::authenticate(
+        pool,
+        name,
+        "fixture".into(),
+        Device {
+            id: "reader",
+            name: "Tablet",
+        },
+    )
+    .await
+    .unwrap()
+    .token
+}
+
+struct Catalog {
+    app: Router,
+    admin: Uuid,
+    reader: Uuid,
+    token: String,
+}
+
+impl Catalog {
+    async fn new(pool: &PgPool) -> Self {
+        let app = gms_server::router(pool.clone()).await.unwrap();
+        let admin = accounts::setup_admin(pool, "Robin", "fixture".into())
+            .await
+            .unwrap();
+        let reader = accounts::create_user(pool, admin, "Alex", "fixture".into())
+            .await
+            .unwrap();
+        Self {
+            app,
+            admin,
+            reader,
+            token: token(pool, "Alex").await,
+        }
+    }
+
+    async fn library(&self, pool: &PgPool, kind: &str, name: &str, granted: bool) -> Uuid {
+        let id = sqlx::query_scalar("INSERT INTO libraries(kind,name) VALUES ($1,$2) RETURNING id")
+            .bind(kind)
+            .bind(name)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        if granted {
+            accounts::set_grant(pool, self.admin, self.reader, id, true)
+                .await
+                .unwrap();
+        }
+        id
+    }
+
+    async fn read(&self, path: &str) -> Value {
+        get(&self.app, path, Some(&self.token), StatusCode::OK).await
+    }
+}
+
+async fn playable(pool: &PgPool, library: Uuid, item: Item, name: &str) -> Uuid {
+    let mut db = pool.acquire().await.unwrap();
+    let root = catalog::register_root(&mut db, library, &format!("/fixture/{library}"))
+        .await
+        .unwrap();
+    let id = catalog::create_item(&mut db, library, item, name)
+        .await
+        .unwrap();
+    let cut = catalog::edition(&mut db, id, "Original").await.unwrap();
+    let file = Uuid::new_v4();
+    catalog::save_file(&mut db, library, root, file, &format!("{id}.mkv"))
+        .await
+        .unwrap();
+    catalog::link_file(&mut db, cut, file).await.unwrap();
+    id
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn views_search_and_totals_only_include_granted_movies(pool: PgPool) {
+    let catalog = Catalog::new(&pool).await;
+    let visible = catalog.library(&pool, "movies", "Cinema", true).await;
+    let hidden = catalog.library(&pool, "movies", "Private", false).await;
+    let movie = playable(&pool, visible, Item::Movie, "River West").await;
+    playable(&pool, hidden, Item::Movie, "River East").await;
+    playable(&pool, visible, Item::Movie, "Summit").await;
+
+    let views = catalog.read("/UserViews").await;
+    assert_eq!(views["TotalRecordCount"], 1);
+    assert_eq!(views["Items"][0]["Id"], visible.simple().to_string());
+    assert_eq!(views["Items"][0]["CollectionType"], "movies");
+
+    for (path, key) in [
+        ("/Items?searchTerm=River&includeItemTypes=Movie", "Items"),
+        ("/Search/Hints?SearchTerm=River", "SearchHints"),
+    ] {
+        let result = catalog.read(path).await;
+        assert_eq!(result["TotalRecordCount"], 1);
+        assert_eq!(result[key].as_array().unwrap().len(), 1);
+        assert_eq!(result[key][0]["Id"], movie.simple().to_string());
+        assert_eq!(result[key][0]["Name"], "River West");
+        assert_eq!(result[key][0]["Type"], "Movie");
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn paging_applies_to_root_folders_and_filtered_items_after_grants(pool: PgPool) {
+    let catalog = Catalog::new(&pool).await;
+    let films = catalog.library(&pool, "movies", "Cinema", true).await;
+    let hidden = catalog.library(&pool, "movies", "Animation", false).await;
+    let shows = catalog.library(&pool, "shows", "Television", true).await;
+    playable(&pool, hidden, Item::Movie, "River A").await;
+    playable(&pool, films, Item::Movie, "River B").await;
+    playable(&pool, films, Item::Movie, "River C").await;
+    let root = catalog.read("/Items/Root").await;
+    let root_id = root["Id"].as_str().unwrap();
+    let page = catalog
+        .read(&format!("/Items?ParentId={root_id}&startIndex=1&Limit=1"))
+        .await;
+    assert_eq!(page["StartIndex"], 1);
+    assert_eq!(page["TotalRecordCount"], 2);
+    assert_eq!(page["Items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["Items"][0]["Id"], shows.simple().to_string());
+    let page = catalog
+        .read(&format!(
+            "/Items?parentId={films}&StartIndex=1&limit=1&IncludeItemTypes=Movie,Series"
+        ))
+        .await;
+    assert_eq!(page["StartIndex"], 1);
+    assert_eq!(page["TotalRecordCount"], 2);
+    assert_eq!(page["Items"][0]["Name"], "River C");
+    let hints = catalog
+        .read("/Search/Hints?searchTerm=River&startIndex=2")
+        .await;
+    assert_eq!(hints["TotalRecordCount"], 2);
+    assert!(hints["SearchHints"].as_array().unwrap().is_empty());
+    let hidden = catalog
+        .read(&format!("/Items?ParentId={hidden}&Recursive=true"))
+        .await;
+    assert_eq!(hidden["TotalRecordCount"], 0);
+    assert!(hidden["Items"].as_array().unwrap().is_empty());
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn first_episodes_of_two_seasons_keep_distinct_ids_and_parents(pool: PgPool) {
+    let catalog = Catalog::new(&pool).await;
+    let shows = catalog.library(&pool, "shows", "Television", true).await;
+    let mut db = pool.acquire().await.unwrap();
+    let series_id = catalog::create_item(&mut db, shows, Item::Series, "Harbor")
+        .await
+        .unwrap();
+    let mut episodes = Vec::new();
+    for number in [1, 2] {
+        let season_id = catalog::create_item(
+            &mut db,
+            shows,
+            Item::Season { series_id, number },
+            &format!("Season {number}"),
+        )
+        .await
+        .unwrap();
+        let episode = playable(
+            &pool,
+            shows,
+            Item::Episode {
+                season_id,
+                number: 1,
+            },
+            "Opening",
+        )
+        .await;
+        episodes.push((season_id, episode));
+    }
+    drop(db);
+    assert_ne!(episodes[0].1, episodes[1].1);
+    let seasons = catalog.read(&format!("/Shows/{series_id}/Seasons")).await;
+    assert_eq!(seasons["TotalRecordCount"], 2);
+    for ((season_id, episode), number) in episodes.into_iter().zip([1, 2]) {
+        let season = &seasons["Items"][number - 1];
+        assert_eq!(season["Type"], "Season");
+        assert_eq!(season["IndexNumber"], number);
+        assert_eq!(season["Id"], season_id.simple().to_string());
+        assert_eq!(season["SeriesId"], series_id.simple().to_string());
+        let details = catalog.read(&format!("/Items/{episode}")).await;
+        assert_eq!(details["Id"], episode.simple().to_string());
+        assert_eq!(details["Type"], "Episode");
+        assert_eq!(details["SeriesName"], "Harbor");
+        assert_eq!(details["SeriesId"], series_id.simple().to_string());
+        assert_eq!(details["SeasonId"], season_id.simple().to_string());
+        assert_eq!(details["ParentId"], season_id.simple().to_string());
+        assert_eq!(details["IndexNumber"], 1);
+        assert_eq!(details["ParentIndexNumber"], number);
+        for query in [format!("seasonId={season_id}"), format!("Season={number}")] {
+            let path = format!("/Shows/{series_id}/Episodes?{query}");
+            let result = catalog.read(&path).await;
+            assert_eq!(result["TotalRecordCount"], 1);
+            assert_eq!(result["Items"][0], details);
+        }
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn direct_item_requests_cannot_distinguish_missing_and_forbidden_items(pool: PgPool) {
+    let catalog = Catalog::new(&pool).await;
+    let hidden = catalog.library(&pool, "movies", "Private", false).await;
+    let film = playable(&pool, hidden, Item::Movie, "River East").await;
+    for id in [film, hidden, Uuid::nil()] {
+        get(
+            &catalog.app,
+            &format!("/Items/{id}"),
+            Some(&catalog.token),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+    let path = format!("/Items/{film}");
+    accounts::set_grant(&pool, catalog.admin, catalog.reader, hidden, true)
+        .await
+        .unwrap();
+    assert_eq!(catalog.read(&path).await["Name"], "River East");
+    accounts::set_grant(&pool, catalog.admin, catalog.reader, hidden, false)
+        .await
+        .unwrap();
+    get(
+        &catalog.app,
+        &path,
+        Some(&catalog.token),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn root_and_grouping_options_expose_granted_views_but_media_folders_require_elevation(
+    pool: PgPool,
+) {
+    let catalog = Catalog::new(&pool).await;
+    let shows = catalog.library(&pool, "shows", "Television", true).await;
+    catalog.library(&pool, "movies", "Cinema", false).await;
+    let root = catalog.read("/Items/Root").await;
+    assert_eq!(root["Type"], "UserRootFolder");
+    assert_eq!(root["IsFolder"], true);
+    let root_id = root["Id"].as_str().unwrap();
+    let views = catalog
+        .read(&format!("/UserViews?UserId={}", catalog.reader.simple()))
+        .await;
+    assert_eq!(views["Items"][0]["ParentId"], root_id);
+    assert_eq!(views["Items"][0]["CollectionType"], "tvshows");
+    assert_eq!(
+        catalog.read(&format!("/Items?ParentId={root_id}")).await,
+        views
+    );
+    assert_eq!(
+        catalog.read(&format!("/Items/{shows}")).await,
+        views["Items"][0]
+    );
+    assert_eq!(
+        catalog.read("/UserViews/GroupingOptions").await,
+        serde_json::json!([
+            {"Id": shows.simple().to_string(), "Name": "Television"}
+        ])
+    );
+    get(
+        &catalog.app,
+        "/Library/MediaFolders",
+        Some(&catalog.token),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let admin = token(&pool, "Robin").await;
+    let folders = get(
+        &catalog.app,
+        "/Library/MediaFolders",
+        Some(&admin),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(folders["TotalRecordCount"], 2);
+    assert_eq!(folders["Items"][0]["Name"], "Cinema");
+    assert_eq!(folders["Items"][1]["Name"], "Television");
+    assert_eq!(folders["Items"][1]["Type"], "CollectionFolder");
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn every_route_requires_a_session_and_rejects_malformed_input(pool: PgPool) {
+    let catalog = Catalog::new(&pool).await;
+    let unknown = Uuid::nil();
+    for (path, invalid) in [
+        ("/UserViews".into(), "userId=invalid"),
+        ("/UserViews/GroupingOptions".into(), "UserId=invalid"),
+        ("/Library/MediaFolders".into(), "isHidden=invalid"),
+        ("/Items/Root".into(), "userId=invalid"),
+        ("/Items".into(), "limit=-1"),
+        (format!("/Items/{unknown}"), "UserId=invalid"),
+        ("/Search/Hints".into(), "searchTerm=%20"),
+        (format!("/Shows/{unknown}/Seasons"), "userId=invalid"),
+        (format!("/Shows/{unknown}/Episodes"), "SeasonId=invalid"),
+    ] {
+        let normal = if path == "/Search/Hints" {
+            "/Search/Hints?searchTerm=River"
+        } else {
+            &path
+        };
+        get(&catalog.app, normal, None, StatusCode::UNAUTHORIZED).await;
+        get(
+            &catalog.app,
+            &format!("{path}?{invalid}"),
+            Some(&catalog.token),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        let spoof = format!("{path}?userId={}", catalog.admin);
+        get(
+            &catalog.app,
+            &spoof,
+            Some(&catalog.token),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
+    for path in [
+        "/Search/Hints",
+        "/Items?parentId=not-a-uuid",
+        "/Items?StartIndex=2147483648",
+        "/Items?IncludeItemTypes=Invalid",
+        "/Items/not-a-uuid",
+        "/Shows/bad/Seasons",
+        "/Shows/bad/Episodes",
+        "/Items?SearchTerm=%00",
+        "/Items?Recursive=no",
+    ] {
+        get(
+            &catalog.app,
+            path,
+            Some(&catalog.token),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    for route in ["Episodes", "Seasons"] {
+        get(
+            &catalog.app,
+            &format!("/Shows/{unknown}/{route}"),
+            Some(&catalog.token),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+}

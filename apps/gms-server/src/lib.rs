@@ -3,6 +3,7 @@
 //! Jellyfin-compatible HTTP endpoints backed by PostgreSQL.
 
 mod authorization;
+mod browse;
 mod sessions;
 mod startup;
 
@@ -34,6 +35,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .route("/Startup/FirstUser", get(startup::first_user))
         .route("/Startup/RemoteAccess", post(startup::remote))
         .route("/Startup/Complete", post(startup::complete))
+        .merge(browse::routes())
         .with_state(pool))
 }
 

@@ -4,6 +4,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 pub mod accounts;
+pub mod browse;
 pub mod catalog;
 pub mod scan;
 pub mod sessions;
