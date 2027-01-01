@@ -538,6 +538,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64ct",
+ "futures-util",
  "gms-files",
  "gms-store",
  "gms-types",

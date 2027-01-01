@@ -511,6 +511,33 @@ an unfragmented file and a subtitle track without an edit list or
 composition offsets. Text output is limited to 8 MiB and SUP to 64 MiB.
 Direct Play still serves the original video with all its tracks.
 
+## Streaming limits
+
+Use an administrator session to GET or PUT
+`/Admin/Users/{userId}/StreamingLimits`. Supply both values on every
+PUT. Use a positive integer or `null` to remove that particular limit.
+
+```json
+{"MaxStreams":2,"RemoteBitrate":20000000}
+```
+
+`MaxStreams` counts active playbacks across all devices and access routes.
+`RemoteBitrate` stores a per-stream ceiling in bits per second. Rate
+enforcement for a running server is still in development.
+
+Login, PlaybackInfo, HEAD and unsatisfiable ranges consume no slots.
+The first successful media GET or start notification claims a slot.
+At capacity, a new Direct Play GET returns 429 without media bytes.
+Pass the same `PlaySessionId` for repeated requests. If a GET arrives
+before the start notification, GMS can associate it with the same login,
+item and file. A completed range does not end playback.
+
+Stop releases the slot. A failed transfer releases its own request
+generation. Idle slots expire after 90 seconds without a report, ping,
+range request or active transfer. Long transfers check the lease as
+bytes are read at 30-second intervals. If a client disappears without a
+stop notification, its slot can remain occupied until expiry.
+
 ## Direct Play
 
 The server lists approved files on `/Items/{itemId}/PlaybackInfo`. Use the

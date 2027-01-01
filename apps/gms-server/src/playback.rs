@@ -21,6 +21,7 @@ use sqlx::PgPool;
 use std::{fs::File, os::unix::fs::MetadataExt, path::Path as FilePath, time::UNIX_EPOCH};
 use uuid::Uuid;
 
+mod admission;
 mod subtitles;
 
 pub fn routes() -> Router<PgPool> {
@@ -33,6 +34,8 @@ pub fn routes() -> Router<PgPool> {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Options {
+    #[serde(alias = "PlaySessionId")]
+    play_session_id: Option<Uuid>,
     #[serde(alias = "MediaSourceId")]
     media_source_id: Option<Uuid>,
     #[serde(alias = "UserId")]
@@ -279,11 +282,23 @@ async fn video(target: Target, headers: HeaderMap, method: Method) -> ApiResult<
         return Err(StatusCode::NOT_FOUND);
     }
     let length = file.byte_length as u64;
+    let request = gms_store::slots::Request {
+        actor: session.user_id,
+        session_id: session.id,
+        item_id: item,
+        file_id: file.id,
+        play_session_id: options.play_session_id,
+    };
     let handle = tokio::task::spawn_blocking(move || verified_open(&file))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    direct::stream(handle, length, format, &method, &headers).await
+    let response = direct::stream(handle, length, format, &method, &headers).await?;
+    if method == Method::GET && response.status().is_success() && length > 0 {
+        admission::serve(pool, request, response).await
+    } else {
+        Ok(response)
+    }
 }
 
 // Check the same handle that will be served. Never reopen by pathname.

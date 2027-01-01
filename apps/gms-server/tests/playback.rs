@@ -38,6 +38,8 @@ mod long_episode;
 )]
 #[path = "../../../xtask/src/bin/long_movie/movie.rs"]
 mod long_movie;
+#[path = "playback/slots.rs"]
+mod slots;
 
 fn original(container: &str) -> Vec<u8> {
     if container == "mp4" {

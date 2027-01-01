@@ -2,7 +2,8 @@
 
 //! Playback reports bound to the authenticated account and login session.
 
-use sqlx::PgPool;
+use crate::slots::{self, Request};
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +80,45 @@ pub async fn reserve(
     .await
 }
 
+pub(crate) async fn binding(
+    db: &mut PgConnection,
+    request: Request,
+    id: Uuid,
+    edition: Uuid,
+    create: bool,
+) -> sqlx::Result<Option<(String, Option<i64>)>> {
+    if id.is_nil() {
+        return Ok(None);
+    }
+    if create {
+        // A client may supply its own ID instead of using a reservation.
+        sqlx::query(
+            "INSERT INTO playback_sessions(id, user_id, session_id, item_id)
+             VALUES ($1,$2,$3,$4) ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(id)
+        .bind(request.actor)
+        .bind(request.session_id)
+        .bind(request.item_id)
+        .execute(&mut *db)
+        .await?;
+    }
+    sqlx::query_as(
+        "SELECT state, position_ticks FROM playback_sessions WHERE id = $1 AND user_id = $2
+           AND session_id = $3 AND item_id = $4
+           AND (state = 'reserved' OR (edition_id = $5 AND file_id = $6))
+         FOR UPDATE",
+    )
+    .bind(id)
+    .bind(request.actor)
+    .bind(request.session_id)
+    .bind(request.item_id)
+    .bind(edition)
+    .bind(request.file_id)
+    .fetch_optional(db)
+    .await
+}
+
 /// Reject invalid reports. Repeats and late reports from the original playback
 /// are acknowledged without moving the saved position.
 pub async fn report(pool: &PgPool, play: Playback, event: Event) -> sqlx::Result<bool> {
@@ -90,64 +130,32 @@ pub async fn report(pool: &PgPool, play: Playback, event: Event) -> sqlx::Result
     if play.play_session_id.is_nil() || position.is_some_and(|ticks| ticks < 0) {
         return Ok(false);
     }
-
     let mut tx = pool.begin().await?;
-    // Serialize competing starts and reports on the cut. A scan updates file
-    // metadata independently. One file can belong to multiple episodes.
-    let cuts: Vec<(Uuid, Option<i64>)> = sqlx::query_as(
-        "SELECT e.id, f.duration_ns FROM sessions s
-         JOIN gms_readable_libraries($1) l ON true
-         JOIN editions e ON e.library_id = l.id
-         JOIN gms_active_files ef ON ef.edition_id = e.id
-         JOIN media_files f ON f.id = ef.file_id
-         WHERE s.user_id = $1 AND s.id = $2 AND s.revoked_at IS NULL AND s.expires_at > now()
-           AND e.item_id = $3 AND f.id = $4 AND f.available AND NOT f.needs_review
-         ORDER BY e.id FOR NO KEY UPDATE OF e FOR SHARE OF s, ef",
-    )
-    .bind(play.actor)
-    .bind(play.session_id)
-    .bind(play.item_id)
-    .bind(play.file_id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let [(edition, duration)] = cuts.as_slice() else {
+    let request = Request::from(play);
+    let start = matches!(event, Event::Start(_));
+    let Some(cut) = slots::authorize(&mut tx, request, start).await? else {
         return Ok(false);
     };
-
-    let start = matches!(event, Event::Start(_));
-    if start {
-        // A client may supply its own ID instead of using a reservation.
-        sqlx::query(
-            "INSERT INTO playback_sessions(id, user_id, session_id, item_id)
-             VALUES ($1,$2,$3,$4) ON CONFLICT (id) DO NOTHING",
-        )
-        .bind(play.play_session_id)
-        .bind(play.actor)
-        .bind(play.session_id)
-        .bind(play.item_id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    let playback: Option<(String, Option<i64>)> = sqlx::query_as(
-        "SELECT state, position_ticks FROM playback_sessions WHERE id = $1 AND user_id = $2
-           AND session_id = $3 AND item_id = $4
-           AND (state = 'reserved' OR (edition_id = $5 AND file_id = $6))
-         FOR UPDATE",
-    )
-    .bind(play.play_session_id)
-    .bind(play.actor)
-    .bind(play.session_id)
-    .bind(play.item_id)
-    .bind(edition)
-    .bind(play.file_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((state, previous)) = playback else {
+    let edition = cut.id;
+    let stop = matches!(event, Event::Stop(_));
+    let Some((state, previous)) =
+        binding(&mut tx, request, play.play_session_id, edition, start).await?
+    else {
         return Ok(false);
     };
     match (state.as_str(), start) {
+        ("reserved" | "superseded", false) if stop => {
+            // Direct Play can end before the first start report. A superseded
+            // writer must only close its own slot, never update the position.
+            let closed = slots::close(&mut tx, play).await?;
+            tx.commit().await?;
+            return Ok(closed || state == "superseded");
+        }
         ("reserved", false) => return Ok(false),
         ("reserved", true) => {
+            if !slots::start(&mut tx, play, edition).await? {
+                return Ok(false);
+            }
             sqlx::query(
                 "UPDATE playback_sessions SET state = 'superseded'
                  WHERE user_id = $1 AND edition_id = $2 AND state = 'active'",
@@ -157,11 +165,22 @@ pub async fn report(pool: &PgPool, play: Playback, event: Event) -> sqlx::Result
             .execute(&mut *tx)
             .await?;
         }
-        ("active", false) => {}
-        _ => return Ok(true),
+        ("active", _) => {
+            if !slots::activity(&mut tx, play.play_session_id, play.file_id, stop).await? {
+                return Ok(false);
+            }
+            if start {
+                tx.commit().await?;
+                return Ok(true);
+            }
+        }
+        _ => return Ok(!start),
     }
-    let (state, action) = if matches!(event, Event::Stop(_)) {
-        ("stopped", stop_action(position.or(previous), *duration))
+    let (state, action) = if stop {
+        (
+            "stopped",
+            stop_action(position.or(previous), cut.duration_ns),
+        )
     } else {
         ("active", StopAction::Resume)
     };
@@ -221,22 +240,29 @@ pub async fn ping(
     session_id: Uuid,
     play_session_id: Uuid,
 ) -> sqlx::Result<bool> {
-    let result = sqlx::query(
+    let mut tx = pool.begin().await?;
+    slots::lock(&mut tx, actor).await?;
+    let file = sqlx::query_scalar(
         "UPDATE playback_sessions p SET last_seen_at = clock_timestamp()
          FROM sessions s JOIN gms_readable_libraries($1) l ON true
          JOIN media_files f ON f.library_id = l.id
          JOIN gms_active_files a ON a.file_id = f.id
-         WHERE s.user_id = $1 AND s.id = $2 AND s.revoked_at IS NULL AND s.expires_at > now()
+         WHERE s.user_id = $1 AND s.id = $2 AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp()
            AND p.id = $3 AND p.session_id = s.id AND p.file_id = f.id AND p.state = 'active'
            AND p.edition_id = a.edition_id
-           AND f.available AND NOT f.needs_review",
+           AND f.available AND NOT f.needs_review RETURNING p.file_id",
     )
     .bind(actor)
     .bind(session_id)
     .bind(play_session_id)
-    .execute(pool)
+    .fetch_optional(&mut *tx)
     .await?;
-    Ok(result.rows_affected() == 1)
+    let Some(file) = file else { return Ok(false) };
+    if !slots::activity(&mut tx, play_session_id, file, false).await? {
+        return Ok(false);
+    }
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// The latest positive resume point per edition, newest confirmation first.
