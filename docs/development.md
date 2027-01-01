@@ -359,6 +359,33 @@ cargo test --locked -p gms-store -p gms-server -- --ignored
 The regular workspace tests skip these cases. The PostgreSQL job in CI runs
 them against a fresh service container.
 
+## Library administration
+
+Open **Libraries** and select an existing library. **Review assignments**
+lists stored assignment issues, including conflicts between Plex hints
+and active Radarr or Sonarr links. It does not scan directories, import
+new evidence or reassign a file. See [matching](#identify-unmanaged-files).
+
+Set `GMS_LIBRARY_ROOT` to an absolute, normalized directory to allow changes
+to existing [media roots](#media-roots). A configured worker supplies
+`GMS_MEDIA_ROOT` as the default boundary. An explicit library boundary must
+be equal to or inside that directory. With neither variable, paths are
+read-only in the console. Keep media mounted read-only in all cases.
+
+The directory must exist and must not overlap any other registered root.
+The form includes the current scan generation. A concurrent change or scan
+requires a fresh form. Changing a directory hides the old files until the
+next scan. Renaming a physical directory retains file identity. Switching
+to another directory requires new assignments even for identical filenames.
+
+Save [text](#catalog-languages) and [image](#artwork) settings separately.
+Choose each provider at most once per list and put unused positions last.
+**Edit titles** opens the selected language without substituting a fallback
+translation. Save a text correction to lock just that field in that language.
+Lock the displayed poster or backdrop to keep that selection across provider
+updates. Unlock it to restore automatic selection. Reload if an image has
+changed since the page opened.
+
 ## Media roots
 
 The Unix file reader accepts absolute physical directories with no symlink

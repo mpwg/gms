@@ -7,6 +7,9 @@
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+mod roots;
+pub use roots::{RootError, change_root};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(type_name = "text", rename_all = "lowercase")]
 pub enum ItemKind {

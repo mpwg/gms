@@ -41,7 +41,8 @@ pub struct Translation<'a> {
     pub value: &'a str,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, sqlx::Type)]
+#[sqlx(type_name = "record")]
 pub struct Resolved {
     pub language: String,
     pub field: Field,
@@ -85,7 +86,7 @@ impl From<sqlx::Error> for Error {
 
 // Restrict tags to language, optional script, and optional alphabetic or
 // numeric region. Extensions and private-use subtags are outside this API.
-fn normalize(language: &str) -> Result<String, Error> {
+pub(crate) fn normalize(language: &str) -> Result<String, Error> {
     if language.len() > 16 {
         return Err(Error::Invalid);
     }

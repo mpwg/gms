@@ -43,7 +43,7 @@ pub(super) fn routes() -> Router<PgPool> {
         .route_layer(map_response(no_store))
 }
 
-fn status(error: Error) -> StatusCode {
+pub(super) fn status(error: Error) -> StatusCode {
     match error {
         Error::Forbidden => StatusCode::FORBIDDEN,
         Error::Invalid => StatusCode::BAD_REQUEST,

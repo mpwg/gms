@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::process::Command;
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Command};
 
 #[test]
 fn malformed_key_files_fail_before_connecting_without_disclosing_the_path_or_contents() {
@@ -76,6 +76,10 @@ fn invalid_home_networks_stop_startup_before_contacting_the_database() {
 }
 
 fn launch_with_worker(root: Option<&str>, socket: Option<&str>) -> String {
+    launch_with_roots(root, socket, None)
+}
+
+fn launch_with_roots(root: Option<&str>, socket: Option<&str>, library: Option<&OsStr>) -> String {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gms-server"));
     // An invalid port stops startup at the database step without using a service.
     command
@@ -87,12 +91,52 @@ fn launch_with_worker(root: Option<&str>, socket: Option<&str>) -> String {
     if let Some(path) = socket {
         command.env("GMS_WORKER_SOCKET", path);
     }
+    if let Some(path) = library {
+        command.env("GMS_LIBRARY_ROOT", path);
+    }
     let output = command.output().unwrap();
     assert!(!output.status.success());
     for bytes in [&output.stdout, &output.stderr] {
         assert!(!String::from_utf8_lossy(bytes).contains("private-"));
     }
     String::from_utf8(output.stderr).unwrap()
+}
+
+#[test]
+fn malformed_library_bounds_fail_before_connecting_even_without_a_worker() {
+    for path in [
+        OsStr::new(""),
+        OsStr::new("/"),
+        OsStr::new("private-library"),
+        OsStr::new("/private-library/../other"),
+        OsStr::new("/private-library/"),
+        OsStr::new("/private-library/\t"),
+        OsStr::from_bytes(b"/private-library/\xff"),
+    ] {
+        assert!(launch_with_roots(None, None, Some(path)).contains("GMS_LIBRARY_ROOT"));
+    }
+}
+
+#[test]
+fn a_library_bound_can_only_narrow_a_worker_root() {
+    let media = Some("/private-media/library");
+    let socket = Some("/private-run/worker.sock");
+    for root in [
+        "/private-media",
+        "/private-media/library2",
+        "/private-other",
+        "/private-media/library/../other",
+    ] {
+        assert!(
+            launch_with_roots(media, socket, Some(OsStr::new(root))).contains("GMS_LIBRARY_ROOT")
+        );
+    }
+    for root in ["/private-media/library", "/private-media/library/Séries"] {
+        for (root_dir, worker) in [(None, None), (media, socket)] {
+            let result = launch_with_roots(root_dir, worker, Some(OsStr::new(root)));
+            assert!(result.contains("could not connect to PostgreSQL"));
+        }
+    }
 }
 
 #[test]

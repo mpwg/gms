@@ -243,14 +243,77 @@ async fn save(
     Ok(())
 }
 
+/// Pin exactly the image the administrator saw. Its tag identifies the bytes
+/// and stays valid when the selected source changes to manual.
+pub async fn lock(
+    pool: &PgPool,
+    actor: Uuid,
+    item: Uuid,
+    kind: Kind,
+    expected_tag: Uuid,
+) -> Result<(), Error> {
+    // Take the exclusive item lock before reading the selection. This waits
+    // for both ordinary and identified refreshes, even by another admin.
+    let (mut tx, _) = metadata::edit(pool, actor, item).await?;
+    let saved = sqlx::query(
+        "INSERT INTO item_artwork AS manual(item_id,kind,source,format,data,tag)
+         SELECT a.item_id,a.kind,'manual',a.format,a.data,a.tag
+         FROM gms_selected_artwork s
+         JOIN item_artwork a USING(item_id,kind,source,tag)
+         JOIN gms_available_items($1) i ON i.id=s.item_id
+         WHERE i.id=$2 AND s.kind=$3 AND s.tag=$4
+         ON CONFLICT(item_id,kind,source) DO UPDATE SET tag=excluded.tag
+         WHERE manual.tag=excluded.tag",
+    )
+    .bind(actor)
+    .bind(item)
+    .bind(kind)
+    .bind(expected_tag)
+    .execute(&mut *tx)
+    .await?;
+    if saved.rows_affected() == 0 {
+        return Err(Error::Invalid);
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Reject an older form if the manual image was replaced or released.
+pub async fn unlock_if_current(
+    pool: &PgPool,
+    actor: Uuid,
+    item: Uuid,
+    kind: Kind,
+    expected_tag: Uuid,
+) -> Result<(), Error> {
+    release(pool, actor, item, kind, Some(expected_tag)).await
+}
+
 /// Release only this manual selection, keeping all imported images.
 pub async fn unlock(pool: &PgPool, actor: Uuid, item: Uuid, kind: Kind) -> Result<(), Error> {
+    release(pool, actor, item, kind, None).await
+}
+
+async fn release(
+    pool: &PgPool,
+    actor: Uuid,
+    item: Uuid,
+    kind: Kind,
+    expected_tag: Option<Uuid>,
+) -> Result<(), Error> {
     let mut tx = edit(pool, actor, item).await?;
-    sqlx::query("DELETE FROM item_artwork WHERE item_id=$1 AND kind=$2 AND source='manual'")
-        .bind(item)
-        .bind(kind)
-        .execute(&mut *tx)
-        .await?;
+    let removed = sqlx::query(
+        "DELETE FROM item_artwork WHERE item_id=$1 AND kind=$2 AND source='manual'
+         AND ($3::uuid IS NULL OR tag=$3)",
+    )
+    .bind(item)
+    .bind(kind)
+    .bind(expected_tag)
+    .execute(&mut *tx)
+    .await?;
+    if expected_tag.is_some() && removed.rows_affected() == 0 {
+        return Err(Error::Invalid);
+    }
     tx.commit().await?;
     Ok(())
 }

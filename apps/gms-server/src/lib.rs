@@ -13,6 +13,7 @@ mod console;
 mod direct;
 mod hls;
 mod identification;
+mod library_root;
 mod limits;
 mod manager_client;
 mod managers;
@@ -37,6 +38,7 @@ pub mod worker;
 
 pub use activation::PublicOrigin;
 pub use hls::Hls;
+pub use library_root::LibraryRoot;
 pub use managers::Managers;
 
 use axum::{

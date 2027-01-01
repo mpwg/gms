@@ -2,7 +2,7 @@
 
 //! Browser acceptance for #83, including independent QR decoding.
 
-use super::{Library, ORIGIN, Page, PgPool, Router, StatusCode, get, header, send, sign_in, web};
+use super::{Library, ORIGIN, Page, PgPool, StatusCode, get, header, send, sign_in, submit, web};
 use gms_store::{activation, sessions};
 
 #[path = "../../support/qr.rs"]
@@ -12,23 +12,6 @@ const USERS: &str = "/admin/users";
 const NEW: &str = "/admin/users/new";
 
 impl Page {
-    fn proof_for(&self, action: &str) -> String {
-        let form = self
-            .html
-            .split_once(&format!("action=\"{action}\""))
-            .unwrap_or_else(|| panic!("missing form for {action}"))
-            .1
-            .split_once("</form>")
-            .unwrap()
-            .0;
-        form.split_once("name=\"proof\" value=\"")
-            .unwrap()
-            .1
-            .split_once('"')
-            .unwrap()
-            .0
-            .to_string()
-    }
     fn invitation(&self) -> String {
         assert_eq!(self.status, StatusCode::OK);
         assert_eq!(self.headers[header::CACHE_CONTROL], "no-store");
@@ -45,15 +28,6 @@ impl Page {
         assert_eq!(qr::decode(svg), format!("{ORIGIN}/activate/{link}"));
         link.to_owned()
     }
-}
-
-async fn submit(app: &Router, cookie: &str, source: &Page, path: &str, data: &str) -> Page {
-    let mut form = format!("proof={}", source.proof_for(path));
-    if !data.is_empty() {
-        form.push('&');
-        form.push_str(data);
-    }
-    send(app, path, cookie, ORIGIN, Some(form)).await
 }
 
 #[sqlx::test(migrations = false)]
@@ -154,6 +128,30 @@ async fn a_removed_grant_blocks_both_stream_and_poster_and_preserves_playback_li
     let user = format!("{USERS}/{}", movie.user);
     let detail = get(&app, &user, &cookie).await;
     assert_eq!(detail.status, StatusCode::OK);
+    // Even a copy of the exact form is insufficient with a client token.
+    let path = format!("{user}/libraries/{}", movie.library);
+    let forged = super::Request::post(&path)
+        .header(header::HOST, super::HOST)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(
+            header::AUTHORIZATION,
+            format!(r#"MediaBrowser Token="{}""#, movie.login.token),
+        )
+        .body(super::Body::from(format!(
+            "proof={}&granted=false",
+            detail.proof_for(&path)
+        )))
+        .unwrap();
+    let denied = super::ServiceExt::oneshot(app.clone(), forged)
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(
+        gms_store::accounts::can_read(&pool, movie.user, movie.library)
+            .await
+            .unwrap()
+    );
     for (action, fields) in [
         (
             format!("{user}/libraries/{}", movie.library),

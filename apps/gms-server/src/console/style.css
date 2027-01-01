@@ -107,3 +107,10 @@ h3 { font-size: 1rem; margin: 1.75rem 0 .4rem; }
 @media (max-width: 52rem) {
     .columns { display: block; }
 }
+
+.subnav, .listing { margin: 1.3rem 0; }
+.subnav a { color: var(--mint); background: var(--panel); }
+[aria-invalid="true"] { border-color: #ff958c; }
+[role="alert"] { color: #ffb1a6; }
+.poster { display: block; max-width: 100%; max-height: 22rem; object-fit: contain; margin: 1rem 0; }
+textarea { display: block; font: inherit; margin-top: .5rem; resize: vertical; width: 100%; min-height: 6rem; padding: .8rem; background: var(--base); border-radius: .5rem; }

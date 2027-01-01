@@ -44,6 +44,23 @@ impl Page {
         assert!(!header.contains("Domain="));
         header.split(';').next().unwrap().to_string()
     }
+    fn proof_for(&self, action: &str) -> String {
+        let form = self
+            .html
+            .split_once(&format!("action=\"{action}\""))
+            .unwrap_or_else(|| panic!("missing form for {action}"))
+            .1
+            .split_once("</form>")
+            .unwrap()
+            .0;
+        form.split_once("name=\"proof\" value=\"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0
+            .to_string()
+    }
     fn proof(&self) -> String {
         let nonce = self
             .html
@@ -56,6 +73,15 @@ impl Page {
         assert_eq!(nonce.len(), 64);
         nonce.to_string()
     }
+}
+
+async fn submit(app: &Router, cookie: &str, source: &Page, path: &str, data: &str) -> Page {
+    let mut form = format!("proof={}", source.proof_for(path));
+    if !data.is_empty() {
+        form.push('&');
+        form.push_str(data);
+    }
+    send(app, path, cookie, ORIGIN, Some(form)).await
 }
 
 async fn send(app: &Router, path: &str, cookie: &str, origin: &str, form: Option<String>) -> Page {
@@ -299,6 +325,10 @@ async fn console_requires_configured_origin_and_keeps_malformed_forms_private(po
     assert!(!page.html.contains("<b>Film"));
 }
 
+#[path = "console/libraries.rs"]
+mod libraries;
+#[path = "console/titles.rs"]
+mod titles;
 #[path = "console/users.rs"]
 mod users;
 

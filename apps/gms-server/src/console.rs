@@ -4,6 +4,8 @@
 
 #[macro_use]
 mod browser;
+mod libraries;
+mod titles;
 mod users;
 mod view;
 
@@ -41,6 +43,9 @@ const PAGES: [(&str, &str); 5] = [
 pub(super) fn routes() -> Router<PgPool> {
     let mut routes = Router::new()
         .merge(users::routes())
+        .merge(libraries::routes())
+        // A 64 KiB text correction may take up to 3x its size when URL encoded.
+        .merge(titles::routes().layer(DefaultBodyLimit::max(256 * 1024)))
         .route(LOGIN, get(challenge).post(sign_in))
         .route(LOGOUT, post(sign_out))
         .route("/admin/", get(|| async { Redirect::to(HOME) }))
@@ -75,7 +80,7 @@ async fn private(mut response: Response) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     headers.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static(
-        "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"));
+        "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"));
     response
 }
 

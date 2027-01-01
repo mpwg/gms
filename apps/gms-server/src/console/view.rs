@@ -190,12 +190,13 @@ impl Dashboard {
             for library in &self.data.libraries {
                 let kind = match library.kind.as_str() {
                     "movies" => "Movies",
-                    "shows" | "tvshows" => "TV series",
+                    "shows" => "TV series",
                     other => other,
                 };
                 write!(
                     out,
-                    "<li><strong>{}</strong><span>{}</span></li>",
+                    r#"<li><a href="/admin/libraries/{}">{}</a><span>{}</span></li>"#,
+                    library.id,
                     escape(&library.name),
                     escape(kind)
                 )
