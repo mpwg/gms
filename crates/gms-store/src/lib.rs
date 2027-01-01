@@ -22,6 +22,7 @@ pub mod limits;
 pub mod managed;
 pub mod managed_lookup;
 pub mod metadata;
+pub mod migration;
 pub mod next_up;
 pub mod overview;
 pub mod policy;

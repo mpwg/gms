@@ -55,6 +55,9 @@ pub(super) fn error(status: StatusCode) -> String {
         StatusCode::MISDIRECTED_REQUEST => "Open the configured server address.",
         StatusCode::BAD_REQUEST => "Check the form and try again.",
         StatusCode::NOT_FOUND => "The requested record is no longer available.",
+        StatusCode::CONFLICT => {
+            "This action is no longer available. Reload the current report before trying again."
+        }
         _ => {
             "Administration is unavailable. Check the server configuration and database connection."
         }
@@ -110,11 +113,10 @@ impl Dashboard {
     pub(super) fn render(&self, browser: &Browser, path: &str) -> String {
         let mut body = String::new();
         match path {
-            HOME=>self.overview(&mut body),
-            "/admin/libraries"=>self.libraries(&mut body),
-            "/admin/migration"=>body.push_str("<section><h2>Plex import</h2><p>Migration is unavailable in this build.</p></section>"),
-            "/admin/server"=>self.server(&mut body),
-            _=>unreachable!("only registered dashboard routes are rendered"),
+            HOME => self.overview(&mut body),
+            "/admin/libraries" => self.libraries(&mut body),
+            "/admin/server" => self.server(&mut body),
+            _ => unreachable!("only registered dashboard routes are rendered"),
         };
         frame(browser, path, path, &body)
     }

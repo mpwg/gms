@@ -5,6 +5,7 @@
 #[macro_use]
 mod browser;
 mod libraries;
+mod migration;
 mod titles;
 mod users;
 mod view;
@@ -44,6 +45,7 @@ pub(super) fn routes() -> Router<PgPool> {
     let mut routes = Router::new()
         .merge(users::routes())
         .merge(libraries::routes())
+        .merge(migration::routes())
         // A 64 KiB text correction may take up to 3x its size when URL encoded.
         .merge(titles::routes().layer(DefaultBodyLimit::max(256 * 1024)))
         .route(LOGIN, get(challenge).post(sign_in))
@@ -59,7 +61,7 @@ pub(super) fn routes() -> Router<PgPool> {
             }),
         );
     for (path, _) in PAGES {
-        if path != users::USERS {
+        if !matches!(path, users::USERS | migration::INDEX) {
             routes = routes.route(path, get(page));
         }
     }

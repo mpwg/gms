@@ -70,7 +70,17 @@ counts for up to 50 roots. Past reports remain visible after a clean scan.
 Overview and Server check the configured worker over its private socket
 with a 200 ms deadline. `GET /v1/health` confirms the worker identity and
 protocol version. It starts no jobs and cannot confirm codec support or GPU
-capacity. Video transcoding and Plex migration are unavailable in this build.
+capacity. Video transcoding is unavailable in this build.
+
+**Migration** lists registered Plex sources. A trial request creates a
+review with separate totals by account, library and category. Select a
+category to inspect individual matches, exclusions and conflicts. Unknown
+counts stay distinct from zero. A new trial invalidates older forms. After
+reviewing a complete report, check the approval box to queue a single
+final sync for that trial. Refreshing shows the durable request ID.
+The [migration store](../crates/gms-store/src/migration.rs) accepts test
+reports. There is no Plex connector or import worker yet. Queuing a
+request does not change any accounts or media.
 
 In **Users**, create a local account with a username. New users have no
 library access or password. Open the account and choose **Create invitation**
