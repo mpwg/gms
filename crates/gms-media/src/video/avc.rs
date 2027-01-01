@@ -8,6 +8,8 @@ use h264r_common::{
 use h264r_encoder::{Encoder, EncoderConfig, Preset, RateControl};
 use std::io;
 
+pub mod decode;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Profile {
     ConstrainedBaseline,

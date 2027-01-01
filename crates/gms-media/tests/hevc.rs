@@ -13,20 +13,25 @@ use std::io::ErrorKind;
 fn sample(p: &Picture) -> Sample<'_> {
     Sample {
         annex_b: &p.annex_b,
+        expected_bytes: p.annex_b.len(),
         pts: i64::try_from(p.pts_ns / 100).unwrap(),
     }
 }
 
 fn compare(actual: &Frame10, source: &Picture) {
+    compare_size(actual, source, 3840, 2160);
+}
+
+fn compare_size(actual: &Frame10, source: &Picture, width: usize, height: usize) {
     assert_eq!(
         (actual.width, actual.height, actual.color),
-        (3840, 2160, Color::Hdr10)
+        (width, height, Color::Hdr10)
     );
     assert_eq!(actual.pts, sample(source).pts);
     for (channel, (plane, stride, height)) in [
-        (&actual.y, 3840, 2160),
-        (&actual.cb, 1920, 1080),
-        (&actual.cr, 1920, 1080),
+        (&actual.y, width, height),
+        (&actual.cb, width / 2, height / 2),
+        (&actual.cr, width / 2, height / 2),
     ]
     .into_iter()
     .enumerate()
@@ -42,6 +47,57 @@ fn compare(actual: &Frame10, source: &Picture) {
                 i % 4
             );
         }
+    }
+}
+
+#[test]
+fn seek_on_either_side_of_a_b_picture_starts_fresh_at_each_resolution() {
+    use gms_media::video::hevc::seek;
+    let hd = hevc_vectors::reordered_hd();
+    let uhd = reordered();
+    for (sequence, width, height, target, index) in [
+        (&uhd, 3840, 2160, 1_600_001, 1),
+        (&hd, 1920, 1080, 1_599_999, 2),
+        (&uhd, 3840, 2160, 1_599_999, 2),
+        (&hd, 1920, 1080, 1_600_001, 1),
+    ] {
+        let frame = seek(&sequence.each_ref().map(sample), 3, target)
+            .unwrap()
+            .unwrap();
+        compare_size(&frame, &sequence[index], width, height);
+    }
+    assert!(
+        seek(&hd.each_ref().map(sample), 3, 2_000_001)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn mismatched_container_sample_lengths_fail_even_if_the_picture_decodes() {
+    let idr = main10();
+    let mut declared = sample(&idr);
+    declared.expected_bytes += 1;
+    assert!(matches!(decode(&[declared],1),Err(e) if e.kind()==ErrorKind::UnexpectedEof));
+    declared.expected_bytes -= 2;
+    assert!(matches!(decode(&[declared],1),Err(e) if e.kind()==ErrorKind::InvalidData));
+    assert_eq!(decode(&[sample(&idr)], 1).unwrap().len(), 1);
+}
+
+#[test]
+fn corrupt_hd_group_does_not_affect_a_later_valid_clip() {
+    let mut broken = hevc_vectors::reordered_hd();
+    broken[2].annex_b.pop();
+    assert_eq!(
+        decode(&broken.each_ref().map(sample), 3)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    let good = hevc_vectors::reordered_hd();
+    let frames = decode(&good.each_ref().map(sample), 3).unwrap();
+    for (frame, i) in frames.iter().zip([0, 2, 1]) {
+        compare_size(frame, &good[i], 1920, 1080);
     }
 }
 

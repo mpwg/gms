@@ -64,8 +64,11 @@ above establish rejection of these specific damaged inputs only.
 ## Combined path
 
 The GMS [decoder](../../crates/gms-media/src/video/hevc.rs) accepts
-one closed group of up to eight pictures at 3840×2160. The independent
-sample count comes from the caller. Each Annex B sample is at most
+one closed group of up to eight pictures at 3840×2160 or 1920×1080.
+The caller supplies the picture count and expected byte lengths after
+framing. A decoder might otherwise conceal a short read. A sample with
+fewer or more bytes than declared fails even when the picture itself
+is intact. Each Annex B sample is at most
 4 MiB with one slice. The first carries VPS, SPS, PPS and IDR. Later
 samples are trailing pictures. The accepted SPS subset uses one
 temporal layer with no SPS reference picture lists or custom scaling
@@ -94,3 +97,18 @@ areas. All three timestamps must match exactly. Run
 All twelve medians matched exactly on macOS arm64 with Rust 1.101.0.
 This batch interface is independent of the worker and container parser.
 The decoder crate is MIT OR Apache-2.0 with no active runtime dependencies.
+
+## Matching 1080p input
+
+`reordered_hd()` encodes the same panels, POCs, PTSs and color information
+directly on a 60×34 grid of 32×32 coding tree units. The conformance
+window removes eight bottom rows from 1920×1088, leaving 1920×1080 luma
+and 960×540 chroma. Each panel spans 480 luma and 240 chroma samples.
+This provides an independent input for comparing the 1080p path with
+the half-size result of the 2160p path.
+
+For each raster seek one tick before or after 160 ms, restarting from
+the group's IDR. The first picture at or after the target must match
+the entire B picture at 160 ms or the reference at 200 ms respectively.
+No picture follows the last timestamp. A damaged HD group must not
+affect a subsequent complete one.

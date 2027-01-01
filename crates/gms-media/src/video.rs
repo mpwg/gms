@@ -9,6 +9,34 @@ pub mod hdr;
 pub mod hevc;
 pub mod scale;
 
+/// One picture's start-code delimited NAL units in decoding order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Sample<'a> {
+    pub annex_b: &'a [u8],
+    /// Expected byte count after framing, derived independently of the read.
+    pub expected_bytes: usize,
+    /// Presentation timestamp in 100 ns ticks.
+    pub pts: i64,
+}
+
+impl<'a> Sample<'a> {
+    /// Validate before handoff. A decoder may conceal a missing slice.
+    pub(super) fn checked_bytes(&self) -> io::Result<&'a [u8]> {
+        use std::cmp::Ordering;
+        match self.annex_b.len().cmp(&self.expected_bytes) {
+            Ordering::Less => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete video sample",
+            )),
+            Ordering::Greater => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversize video sample",
+            )),
+            Ordering::Equal => Ok(self.annex_b),
+        }
+    }
+}
+
 /// Convert one bounded UHD Main 10 group to fixed-rate 1080p SDR.
 pub fn hevc_to_avc(
     samples: &[hevc::Sample<'_>],

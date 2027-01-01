@@ -3,7 +3,7 @@
 # Media profile comparisons
 
 The isolated processing tests cover [PCM and AAC-LC](audio.md),
-[Main 10 decoding and conversion](hevc-vectors.md),
+[Main 10 decoding and conversion](hevc-vectors.md), [AVC decoding](decode-avc.md),
 [4K to 1080p scaling](scale.md), [HDR10 to SDR conversion](hdr.md)
 and [1080p25 AVC encoding](avc.md). A selected [ASS script](ass.md)
 or [PGS picture](pgs.md) can be composited into an SDR batch.

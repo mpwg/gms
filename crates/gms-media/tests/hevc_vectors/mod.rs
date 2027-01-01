@@ -6,9 +6,25 @@ mod cabac;
 
 use cabac::{Cabac, Context};
 
-const COLUMNS: usize = 120;
-const ROWS: usize = 68;
 type Panels = [[u16; 3]; 4];
+
+#[derive(Clone, Copy)]
+struct Grid {
+    columns: u32,
+    rows: u32,
+    crop_bottom: u32, // 4:2:0 conformance window in pairs of luma rows
+}
+
+const UHD: Grid = Grid {
+    columns: 120,
+    rows: 68,
+    crop_bottom: 8,
+};
+const HD: Grid = Grid {
+    columns: 60,
+    rows: 34,
+    crop_bottom: 4,
+};
 
 pub struct Picture {
     pub annex_b: Vec<u8>,
@@ -27,6 +43,10 @@ pub fn main10() -> Picture {
 
 /// Override the VUI transfer characteristic without changing the samples.
 pub fn main10_with_transfer(transfer: u8) -> Picture {
+    idr(UHD, transfer)
+}
+
+fn idr(grid: Grid, transfer: u8) -> Picture {
     let panels = [
         [400, 480, 523],
         [401, 481, 522],
@@ -34,13 +54,13 @@ pub fn main10_with_transfer(transfer: u8) -> Picture {
         [403, 483, 520],
     ];
     let mut annex_b = Vec::new();
-    parameter_sets(&mut annex_b, transfer);
+    parameter_sets(&mut annex_b, grid, transfer);
 
     let mut slice = Bits::default();
     slice.fixed(2, 0b10); // first segment, do not discard prior pictures
     slice.codes(&[0, 2, 0]); // PPS 0, I, slice_qp_delta 0
     slice.stop();
-    intra(&mut slice, panels);
+    intra(&mut slice, grid, panels);
     slice.append_nal(20, &mut annex_b);
     Picture {
         annex_b,
@@ -52,10 +72,15 @@ pub fn main10_with_transfer(transfer: u8) -> Picture {
 
 /// Decode order is IDR, future reference, then the intervening B picture.
 pub fn reordered() -> [Picture; 3] {
-    [main10(), future_reference(), bidirectional()]
+    [main10(), future_reference(UHD), bidirectional(UHD)]
 }
 
-fn future_reference() -> Picture {
+/// The same panels, POCs and presentation times coded directly at 1920 × 1080.
+pub fn reordered_hd() -> [Picture; 3] {
+    [idr(HD, 16), future_reference(HD), bidirectional(HD)]
+}
+
+fn future_reference(grid: Grid) -> Picture {
     let panels = [
         [720, 560, 427],
         [721, 561, 426],
@@ -71,7 +96,7 @@ fn future_reference() -> Picture {
     slice.fixed(1, 0); // keep POC 0 without using it in this picture
     slice.codes(&[0]); // QP delta
     slice.stop();
-    intra(&mut slice, panels);
+    intra(&mut slice, grid, panels);
     let mut annex_b = Vec::new();
     slice.append_nal(1, &mut annex_b); // TRAIL_R
     Picture {
@@ -82,7 +107,7 @@ fn future_reference() -> Picture {
     }
 }
 
-fn bidirectional() -> Picture {
+fn bidirectional(grid: Grid) -> Picture {
     let mut slice = Bits::default();
     slice.fixed(1, 1);
     slice.codes(&[0, 0]); // PPS 0, B
@@ -101,10 +126,11 @@ fn bidirectional() -> Picture {
     // subsequent block inherits that same prediction from a neighbor.
     let mut bins = Cabac::new();
     let mut skip = [Context::new(197), Context::new(185), Context::new(201)];
-    for i in 0..COLUMNS * ROWS {
-        let neighbors = usize::from(i >= COLUMNS) + usize::from(i % COLUMNS != 0);
+    let units = grid.columns * grid.rows;
+    for i in 0..units {
+        let neighbors = usize::from(i >= grid.columns) + usize::from(i % grid.columns != 0);
         bins.flag(&mut skip[neighbors], true);
-        if i + 1 < COLUMNS * ROWS {
+        if i + 1 < units {
             bins.more();
         }
     }
@@ -138,7 +164,7 @@ fn ordering(bits: &mut Bits) {
     bits.codes(&[2, 1, 0]); // three DPB slots, one reordered picture
 }
 
-fn parameter_sets(out: &mut Vec<u8>, transfer: u8) {
+fn parameter_sets(out: &mut Vec<u8>, grid: Grid, transfer: u8) {
     let mut vps = Bits::default();
     vps.fixed(16, 0x0c01); // VPS 0, single base layer, temporal nesting
     vps.fixed(16, 0xffff);
@@ -153,9 +179,9 @@ fn parameter_sets(out: &mut Vec<u8>, transfer: u8) {
     let mut sps = Bits::default();
     sps.fixed(8, 1);
     profile(&mut sps);
-    sps.codes(&[0, 1, 3840, 2176]); // SPS 0, 4:2:0
+    sps.codes(&[0, 1, 32 * grid.columns, 32 * grid.rows]); // SPS 0, 4:2:0
     sps.fixed(1, 1);
-    sps.codes(&[0, 0, 0, 8]); // crop 16 luma rows from the bottom
+    sps.codes(&[0, 0, 0, grid.crop_bottom]);
     sps.codes(&[2, 2, 0]); // ten bits per component, four POC bits
     ordering(&mut sps);
     sps.codes(&[2, 0, 0, 3, 0, 0]); // CU 32, TU 4..32, no recursion
@@ -193,7 +219,7 @@ fn parameter_sets(out: &mut Vec<u8>, transfer: u8) {
     pps.append_nal(34, out);
 }
 
-fn intra(slice: &mut Bits, panels: Panels) {
+fn intra(slice: &mut Bits, grid: Grid, panels: Panels) {
     // H.265 tables 9-11 to 9-13 and 9-21 to 9-22, I-slice, root TU.
     let mut part = Context::new(184);
     let mut prev = Context::new(184);
@@ -202,7 +228,7 @@ fn intra(slice: &mut Bits, panels: Panels) {
     let mut cbf_luma = Context::new(141);
     let mut bins = Cabac::new();
     for color in panels {
-        for _ in 0..COLUMNS / 4 {
+        for _ in 0..grid.columns / 4 {
             bins.flag(&mut part, true); // PART_2Nx2N
             bins.finish(slice); // pcm_flag = 1
             for (value, count) in color.into_iter().zip([1024, 256, 256]) {
@@ -213,12 +239,13 @@ fn intra(slice: &mut Bits, panels: Panels) {
             bins.more(); // end_of_slice_segment_flag = 0
         }
     }
-    for i in COLUMNS..COLUMNS * ROWS {
+    let units = grid.columns * grid.rows;
+    for i in grid.columns..units {
         bins.flag(&mut part, true);
         bins.more(); // pcm_flag = 0
         bins.flag(&mut prev, true);
         // Vertical prediction is MPM 2 at the left edge, then MPM 0.
-        let left_edge = i % COLUMNS == 0;
+        let left_edge = i % grid.columns == 0;
         bins.bypass(left_edge);
         if left_edge {
             bins.bypass(true);
@@ -227,7 +254,7 @@ fn intra(slice: &mut Bits, panels: Panels) {
         bins.flag(&mut cbf_chroma, false);
         bins.flag(&mut cbf_chroma, false);
         bins.flag(&mut cbf_luma, false);
-        if i + 1 < COLUMNS * ROWS {
+        if i + 1 < units {
             bins.more();
         }
     }

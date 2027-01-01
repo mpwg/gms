@@ -13,11 +13,14 @@ use std::io;
 
 mod sequence;
 
-pub struct Sample<'a> {
-    /// One Annex B access unit with a single complete picture slice.
-    pub annex_b: &'a [u8],
-    /// Original container presentation time in 100 ns ticks.
-    pub pts: i64,
+pub use super::Sample;
+
+/// Start at the group's IDR and return its first picture at or after the
+/// requested presentation time. Do not retain references across seeks.
+pub fn seek(samples: &[Sample<'_>], expected: usize, at: i64) -> io::Result<Option<Frame10>> {
+    Ok(decode(samples, expected)?
+        .into_iter()
+        .find(|frame| frame.pts >= at))
 }
 
 /// Decode a complete group starting at an IDR. The caller supplies the
@@ -38,7 +41,7 @@ pub fn decode(samples: &[Sample<'_>], expected: usize) -> io::Result<Vec<Frame10
     });
     let mut pictures = Vec::with_capacity(expected);
     for (index, sample) in samples.iter().enumerate() {
-        let units = access_unit(sample.annex_b, index == 0)?;
+        let units = access_unit(sample.checked_bytes()?, index == 0)?;
         for unit in units {
             if let Some(frame) = decoder.decode_nal(&unit).map_err(|_| invalid())? {
                 pictures.push(frame);
@@ -108,18 +111,14 @@ fn access_unit(data: &[u8], start: bool) -> io::Result<Vec<rust_h265::nal::NalUn
 }
 
 fn convert(picture: Frame, pts: i64) -> io::Result<Frame10> {
-    if (
-        picture.width,
-        picture.height,
-        picture.bit_depth,
-        picture.chroma_format_idc,
-    ) != (3840, 2160, 10, 1)
+    if !matches!((picture.width, picture.height), (3840, 2160) | (1920, 1080))
+        || (picture.bit_depth, picture.chroma_format_idc) != (10, 1)
     {
         return Err(unsupported());
     }
     let frame = Frame10 {
-        width: 3840,
-        height: 2160,
+        width: picture.width as usize,
+        height: picture.height as usize,
         pts,
         color: Color::Hdr10,
         y: picture.y.as_u16().ok_or_else(invalid)?.to_vec(),
