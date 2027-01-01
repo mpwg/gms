@@ -51,9 +51,14 @@ async fn listen(socket: &Path, root: &Path) -> io::Result<(UnixListener, File)> 
 }
 
 async fn run() -> Result<(), &'static str> {
-    if ["DATABASE_URL", "GMS_KEY_FILE", "GMS_MANAGERS_FILE"]
-        .iter()
-        .any(|key| env::var_os(key).is_some())
+    if [
+        "DATABASE_URL",
+        "DATABASE_URL_FILE",
+        "GMS_KEY_FILE",
+        "GMS_MANAGERS_FILE",
+    ]
+    .iter()
+    .any(|key| env::var_os(key).is_some())
     {
         return Err("server credentials are not allowed in the worker");
     }

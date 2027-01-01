@@ -18,7 +18,9 @@ The [admin console](docs/development.md#browser-administration) shows streams, l
 
 The optional [Rust worker](docs/development.md#media-worker) can remux selected AVC and AAC tracks from MKV for [HLS playback](docs/development.md#hls-playback). It copies the compressed video and audio into fragmented MP4.
 
-## Build and test
+## Run and test
+
+The [Docker Compose guide](docs/containers.md) starts GMS, the Rust worker and PostgreSQL with read-only media and a loopback port.
 
 Install Git and [rustup](https://rustup.rs/). The repository pins the Rust toolchain.
 

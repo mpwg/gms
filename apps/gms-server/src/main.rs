@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+mod database;
+
 use gms_server::LibraryRoot;
 use gms_store::api_keys::MasterKey;
 use gms_types::Component;
@@ -92,10 +94,7 @@ fn hls(media: Option<&Path>) -> Result<Option<gms_server::Hls>, &'static str> {
 }
 
 async fn run() -> Result<(), &'static str> {
-    let url = env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required")?;
-    if !url.starts_with("postgresql://") && !url.starts_with("postgres://") {
-        return Err("DATABASE_URL must be a PostgreSQL connection URL");
-    }
+    let url = database::url()?;
     let listen: SocketAddr = env::var("GMS_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:8096".to_owned())
         .parse()
@@ -121,6 +120,7 @@ async fn run() -> Result<(), &'static str> {
         .connect(&url)
         .await
         .map_err(|_| "could not connect to PostgreSQL")?;
+    drop(url);
     let app = gms_server::router(pool.clone())
         .await
         .map_err(|_| "could not initialize PostgreSQL")?;

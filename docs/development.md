@@ -15,7 +15,11 @@ types from `crates/gms-types`. Project checks live in `xtask`.
 ## Run the server
 
 Set `DATABASE_URL` to a PostgreSQL 19 database owned by the application
-role. Use UTF-8. GMS applies pending migrations at startup. The database
+role. Alternatively, set `DATABASE_URL_FILE` to a regular file containing
+one UTF-8 PostgreSQL URL with an optional final LF or CRLF (8 KiB maximum).
+Set only one of these variables. Both are forbidden on the worker.
+See the [container guide](containers.md) for a private deployment.
+Use UTF-8. GMS applies pending migrations at startup. The database
 connection currently requires a local socket or a trusted private network.
 
 ```sh

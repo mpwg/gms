@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+x-runtime: &runtime
+  read_only: true
+  pull_policy: never
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 128
+  stop_grace_period: 30s
+
+x-media: &media
+  type: bind
+  source: ${GMS_MEDIA:?Set GMS_MEDIA to an existing absolute directory}
+  target: /media
+  read_only: true
+  bind:
+    create_host_path: false
+
+x-probe: &probe
+  interval: 10s
+  timeout: 4s
+  start_period: 30s
+  retries: 5
+
+services:
+  server:
+    <<: *runtime
+    image: gms-server:${GMS_TAG:?Set the shared image tag}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: server
+    depends_on:
+      database:
+        condition: service_healthy
+    networks: [frontend, backend]
+    ports:
+      - "127.0.0.1:${GMS_PORT:-8096}:8096"
+    environment:
+      GMS_LISTEN: 0.0.0.0:8096
+      GMS_PUBLIC_ORIGIN: "${GMS_ORIGIN:-http://127.0.0.1:${GMS_PORT:-8096}}"
+      GMS_MEDIA_ROOT: /media
+      GMS_WORKER_SOCKET: /run/gms/worker.sock
+      GMS_KEY_FILE: /run/secrets/master_key
+      DATABASE_URL_FILE: /run/secrets/database_url
+    volumes:
+      - *media
+      - socket:/run/gms:ro
+    secrets: [database_url, master_key]
+    cpus: 2
+    mem_limit: 1g
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "/gms-health", "server"]
+
+  transcoder:
+    <<: *runtime
+    image: gms-transcoder:${GMS_TAG:?Set the shared image tag}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: transcoder
+    network_mode: none
+    environment:
+      GMS_MEDIA_ROOT: /media
+      GMS_WORKER_SOCKET: /run/gms/worker.sock
+    volumes:
+      - *media
+      - socket:/run/gms
+    cpus: 4
+    mem_limit: 2g
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "/gms-health", "worker"]
+
+  database:
+    image: postgres:19.0@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8
+    restart: unless-stopped
+    networks: [backend]
+    environment:
+      POSTGRES_DB: gms
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password, gms_password]
+    volumes:
+      - database:/var/lib/postgresql
+      - ./initialize.sql:/docker-entrypoint-initdb.d/gms.sql:ro
+    cpus: 2
+    mem_limit: 1g
+    pids_limit: 256
+    shm_size: 128m
+    stop_grace_period: 60s
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres", "-d", "gms"]
+
+networks:
+  frontend: {}
+  backend:
+    internal: true
+
+volumes:
+  database: {}
+  socket: {}
+
+secrets:
+  postgres_password:
+    file: ${GMS_SECRETS:?Set the credentials directory}/postgres_password
+  gms_password:
+    file: ${GMS_SECRETS:?Set the credentials directory}/gms_password
+  database_url:
+    file: ${GMS_SECRETS:?Set the credentials directory}/database_url
+  master_key:
+    file: ${GMS_SECRETS:?Set the credentials directory}/master_key

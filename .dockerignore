@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+**
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!apps/*/Cargo.toml
+!apps/*/src/**
+!crates/*/Cargo.toml
+!crates/*/src/**
+!crates/gms-store/migrations/**
+!xtask/Cargo.toml
+!deploy/health.rs
