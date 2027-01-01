@@ -72,6 +72,15 @@ fn ignores_links_and_pipes_and_keeps_regular_files() -> io::Result<()> {
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0].relative, Path::new("local.mp4"));
     assert!(open(&root, Path::new("pipe.mp4")).is_err());
+    let report = scan_report(&root)?;
+    assert_eq!(report.sources, sources);
+    assert_eq!(
+        report.rejected,
+        ["alias.mkv", "cycle", "redirect"].map(|name| Rejected {
+            relative: name.into(),
+            reason: Rejection::SymbolicLink,
+        })
+    );
     Ok(())
 }
 
@@ -112,12 +121,18 @@ fn an_unavailable_or_redirected_root_is_never_an_empty_library() -> io::Result<(
     let base = dir.path().canonicalize()?;
     let root = base.join("library");
     assert_eq!(scan(&root).unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(
+        scan_report(&root).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
     fs::create_dir_all(root.join("nested"))?;
     fs::write(root.join("nested/movie.mp4"), mp4())?;
     let alias = base.join("alias");
     symlink(&root, &alias)?;
     assert!(scan(&alias).is_err());
     assert!(scan(&alias.join("nested")).is_err());
+    assert!(scan_report(&alias).is_err());
+    assert!(scan_report(&alias.join("nested")).is_err());
     assert!(open(&alias.join("nested"), Path::new("movie.mp4")).is_err());
     Ok(())
 }
@@ -133,11 +148,79 @@ fn one_damaged_container_invalidates_the_entire_scan() -> io::Result<()> {
 }
 
 #[test]
+fn report_keeps_valid_files_and_identifies_bad_lengths_and_truncation() -> io::Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path().canonicalize()?;
+    fs::create_dir(root.join("series"))?;
+    fs::write(root.join("series/truncated.mkv"), &MKV[..MKV.len() - 1])?;
+    fs::write(root.join("series/pilot.mkv"), MKV)?;
+    fs::write(root.join("bad-length.mp4"), b"\0\0\0\x04moov")?;
+    fs::write(root.join("feature.mp4"), mp4())?;
+
+    let report = scan_report(&root)?;
+    assert_eq!(report.sources.len(), 2);
+    assert_eq!(report.sources[0].relative, Path::new("feature.mp4"));
+    assert_eq!(report.sources[1].relative, Path::new("series/pilot.mkv"));
+    assert_eq!(
+        report.rejected,
+        ["bad-length.mp4", "series/truncated.mkv"].map(|name| Rejected {
+            relative: name.into(),
+            reason: Rejection::InvalidContainer,
+        })
+    );
+    assert_eq!(scan_report(&root)?, report);
+    Ok(())
+}
+
+#[test]
+fn per_file_parser_limits_do_not_abort_the_report() -> io::Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path().canonicalize()?;
+    // The movie header is valid, but the padding boxes alone exhaust the
+    // 65,536-box inspection budget of gms_media::mp4::inspect.
+    let mut padded = mp4();
+    padded.extend(b"\0\0\0\x08free".repeat(65_536));
+    fs::write(root.join("padded.mp4"), padded)?;
+    fs::write(root.join("feature.mp4"), mp4())?;
+    let report = scan_report(&root)?;
+    assert_eq!(report.sources.len(), 1);
+    assert_eq!(report.sources[0].relative, Path::new("feature.mp4"));
+    assert_eq!(
+        report.rejected,
+        [Rejected {
+            relative: "padded.mp4".into(),
+            reason: Rejection::InvalidContainer,
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn rejected_entries_consume_the_shared_scan_budgets() -> io::Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path().canonicalize()?;
+    std::os::unix::fs::symlink("missing", root.join("alias"))?;
+    fs::write(root.join("bad.mkv"), [])?;
+    for (entries, bytes) in [(1, 4096), (2, 0)] {
+        let error = Scan::run(&root, ScanMode::Report, entries, bytes).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+    let report = Scan::run(&root, ScanMode::Report, 2, 4096)?;
+    assert!(report.sources.is_empty());
+    assert_eq!(report.rejected.len(), 2);
+    Ok(())
+}
+
+#[test]
 fn excessive_directory_depth_aborts_the_scan() -> io::Result<()> {
     let dir = tempdir()?;
     let root = dir.path().canonicalize()?;
     fs::create_dir_all(root.join("d/".repeat(65)))?;
     assert_eq!(scan(&root).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        scan_report(&root).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
     Ok(())
 }
 

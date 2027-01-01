@@ -82,6 +82,45 @@ async fn repeat_scan_inserts_each_supported_file_and_track_once(pool: PgPool) {
 
 #[sqlx::test]
 #[ignore = "requires a disposable PostgreSQL cluster"]
+async fn damaged_media_and_links_do_not_hide_healthy_siblings(pool: PgPool) {
+    let dir = tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("movies");
+    fs::create_dir(&root).unwrap();
+    let (admin, _, root_id) = setup(&pool, &root).await;
+    fs::write(root.join("a.mkv"), b"incomplete").unwrap();
+    fs::write(root.join("b.mp4"), b"\x00\x00\x00\x04ftyp").unwrap();
+    fs::write(root.join("z.mkv"), MKV).unwrap();
+    fs::write(base.join("outside.mkv"), MKV).unwrap();
+    symlink("../outside.mkv", root.join("c.mkv")).unwrap();
+    for generation in 1..=2i64 {
+        scan_root(&pool, admin, root_id).await.unwrap();
+        let visible = files(&pool).await;
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].1, "z.mkv");
+        let incident: (i64, i64, i64) = sqlx::query_as(
+            "SELECT generation, rejected_containers, symbolic_links
+             FROM scan_incidents WHERE root_id=$1",
+        )
+        .bind(root_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(incident, (generation, 2, 1));
+    }
+    let saved = files(&pool).await;
+    fs::rename(&root, base.join("offline")).unwrap();
+    assert!(scan_root(&pool, admin, root_id).await.is_err());
+    assert_eq!(files(&pool).await, saved);
+    let generations: Vec<i64> = sqlx::query_scalar("SELECT generation FROM scan_incidents")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(generations, [2]);
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
 async fn outside_link_is_skipped_and_unprivileged_scans_are_denied(pool: PgPool) {
     let dir = tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
@@ -133,8 +172,8 @@ async fn interrupted_scan_keeps_links_and_retries_a_rename(pool: PgPool) {
     fs::rename(base.join("offline"), &root).unwrap();
     fs::rename(root.join("a.mkv"), root.join("renamed.mkv")).unwrap();
     fs::write(root.join("z.mkv"), b"incomplete").unwrap();
-    assert!(scan_root(&pool, admin, root_id).await.is_err());
-    assert_eq!(files(&pool).await, saved);
+    scan_root(&pool, admin, root_id).await.unwrap();
+    assert_eq!(files(&pool).await, [(saved[0].0, "renamed.mkv".to_owned())]);
     fs::remove_file(root.join("z.mkv")).unwrap();
     scan_root(&pool, admin, root_id).await.unwrap();
     let choices = catalog::choices(&mut pool.acquire().await.unwrap(), library, movie)

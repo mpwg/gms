@@ -106,8 +106,12 @@ them against a fresh service container.
 
 The Unix file reader accepts absolute physical directories with no symlink
 components. Each lookup opens the path relative to the preceding directory
-descriptor. Scans ignore symlinks, special files and extensions other than
-MP4 and MKV. A failed read aborts the scan.
+descriptor. Scans ignore special files and extensions other than MP4
+and MKV. The catalog scan skips symlinks and malformed or over-budget
+containers. A database row per root in `scan_incidents` records the most
+recent scan that skipped these entries, with separate counts for links
+and containers. A filesystem read error or scan-wide limit aborts the
+scan and preserves both the previous catalog and the incident record.
 
 The scanner compares the root's device and inode before publishing
 changes. A different mount or a concurrent scan leaves the previous

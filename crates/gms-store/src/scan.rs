@@ -5,7 +5,7 @@
 
 use std::{collections::HashMap, path::Path, time::UNIX_EPOCH};
 
-use gms_files::Source;
+use gms_files::{Rejection, ScanReport, Source};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -72,7 +72,7 @@ pub async fn scan_root(pool: &PgPool, actor: Uuid, root: Uuid) -> Result<(), Sca
             .await?;
     // No locks or database connections are held while reading the media tree.
     let directory = std::path::PathBuf::from(&path);
-    let (key, sources) = tokio::task::spawn_blocking(move || snapshot(&directory))
+    let (key, report) = tokio::task::spawn_blocking(move || snapshot(&directory))
         .await
         .map_err(|_| ScanError::Stale)??;
     let mut tx = accounts::admin_transaction(pool, actor).await?;
@@ -92,18 +92,33 @@ pub async fn scan_root(pool: &PgPool, actor: Uuid, root: Uuid) -> Result<(), Sca
     if changed.rows_affected() != 1 {
         return Err(ScanError::Stale);
     }
-    reconcile(&mut tx, root, library, sources).await?;
+    if !report.rejected.is_empty() {
+        let (mut containers, mut links) = (0i64, 0i64);
+        for rejection in report.rejected {
+            match rejection.reason {
+                Rejection::InvalidContainer => containers += 1,
+                Rejection::SymbolicLink => links += 1,
+            }
+        }
+        sqlx::query("INSERT INTO scan_incidents(root_id,generation,rejected_containers,symbolic_links)
+            VALUES ($1,$2,$3,$4)
+            ON CONFLICT (root_id) DO UPDATE SET generation=EXCLUDED.generation,
+                 rejected_containers=EXCLUDED.rejected_containers, symbolic_links=EXCLUDED.symbolic_links,
+                 recorded_at=EXCLUDED.recorded_at")
+            .bind(root).bind(generation+1).bind(containers).bind(links).execute(&mut *tx).await?;
+    }
+    reconcile(&mut tx, root, library, report.sources).await?;
     tx.commit().await?;
     Ok(())
 }
 
-fn snapshot(path: &Path) -> Result<((u64, u64), Vec<Source>), ScanError> {
+fn snapshot(path: &Path) -> Result<((u64, u64), ScanReport), ScanError> {
     let key = gms_files::root_key(path)?;
-    let sources = gms_files::scan(path)?;
+    let report = gms_files::scan_report(path)?;
     if gms_files::root_key(path)? != key {
         return Err(ScanError::Stale);
     }
-    Ok((key, sources))
+    Ok((key, report))
 }
 
 async fn reconcile(

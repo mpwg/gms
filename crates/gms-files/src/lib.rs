@@ -21,6 +21,30 @@ use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 #[cfg(test)]
 mod tests;
 
+const MAX_ENTRIES: usize = 1_000_000;
+const MAX_RETAINED_BYTES: usize = 512 * 1024 * 1024;
+
+/// Both lists are sorted by path relative to the configured root.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ScanReport {
+    pub sources: Vec<Source>,
+    pub rejected: Vec<Rejected>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Rejected {
+    pub relative: PathBuf,
+    pub reason: Rejection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejection {
+    /// Invalid or truncated metadata, including a per-file parser limit.
+    InvalidContainer,
+    /// A link encountered below the root. Its target was not inspected.
+    SymbolicLink,
+}
+
 /// Metadata read from the same file descriptor as the container.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Source {
@@ -124,7 +148,20 @@ pub fn open(root: &Path, relative: &Path) -> io::Result<File> {
 /// subdirectories deep, 1,000,000 entries, 16 MiB of metadata reads per
 /// file and 512 MiB of retained result buffers per scan.
 pub fn scan(root: &Path) -> io::Result<Vec<Source>> {
-    scan_with_limits(root, 1_000_000, 512 * 1024 * 1024)
+    scan_with_limits(root, MAX_ENTRIES, MAX_RETAINED_BYTES)
+}
+
+/// Like [`scan`], but report links and unreadable container formats separately.
+/// A parser's per-file limits, including the 16 MiB metadata budget, count
+/// as [`Rejection::InvalidContainer`]. Other special files are ignored.
+///
+/// # Errors
+///
+/// Traversal and I/O failures still abort the scan. Both lists share the
+/// scan's entry and memory limits. Exceeding either limit or the directory
+/// depth limit aborts the scan.
+pub fn scan_report(root: &Path) -> io::Result<ScanReport> {
+    Scan::run(root, ScanMode::Report, MAX_ENTRIES, MAX_RETAINED_BYTES)
 }
 
 fn scan_with_limits(
@@ -132,24 +169,67 @@ fn scan_with_limits(
     entries_left: usize,
     bytes_left: usize,
 ) -> io::Result<Vec<Source>> {
-    let mut scan = Scan {
-        entries_left,
-        bytes_left,
-        sources: Vec::new(),
-    };
-    scan.visit(root_directory(root)?, Path::new(""), 64)?;
-    scan.sources
-        .sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
-    Ok(scan.sources)
+    Ok(Scan::run(root, ScanMode::Strict, entries_left, bytes_left)?.sources)
+}
+
+#[derive(PartialEq, Eq)]
+enum ScanMode {
+    Strict,
+    Report,
 }
 
 struct Scan {
+    mode: ScanMode,
     entries_left: usize,
     bytes_left: usize,
     sources: Vec<Source>,
+    rejected: Vec<Rejected>,
 }
 
 impl Scan {
+    fn run(
+        root: &Path,
+        mode: ScanMode,
+        entries_left: usize,
+        bytes_left: usize,
+    ) -> io::Result<ScanReport> {
+        let mut scan = Self {
+            mode,
+            entries_left,
+            bytes_left,
+            sources: Vec::new(),
+            rejected: Vec::new(),
+        };
+        scan.visit(root_directory(root)?, Path::new(""), 64)?;
+        scan.sources
+            .sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
+        scan.rejected
+            .sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
+        Ok(ScanReport {
+            sources: scan.sources,
+            rejected: scan.rejected,
+        })
+    }
+
+    fn account_for_entry(&mut self, allocated: usize) -> io::Result<()> {
+        self.bytes_left = self
+            .bytes_left
+            .checked_sub(allocated)
+            .ok_or_else(limit_exceeded)?;
+        let buffers = self.sources.capacity() * size_of::<Source>()
+            + self.rejected.capacity() * size_of::<Rejected>();
+        if buffers > self.bytes_left {
+            return Err(limit_exceeded());
+        }
+        Ok(())
+    }
+
+    fn reject(&mut self, relative: PathBuf, reason: Rejection) -> io::Result<()> {
+        let allocated = relative.capacity();
+        self.rejected.push(Rejected { relative, reason });
+        self.account_for_entry(allocated)
+    }
+
     fn visit(&mut self, directory: OwnedFd, path: &Path, depth_left: usize) -> io::Result<()> {
         let mut dir = Dir::new(directory)?;
         while let Some(entry) = dir.read() {
@@ -177,6 +257,9 @@ impl Scan {
                     self.visit(child, &path.join(name), depth)?;
                 }
                 FileType::RegularFile => self.inspect_file(parent, path, name)?,
+                FileType::Symlink if self.mode == ScanMode::Report => {
+                    self.reject(path.join(name), Rejection::SymbolicLink)?;
+                }
                 _ => {}
             }
         }
@@ -195,22 +278,30 @@ impl Scan {
             return Ok(());
         };
         let (mut file, metadata) = regular_file(parent, name)?;
+        let modified = metadata.modified()?;
+        let inspection = match inspect(&mut file, 16 * 1024 * 1024) {
+            Ok(inspection) => inspection,
+            Err(error)
+                if self.mode == ScanMode::Report
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                    ) =>
+            {
+                return self.reject(path.join(name), Rejection::InvalidContainer);
+            }
+            Err(error) => return Err(error),
+        };
         let source = Source {
             relative: path.join(name),
             device: metadata.dev(),
             inode: metadata.ino(),
             bytes: metadata.len(),
-            modified: metadata.modified()?,
-            inspection: inspect(&mut file, 16 * 1024 * 1024)?,
+            modified,
+            inspection,
         };
-        self.bytes_left = self
-            .bytes_left
-            .checked_sub(source.allocated_bytes())
-            .ok_or_else(limit_exceeded)?;
+        let allocated = source.allocated_bytes();
         self.sources.push(source);
-        if self.sources.capacity() * size_of::<Source>() > self.bytes_left {
-            return Err(limit_exceeded());
-        }
-        Ok(())
+        self.account_for_entry(allocated)
     }
 }
