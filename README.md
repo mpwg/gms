@@ -17,4 +17,4 @@ cargo test --workspace --locked
 
 To [run locally](docs/development.md#run-the-server), set `DATABASE_URL` for an empty PostgreSQL 19 database and run `cargo run --locked -p gms-server`.
 
-[Development](docs/development.md) · [Jellyfin API checks](contracts/README.md) · [Media profiles](contracts/media/README.md) · [AGPL-3.0-or-later](LICENSE)
+[Development](docs/development.md) · [Jellyfin API checks](contracts/README.md) · [Radarr and Sonarr schemas](contracts/arr.md) · [Media profiles](contracts/media/README.md) · [AGPL-3.0-or-later](LICENSE)

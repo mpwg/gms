@@ -463,6 +463,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gms-arr"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "gms-auth"
 version = "0.1.0"
 dependencies = [
