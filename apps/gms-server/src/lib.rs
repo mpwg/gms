@@ -3,6 +3,7 @@
 //! Jellyfin-compatible HTTP endpoints backed by PostgreSQL.
 
 mod activation;
+mod api_keys;
 mod authorization;
 mod browse;
 mod direct;
@@ -35,6 +36,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
     gms_store::initialize(&pool).await?;
     Ok(Router::new()
         .route("/System/Info/Public", get(startup::public))
+        .route("/System/Configuration", get(startup::system_configuration))
         .route("/Users/AuthenticateByName", post(sessions::authenticate))
         .route("/Users/Me", get(sessions::profile))
         .route("/Users/New", post(sessions::create_user))
@@ -51,6 +53,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .route("/Startup/RemoteAccess", post(startup::remote))
         .route("/Startup/Complete", post(startup::complete))
         .merge(activation::routes())
+        .merge(api_keys::routes())
         .merge(browse::routes())
         .merge(playback::routes())
         .merge(policy::routes())

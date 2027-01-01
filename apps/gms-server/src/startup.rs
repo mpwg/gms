@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
 
-use crate::{ApiResult, account_status, sessions, validation};
+use crate::{ApiResult, account_status, authorization, sessions, validation};
 use axum::{
     Extension, Json,
     extract::{State, rejection::JsonRejection},
@@ -11,6 +11,7 @@ use axum::{
 };
 use gms_store::{
     accounts,
+    api_keys::{self, MasterKey},
     startup::{self, Changes, Settings},
 };
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,60 @@ pub struct Configuration {
     preferred_metadata_language: String,
 }
 
+impl From<Settings> for Configuration {
+    fn from(settings: Settings) -> Self {
+        Self {
+            server_name: settings.server_name,
+            ui_culture: settings.ui_culture,
+            metadata_country_code: settings.metadata_country,
+            preferred_metadata_language: settings.metadata_language,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SystemConfiguration {
+    #[serde(flatten)]
+    configuration: Configuration,
+    is_startup_wizard_completed: bool,
+    quick_connect_available: bool,
+}
+
+pub async fn system_configuration(
+    State(pool): State<PgPool>,
+    master: Option<Extension<Arc<MasterKey>>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<SystemConfiguration>> {
+    // Both observed media managers send the same credential twice.
+    // A conflicting secondary header must never select a different identity.
+    let auth = authorization::parse(&headers)?;
+    let token = auth.token.as_deref().ok_or(StatusCode::UNAUTHORIZED)?;
+    let mut copies = headers.get_all("x-mediabrowser-token").iter();
+    if copies
+        .next()
+        .is_some_and(|v| v.as_bytes() != token.as_bytes())
+        || copies.next().is_some()
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let application = match master {
+        Some(Extension(master)) => api_keys::authenticate(&pool, &master, token)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        None => false,
+    };
+    if !application {
+        sessions::from_credentials(&pool, &auth).await?;
+    }
+    let settings = startup::settings(&pool).await.map_err(account_status)?;
+    Ok(Json(SystemConfiguration {
+        is_startup_wizard_completed: settings.wizard_finished,
+        configuration: settings.into(),
+        quick_connect_available: true,
+    }))
+}
+
 // The legacy setup endpoint accepts numeric names and returns them as strings.
 fn server_name<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
     match Value::deserialize(input)? {
@@ -81,12 +136,7 @@ pub async fn configuration(
     headers: HeaderMap,
 ) -> ApiResult<Json<Configuration>> {
     let (settings, _) = access(&pool, &headers).await?;
-    Ok(Json(Configuration {
-        server_name: settings.server_name,
-        ui_culture: settings.ui_culture,
-        metadata_country_code: settings.metadata_country,
-        preferred_metadata_language: settings.metadata_language,
-    }))
+    Ok(Json(settings.into()))
 }
 
 fn required<T>(input: Input<T>, field: &str) -> HttpResult<T> {

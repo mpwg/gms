@@ -65,6 +65,26 @@ failed both tests. Returning 200 and `{}` passed both. This identifies
 the initial probe only. A successful connection test does not demonstrate
 an import notification or a full refresh.
 
+The same applications ran the test against GMS 0.1.0 built with Rust
+1.101.0 on Linux arm64 and a private PostgreSQL 19.0 database. Each had
+its own [API key](../docs/development.md#integration-keys). Results are
+the responses from the applications' notification test endpoints.
+
+| Action | Radarr | Sonarr |
+| --- | --- | --- |
+| Test with both keys active | 204 | 200, empty list |
+| Restart GMS and send the same requests | 204 | 200, empty list |
+| Revoke the Radarr key | 400, ApiKey | 200, empty list |
+| Revoke the Sonarr key too | Already revoked | 400, ApiKey |
+
+Both revocations returned 204. The same revocation sequence produced
+the same results against Jellyfin 12.4.0. The GMS
+[process tests](../apps/gms-server/tests/identity.rs) replay both headers,
+reject conflicting credentials and check the server's own 401 after
+revocation. The response exposes only the server name, language settings,
+wizard completion and Quick Connect availability. The full reference
+configuration schema is tracked in #97.
+
 ## Files outside the managed catalog
 
 The [name parser](../crates/gms-arr/src/hints.rs) collects evidence from

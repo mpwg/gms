@@ -45,6 +45,32 @@ revokes its sessions. Omit a setting to preserve it. `EnableAllFolders`
 grants the libraries present at the time of the request. New libraries
 need separate grants. Unknown restrictions return 400.
 
+## Integration keys
+
+Set `GMS_KEY_FILE` to a private file containing exactly 32 random binary
+bytes to enable API key management. Keep this file outside the repository,
+mount it read-only and restrict it to the server user. Back it up separately
+and pair it with the matching database backup. Every process using that
+database needs the same file. Replacing the file does not rotate existing
+keys. Restore the original file to recover access.
+
+An interactive administrator can create a key with
+`POST /Auth/Keys?app=Radarr`, retrieve it from `GET /Auth/Keys` and revoke
+it with `DELETE /Auth/Keys/{key}`. Use one key per integration. Use a
+private connection with TLS outside loopback. Disable logging of these
+paths, headers and response bodies at the reverse proxy. The Jellyfin
+protocol places the secret in the deletion path. GMS sends `no-store`
+on key management responses.
+
+PostgreSQL holds a digest and authenticated ciphertext. The
+[store](../crates/gms-store/src/api_keys.rs) uses RustCrypto
+[XChaCha20Poly1305](https://docs.rs/chacha20poly1305/0.11.0/chacha20poly1305/)
+with a fresh nonce and binds the ID, digest and app name to each record.
+Without the file, administrators receive 503 on key management routes.
+An application key can read the supported fields of
+`GET /System/Configuration` for the [built-in connection tests](../contracts/arr.md#built-in-jellyfin-connection).
+It grants no user session or key management rights.
+
 ## Account activation
 
 Use an administrator's MediaBrowser header for the following POST requests.

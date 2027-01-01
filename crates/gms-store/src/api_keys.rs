@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! API credentials are independent of user and device sessions.
+
+use std::fmt::Write;
+
+use chacha20poly1305::{
+    KeyInit, XChaCha20Poly1305, XNonce,
+    aead::{Aead, Payload},
+};
+use gms_auth::token_digest;
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::accounts::{AccountError, admin_transaction};
+
+/// The application supplies this secret independently of the database.
+pub struct MasterKey(Zeroizing<[u8; 32]>);
+
+impl MasterKey {
+    pub fn new(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    fn cipher(&self) -> XChaCha20Poly1305 {
+        XChaCha20Poly1305::new((&*self.0).into())
+    }
+}
+
+/// Borrow the token only to construct the authenticated admin response.
+pub struct Key {
+    pub id: i64,
+    pub app: String,
+    pub token: String,
+    pub created: String,
+    pub last_activity: String,
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    #[error("administrator access required")]
+    Forbidden,
+    #[error("invalid application name")]
+    Invalid,
+    #[error("API key service unavailable")]
+    Unavailable,
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(_: sqlx::Error) -> Self {
+        Self::Unavailable
+    }
+}
+
+async fn admin(pool: &PgPool, actor: Uuid) -> Result<Transaction<'_, Postgres>, Error> {
+    admin_transaction(pool, actor)
+        .await
+        .map_err(|error| match error {
+            AccountError::Forbidden => Error::Forbidden,
+            _ => Error::Unavailable,
+        })
+}
+
+// Fixed-size domain, ID and digest followed by the UTF-8 application name.
+fn associated_data(id: i64, digest: &[u8], app: &str) -> Vec<u8> {
+    [
+        b"gms.api-keys.v1".as_slice(),
+        &id.to_be_bytes(),
+        digest,
+        app.as_bytes(),
+    ]
+    .concat()
+}
+
+#[derive(sqlx::FromRow)]
+struct Stored {
+    id: i64,
+    app: String,
+    token_digest: Vec<u8>,
+    nonce: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+
+impl Stored {
+    fn open(&self, master: &MasterKey) -> Result<Zeroizing<String>, Error> {
+        let nonce = XNonce::try_from(self.nonce.as_slice()).map_err(|_| Error::Unavailable)?;
+        let payload = Payload {
+            msg: &self.ciphertext,
+            aad: &associated_data(self.id, &self.token_digest, &self.app),
+        };
+        let bytes = master
+            .cipher()
+            .decrypt(&nonce, payload)
+            .map_err(|_| Error::Unavailable)?;
+        let token = Zeroizing::new(String::from_utf8(bytes).map_err(|invalid| {
+            invalid.into_bytes().zeroize();
+            Error::Unavailable
+        })?);
+        if self.token_digest != token_digest(&token) {
+            return Err(Error::Unavailable);
+        }
+        Ok(token)
+    }
+}
+
+fn generate() -> Result<Zeroizing<String>, Error> {
+    let mut bytes = Zeroizing::new([0u8; 16]);
+    getrandom::fill(&mut *bytes).map_err(|_| Error::Unavailable)?;
+    let mut token = Zeroizing::new(String::with_capacity(32));
+    for byte in bytes.iter() {
+        write!(token, "{byte:02x}").map_err(|_| Error::Unavailable)?;
+    }
+    Ok(token)
+}
+
+/// Issue an independent application credential. The admin can retrieve it
+/// through the key list. No plaintext token is sent to PostgreSQL.
+pub async fn create(
+    pool: &PgPool,
+    actor: Uuid,
+    master: &MasterKey,
+    app: &str,
+) -> Result<(), Error> {
+    let mut tx = admin(pool, actor).await?;
+    if app.trim().is_empty() || app.chars().count() > 256 || app.chars().any(char::is_control) {
+        return Err(Error::Invalid);
+    }
+    // Serialize first issuance across administrators and server processes.
+    // A server using a different master cannot add an unreadable credential.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('gms.api_keys.create')::bigint)")
+        .execute(&mut *tx)
+        .await?;
+    if let Some(first) = sqlx::query_as::<_, Stored>(
+        "SELECT id,app,token_digest,nonce,ciphertext FROM api_keys ORDER BY id LIMIT 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        drop(first.open(master)?);
+    }
+    let id: i64 = sqlx::query_scalar("SELECT nextval(pg_get_serial_sequence('api_keys', 'id'))")
+        .fetch_one(&mut *tx)
+        .await?;
+    let token = generate()?;
+    let digest = token_digest(&token);
+    let mut nonce = XNonce::default();
+    getrandom::fill(&mut nonce).map_err(|_| Error::Unavailable)?;
+    let payload = Payload {
+        msg: token.as_bytes(),
+        aad: &associated_data(id, &digest, app),
+    };
+    let ciphertext = master
+        .cipher()
+        .encrypt(&nonce, payload)
+        .map_err(|_| Error::Unavailable)?;
+    drop(token);
+    sqlx::query(
+        "INSERT INTO api_keys(id,app,token_digest,nonce,ciphertext) VALUES ($1,$2,$3,$4,$5)",
+    )
+    .bind(id)
+    .bind(app)
+    .bind(digest.as_slice())
+    .bind(nonce.as_slice())
+    .bind(ciphertext)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct Listed {
+    #[sqlx(flatten)]
+    stored: Stored,
+    created: String,
+    last_activity: String,
+}
+
+/// Return all credentials in creation order, or none if verification fails.
+pub async fn list(pool: &PgPool, actor: Uuid, master: &MasterKey) -> Result<Vec<Key>, Error> {
+    let mut tx = admin(pool, actor).await?;
+    let rows = sqlx::query_as::<_, Listed>(
+        r#"SELECT id,app,token_digest,nonce,ciphertext,
+                  to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created,
+                  to_char(last_activity AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_activity
+           FROM api_keys ORDER BY id"#,
+    ).fetch_all(&mut *tx).await?;
+    let mut keys = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut token = row.stored.open(master)?;
+        keys.push(Key {
+            id: row.stored.id,
+            app: row.stored.app,
+            token: std::mem::take(&mut *token),
+            created: row.created,
+            last_activity: row.last_activity,
+        });
+    }
+    tx.commit().await?;
+    Ok(keys)
+}
+
+/// Unknown or already revoked credentials are a successful no-op.
+pub async fn revoke(pool: &PgPool, actor: Uuid, token: &str) -> Result<(), Error> {
+    let mut tx = admin(pool, actor).await?;
+    if token.len() == 32 {
+        sqlx::query("DELETE FROM api_keys WHERE token_digest=$1")
+            .bind(token_digest(token).as_slice())
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Validate only the application credential. A successful result grants
+/// neither a login session nor the identity of the issuing administrator.
+pub async fn authenticate(pool: &PgPool, master: &MasterKey, token: &str) -> Result<bool, Error> {
+    if token.len() != 32 {
+        return Ok(false);
+    }
+    let mut tx = pool.begin().await?;
+    let stored = sqlx::query_as::<_, Stored>(
+        "SELECT id,app,token_digest,nonce,ciphertext FROM api_keys WHERE token_digest=$1 FOR UPDATE",
+    ).bind(token_digest(token).as_slice()).fetch_optional(&mut *tx).await?;
+    let Some(stored) = stored else {
+        return Ok(false);
+    };
+    // The authenticated digest links the decrypted value to the exact lookup.
+    drop(stored.open(master)?);
+    sqlx::query(
+        "UPDATE api_keys SET last_activity=greatest(last_activity,clock_timestamp()) WHERE id=$1",
+    )
+    .bind(stored.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}

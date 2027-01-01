@@ -23,6 +23,40 @@ const CLIENT: &str =
 
 #[sqlx::test]
 #[ignore = "requires a disposable PostgreSQL cluster"]
+async fn configuration_probe_requires_an_active_session_and_exposes_only_supported_fields(
+    pool: PgPool,
+) {
+    let server = Server::start(&pool).await;
+    let get = |auth| server.request("GET", "/System/Configuration", auth, None);
+    assert_eq!(get(None).status, 401);
+    assert_eq!(get(Some(r#"MediaBrowser Token="invalid""#)).status, 401);
+    let owner = accounts::setup_admin(&pool, "Robin", "fixture".into())
+        .await
+        .unwrap();
+    accounts::create_user(&pool, owner, "Lee", "fixture".into())
+        .await
+        .unwrap();
+    let viewer = server.login("Lee");
+    let info = get(Some(&viewer.auth)).json();
+    assert_eq!(info["ServerName"], "Géhri Media Server");
+    assert_eq!(info["QuickConnectAvailable"], true);
+    assert_eq!(info["UICulture"], "en-US");
+    assert_eq!(info["MetadataCountryCode"], "US");
+    assert_eq!(info["PreferredMetadataLanguage"], "en");
+    assert_eq!(info["IsStartupWizardCompleted"], false);
+    assert!(info.get("MetadataPath").is_none());
+    assert!(info.get("AccessToken").is_none());
+    assert_eq!(
+        server
+            .request("POST", "/Sessions/Logout", Some(&viewer.auth), None)
+            .status,
+        204
+    );
+    assert_eq!(get(Some(&viewer.auth)).status, 401);
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
 async fn server_uses_configured_origin_for_activation_instead_of_the_socket(pool: PgPool) {
     let server = Server::start(&pool).await;
     let owner = accounts::setup_admin(&pool, "Robin", "fixture".into())
@@ -83,6 +117,11 @@ struct Login {
 
 impl Server {
     async fn start(pool: &PgPool) -> Self {
+        Self::with_key(pool, None).await
+    }
+
+    async fn with_key(pool: &PgPool, key: Option<&std::path::Path>) -> Self {
+        let key = key.map(std::path::Path::to_path_buf);
         // The ambient DATABASE_URL points to the maintenance database.
         // Pass only the generated database of this #[sqlx::test] to the child.
         let options = pool.connect_options();
@@ -92,7 +131,12 @@ impl Server {
             database.starts_with("_sqlx_test_") && url.path().strip_prefix('/') == Some(database)
         );
         spawn_blocking(move || {
-            let child = Command::new(env!("CARGO_BIN_EXE_gms-server"))
+            let mut command = Command::new(env!("CARGO_BIN_EXE_gms-server"));
+            command.env_remove("GMS_KEY_FILE");
+            if let Some(path) = key {
+                command.env("GMS_KEY_FILE", path);
+            }
+            let child = command
                 .env("DATABASE_URL", url.as_str())
                 .env("GMS_LISTEN", "127.0.0.1:0")
                 .env("GMS_PUBLIC_ORIGIN", "https://media.example.test")
@@ -408,4 +452,72 @@ async fn denied_self_promotion_keeps_the_role_until_and_after_revocation(pool: P
     })
     .await
     .unwrap();
+}
+
+// Radarr 7.1.2.11103 and Sonarr 4.0.20.3014 both send these headers
+// on GET /System/Configuration. See contracts/arr.md.
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn api_key_configuration_probe_survives_restart_but_fails_after_revocation(pool: PgPool) {
+    let directory = tempfile::tempdir().unwrap();
+    let master = directory.path().join("master");
+    std::fs::write(&master, [42; 32]).unwrap();
+    let server = Server::with_key(&pool, Some(&master)).await;
+    accounts::setup_admin(&pool, "Robin", "fixture".into())
+        .await
+        .unwrap();
+    let admin = server.login("Robin");
+    let keys = |server: &Server| {
+        server
+            .request("GET", "/Auth/Keys", Some(&admin.auth), None)
+            .json()
+    };
+    assert_eq!(
+        server
+            .request("POST", "/Auth/Keys?app=isolated", Some(&admin.auth), None)
+            .status,
+        204
+    );
+    let list = keys(&server);
+    assert_eq!(list["TotalRecordCount"], 1);
+    let token = list["Items"][0]["AccessToken"]
+        .as_str()
+        .expect("missing API key");
+    assert_eq!(token.len(), 32);
+    let auth = format!(r#"MediaBrowser Token="{token}""#);
+    let paired = format!("{auth}\r\nX-MediaBrowser-Token: {token}");
+    let configuration = |server: &Server, header: &str| {
+        server.request("GET", "/System/Configuration", Some(header), None)
+    };
+    assert_eq!(
+        configuration(&server, &paired).json()["QuickConnectAvailable"],
+        true
+    );
+    let conflicting = format!("{auth}\r\nX-MediaBrowser-Token: unrelated");
+    assert_eq!(configuration(&server, &conflicting).status, 401);
+    assert_eq!(
+        server.request("GET", "/Users/Me", Some(&auth), None).status,
+        401
+    );
+    assert_eq!(
+        server
+            .request("GET", "/Auth/Keys", Some(&auth), None)
+            .status,
+        401
+    );
+    drop(server);
+    let next = Server::with_key(&pool, Some(&master)).await;
+    assert_eq!(configuration(&next, &paired).status, 200);
+    assert_eq!(
+        next.request(
+            "DELETE",
+            &format!("/Auth/Keys/{token}"),
+            Some(&admin.auth),
+            None
+        )
+        .status,
+        204
+    );
+    assert_eq!(configuration(&next, &paired).status, 401);
+    assert_eq!(keys(&next)["TotalRecordCount"], 0);
 }

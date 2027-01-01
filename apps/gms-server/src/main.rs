@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use gms_store::api_keys::MasterKey;
 use gms_types::Component;
 use sqlx::postgres::PgPoolOptions;
-use std::{env, net::SocketAddr, process::ExitCode};
+use std::{env, io::Read, net::SocketAddr, process::ExitCode, sync::Arc};
 use tokio::net::TcpListener;
+use zeroize::Zeroizing;
 
 pub const COMPONENT: Component = Component::Server;
 
@@ -16,6 +18,23 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn master_key() -> Result<Option<Arc<MasterKey>>, &'static str> {
+    let Some(path) = env::var_os("GMS_KEY_FILE") else {
+        return Ok(None);
+    };
+    const INVALID: &str = "GMS_KEY_FILE must point to a readable file of exactly 32 bytes";
+    let mut file = std::fs::File::open(path).map_err(|_| INVALID)?;
+    if !file
+        .metadata()
+        .is_ok_and(|info| info.is_file() && info.len() == 32)
+    {
+        return Err(INVALID);
+    }
+    let mut bytes = Zeroizing::new([0; 32]);
+    file.read_exact(&mut *bytes).map_err(|_| INVALID)?;
+    Ok(Some(Arc::new(MasterKey::new(*bytes))))
 }
 
 async fn run() -> Result<(), &'static str> {
@@ -32,6 +51,7 @@ async fn run() -> Result<(), &'static str> {
         Err(env::VarError::NotPresent) => None,
         Err(env::VarError::NotUnicode(_)) => return Err("GMS_PUBLIC_ORIGIN must be valid UTF-8"),
     };
+    let key = master_key()?;
     let pool = PgPoolOptions::new()
         .connect(&url)
         .await
@@ -41,6 +61,10 @@ async fn run() -> Result<(), &'static str> {
         .map_err(|_| "could not initialize PostgreSQL")?;
     let app = match origin {
         Some(origin) => app.layer(axum::Extension(origin)),
+        None => app,
+    };
+    let app = match key {
+        Some(key) => app.layer(axum::Extension(key)),
         None => app,
     };
     let listener = TcpListener::bind(listen)

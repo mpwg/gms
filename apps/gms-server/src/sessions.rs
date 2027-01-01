@@ -206,8 +206,15 @@ pub(super) async fn login_response(
 
 pub async fn current(pool: &PgPool, headers: &HeaderMap) -> ApiResult<Session> {
     let auth = authorization::parse(headers)?;
-    let token = auth.token.ok_or(StatusCode::UNAUTHORIZED)?;
-    sessions::resolve(pool, &token, auth.device_id.as_deref())
+    from_credentials(pool, &auth).await
+}
+
+pub(super) async fn from_credentials(
+    pool: &PgPool,
+    auth: &authorization::Authorization,
+) -> ApiResult<Session> {
+    let token = auth.token.as_deref().ok_or(StatusCode::UNAUTHORIZED)?;
+    sessions::resolve(pool, token, auth.device_id.as_deref())
         .await
         .map_err(session_status)
 }
