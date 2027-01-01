@@ -90,6 +90,9 @@ It grants no user session or key management rights.
    This gives the application no access to playback or personal history.
    Users sign in with their own GMS credentials. Set request permissions
    and quotas in Seerr separately.
+5. After removing a file, let GMS finish refreshing the library. Run
+   both the full Jellyfin scan and **Media Availability Sync** in Seerr.
+   In Seerr 3.5.2 the full scan alone left a removed movie available.
 
 The inventory uses available files and unambiguous TMDB and TVDB IDs.
 Existing files share the timestamp of migration 0031. Their original

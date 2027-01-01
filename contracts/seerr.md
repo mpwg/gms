@@ -112,3 +112,65 @@ Seerr's avatar proxy returned the same byte-identical PNG with and without
 the external address, including after credential rotation. These checks
 exercise the resources and links returned by the unmodified service over
 HTTP. They do not measure browser rendering or playback in a native app.
+
+## Requests and playback permissions
+
+The owner connected disposable Radarr 7.1.2.11103 and Sonarr 4.0.20.3014
+instances with no indexers or download clients. Both settings read back
+with `preventSearch=true` and `syncEnabled=false`. Account A had request
+permission without automatic approval and a seven-day allowance of one
+movie and one TV season. Account B had no request permission and could
+only read the movie library in GMS.
+
+Both accounts read the same first 128 bytes of an existing movie (206).
+B's request for TMDB 10378 returned 403 and left the request list empty.
+A requested that movie and season 1 of TMDB 1044 (TVDB 79257). Both
+responses were 201 with pending status 1. Both remaining allowances
+fell to zero. A further request for TMDB 45745 returned 403. The movie
+still played for both accounts. Only A could read an episode. With B's
+credentials even a known episode and source returned 404 on detail,
+PlaybackInfo and stream requests.
+
+Neither manager had the requested title before approval. The owner
+approved each request once. Both replies returned 200 and status 2.
+Radarr then listed exactly one matching movie and Sonarr exactly one
+matching series. A repeat scan after import left both counts unchanged.
+Neither manager reported a search command or a queued download.
+
+## Independent incremental and full scans
+
+A second fresh Seerr 3.5.2 instance connected to GMS with a separate
+key and both libraries. Its Sonarr and Radarr settings were empty before
+and after the comparison. Two baseline inventories agreed on four items
+and contained neither requested title. The managers then imported one
+synthetic MP4 for TMDB 10378 and one synthetic MKV for TVDB 79257,
+season 1 episode 1. Both Jellyfin notifications returned 204. GMS found
+one active file for each import.
+
+The recently added job fetched both libraries via `/Items/Latest`.
+The full scan used paged `/Items` requests for both. Each made six
+additional item lookups, two season requests and two episode requests.
+All returned 200. Comparing sorted provider IDs, Jellyfin IDs and status
+values yielded the same six rows in both jobs. The only additions were
+the movie (status 5) and the partially populated series (status 4).
+All six rows carried a Jellyfin ID and none carried a manager service ID.
+
+## Loss of the only file
+
+Before removal, A downloaded both new files from GMS. Their complete
+718,051 and 1,382,640 bytes matched the original test patterns. B could
+read the first 128 movie bytes but received 404 for the new episode,
+its PlaybackInfo and a direct range request using the known source.
+
+Radarr removed only the disposable movie copy after a byte comparison
+with the retained original. Its movie file list was empty. After the
+204 notification the active source count in GMS fell to zero. Detail,
+PlaybackInfo and the previously working stream returned 404 for A.
+The last two responses had empty bodies.
+
+The full Jellyfin job on the independent instance fetched only five
+item details. Seerr still showed all six previous records unchanged.
+Running its separate **Media Availability Sync** job changed just TMDB
+10378 to status 7 and cleared the Jellyfin ID. The movie disappeared
+from `GET /media?filter=available`. Both manager lists were still
+empty. No Seerr record was manually deleted or edited.
