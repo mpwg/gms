@@ -53,11 +53,18 @@ pub async fn update(
     if updated.rows_affected() == 0 {
         return Err(AccountError::NotFound);
     }
-    if changes.enabled == Some(false) {
-        sqlx::query("UPDATE sessions SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL")
-            .bind(target)
-            .execute(&mut *tx)
-            .await?;
+    // Disabling an account ends every session. Demotion ends only browser
+    // sessions, even if a later policy restores the administrator role.
+    let disabled = changes.enabled == Some(false);
+    if disabled || changes.role == Some(Role::User) {
+        sqlx::query(
+            "UPDATE sessions SET revoked_at=now()
+             WHERE user_id=$1 AND revoked_at IS NULL AND ($2 OR admin_browser)",
+        )
+        .bind(target)
+        .bind(disabled)
+        .execute(&mut *tx)
+        .await?;
     }
     if let Some(grants) = changes.grants {
         sqlx::query("DELETE FROM library_grants WHERE user_id=$1")

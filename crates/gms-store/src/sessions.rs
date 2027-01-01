@@ -97,6 +97,38 @@ struct VerifiedAccount {
     enabled: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Channel {
+    Api,
+    AdminBrowser,
+}
+
+impl Channel {
+    // Both channels present exactly 64 bytes. The domain prefix is internal
+    // and cannot be supplied in a bearer token, even with a matching device.
+    fn digest(self, token: &str) -> [u8; 32] {
+        match self {
+            Self::Api => token_digest(token),
+            Self::AdminBrowser => token_digest(&format!("gms-admin-browser-v1\0{token}")),
+        }
+    }
+}
+
+/// Issue an eight-hour browser session to an enabled administrator.
+pub async fn authenticate_admin(
+    pool: &PgPool,
+    username: &str,
+    password: String,
+    browser_id: Uuid,
+) -> Result<Login, SessionError> {
+    let id = format!("gms-admin-{browser_id}");
+    let device = Device {
+        id: &id,
+        name: "GMS Administration",
+    };
+    password_login(pool, username, password, device, Channel::AdminBrowser).await
+}
+
 /// Replaces the account's session on this device with a new 30-day session.
 ///
 /// # Errors
@@ -106,6 +138,16 @@ pub async fn authenticate(
     username: &str,
     password: String,
     device: Device<'_>,
+) -> Result<Login, SessionError> {
+    password_login(pool, username, password, device, Channel::Api).await
+}
+
+async fn password_login(
+    pool: &PgPool,
+    username: &str,
+    password: String,
+    device: Device<'_>,
+    channel: Channel,
 ) -> Result<Login, SessionError> {
     if device.id.trim().is_empty() || device.id.contains('\0') || device.name.contains('\0') {
         return Err(SessionError::InvalidDevice);
@@ -144,17 +186,26 @@ pub async fn authenticate(
     .await?
     .ok_or(SessionError::Unauthorized)?;
 
-    // Reveal the disabled status only after verifying the current password.
-    if !account.enabled {
+    // Check eligibility under the account lock before changing the device
+    // or replacing any session. Wrong passwords never reveal account status.
+    if !account.enabled || (channel == Channel::AdminBrowser && account.role != Role::Admin) {
         return Err(SessionError::Forbidden);
     }
 
-    let login = issue_login(&mut tx, user_id, account.username, account.role, device).await?;
+    let login = issue(
+        &mut tx,
+        user_id,
+        account.username,
+        account.role,
+        device,
+        channel,
+    )
+    .await?;
     tx.commit().await?;
     Ok(login)
 }
 
-/// Issue a session in the caller's transaction after it has verified and
+/// Issue an API session in the caller's transaction after it has verified and
 /// locked the active account and its sign-in method.
 pub(crate) async fn issue_login(
     db: &mut sqlx::PgConnection,
@@ -162,6 +213,17 @@ pub(crate) async fn issue_login(
     username: String,
     role: Role,
     device: Device<'_>,
+) -> Result<Login, SessionError> {
+    issue(db, user_id, username, role, device, Channel::Api).await
+}
+
+async fn issue(
+    db: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    username: String,
+    role: Role,
+    device: Device<'_>,
+    channel: Channel,
 ) -> Result<Login, SessionError> {
     let device_id: Uuid = sqlx::query_scalar(
         "INSERT INTO devices (user_id, external_id, name) VALUES ($1, $2, $3)
@@ -183,15 +245,22 @@ pub(crate) async fn issue_login(
     .execute(&mut *db)
     .await?;
     let token = issue_token()?;
-    let id = sqlx::query_scalar(
-        "INSERT INTO sessions (user_id, device_id, token_digest, expires_at)
-         VALUES ($1, $2, $3, now() + interval '30 days') RETURNING id",
-    )
-    .bind(user_id)
-    .bind(device_id)
-    .bind(token_digest(&token).as_slice())
-    .fetch_one(&mut *db)
-    .await?;
+    let insert = match channel {
+        Channel::Api => {
+            "INSERT INTO sessions (user_id, device_id, token_digest, expires_at)
+             VALUES ($1, $2, $3, now() + interval '30 days') RETURNING id"
+        }
+        Channel::AdminBrowser => {
+            "INSERT INTO sessions (user_id, device_id, token_digest, admin_browser, expires_at)
+             VALUES ($1, $2, $3, true, now() + interval '8 hours') RETURNING id"
+        }
+    };
+    let id = sqlx::query_scalar(insert)
+        .bind(user_id)
+        .bind(device_id)
+        .bind(channel.digest(&token).as_slice())
+        .fetch_one(&mut *db)
+        .await?;
     let session = Session {
         id,
         user_id,
@@ -204,11 +273,20 @@ pub(crate) async fn issue_login(
     Ok(Login { session, token })
 }
 
-fn presented_digest(token: &str, external_id: Option<&str>) -> Result<[u8; 32], SessionError> {
+fn presented_digest(
+    token: &str,
+    external_id: Option<&str>,
+    channel: Channel,
+) -> Result<[u8; 32], SessionError> {
     if token.len() != 64 || external_id.is_some_and(|id| id.contains('\0')) {
         return Err(SessionError::Unauthorized);
     }
-    Ok(token_digest(token))
+    Ok(channel.digest(token))
+}
+
+/// Require a live browser session whose account still holds the admin role.
+pub async fn resolve_admin(pool: &PgPool, token: &str) -> Result<Session, SessionError> {
+    resolve_token(pool, token, None, Channel::AdminBrowser).await
 }
 
 /// Looks up the current role and checks any device ID supplied by the client.
@@ -220,19 +298,35 @@ pub async fn resolve(
     token: &str,
     external_id: Option<&str>,
 ) -> Result<Session, SessionError> {
-    let digest = presented_digest(token, external_id)?;
+    resolve_token(pool, token, external_id, Channel::Api).await
+}
+
+async fn resolve_token(
+    pool: &PgPool,
+    token: &str,
+    external_id: Option<&str>,
+    channel: Channel,
+) -> Result<Session, SessionError> {
+    let digest = presented_digest(token, external_id, channel)?;
     sqlx::query_as(
         "SELECT s.id, s.user_id, u.username, u.role, s.device_id, d.external_id, d.name AS device_name
          FROM sessions s JOIN users u ON u.id = s.user_id
          JOIN devices d ON d.id = s.device_id AND d.user_id = s.user_id
          WHERE s.token_digest = $1 AND ($2::text IS NULL OR d.external_id = $2)
+           AND s.admin_browser = $3 AND (NOT s.admin_browser OR u.role = 'admin')
            AND u.enabled AND s.revoked_at IS NULL AND s.expires_at > now()",
     )
     .bind(digest.as_slice())
     .bind(external_id)
+    .bind(channel == Channel::AdminBrowser)
     .fetch_optional(pool)
     .await?
     .ok_or(SessionError::Unauthorized)
+}
+
+/// Revoke only the browser session identified by this cookie.
+pub async fn logout_admin(pool: &PgPool, token: &str) -> Result<(), SessionError> {
+    logout_token(pool, token, None, Channel::AdminBrowser).await
 }
 
 /// Atomically revokes the active session presented by the client.
@@ -244,16 +338,27 @@ pub async fn logout(
     token: &str,
     external_id: Option<&str>,
 ) -> Result<(), SessionError> {
-    let digest = presented_digest(token, external_id)?;
+    logout_token(pool, token, external_id, Channel::Api).await
+}
+
+async fn logout_token(
+    pool: &PgPool,
+    token: &str,
+    external_id: Option<&str>,
+    channel: Channel,
+) -> Result<(), SessionError> {
+    let digest = presented_digest(token, external_id, channel)?;
     let result = sqlx::query(
         "UPDATE sessions s SET revoked_at = now()
          FROM users u JOIN devices d ON d.user_id = u.id
          WHERE u.id = s.user_id AND d.id = s.device_id
            AND s.token_digest = $1 AND ($2::text IS NULL OR d.external_id = $2)
+           AND s.admin_browser = $3
            AND u.enabled AND s.revoked_at IS NULL AND s.expires_at > now()",
     )
     .bind(digest.as_slice())
     .bind(external_id)
+    .bind(channel == Channel::AdminBrowser)
     .execute(pool)
     .await?;
     if result.rows_affected() != 1 {

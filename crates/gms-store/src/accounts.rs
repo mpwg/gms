@@ -193,20 +193,16 @@ pub async fn set_role(
     user: Uuid,
     role: Role,
 ) -> Result<(), AccountError> {
-    let mut tx = admin_transaction(pool, actor).await?;
-    if actor == user && role == Role::User {
-        return Err(AccountError::Forbidden);
-    }
-    let result = sqlx::query("UPDATE users SET role=$2 WHERE id=$1")
-        .bind(user)
-        .bind(role)
-        .execute(&mut *tx)
-        .await?;
-    if result.rows_affected() == 0 {
-        return Err(AccountError::NotFound);
-    }
-    tx.commit().await?;
-    Ok(())
+    crate::policy::update(
+        pool,
+        actor,
+        user,
+        crate::policy::Update {
+            role: Some(role),
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 /// Explicit grants for the user's Jellyfin policy. Administrator access is
