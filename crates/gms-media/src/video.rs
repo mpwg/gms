@@ -6,7 +6,24 @@ use std::io;
 
 pub mod avc;
 pub mod hdr;
+pub mod hevc;
 pub mod scale;
+
+/// Convert one bounded UHD Main 10 group to fixed-rate 1080p SDR.
+pub fn hevc_to_avc(
+    samples: &[hevc::Sample<'_>],
+    expected: usize,
+    target: avc::Target,
+) -> io::Result<avc::Encoded> {
+    let frames = hevc::decode(samples, expected)?
+        .into_iter()
+        .map(|frame| {
+            let half = scale::half_size(&frame, target.width, target.height)?;
+            hdr::to_sdr(&half)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    avc::encode(&frames, target)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Color {

@@ -3,6 +3,7 @@
 # Media profile comparisons
 
 The isolated processing tests cover [PCM and AAC-LC](audio.md),
+[Main 10 decoding and conversion](hevc-vectors.md),
 [4K to 1080p scaling](scale.md), [HDR10 to SDR conversion](hdr.md)
 and [1080p25 AVC encoding](avc.md).
 The worker currently exposes only the remux path described below.
@@ -235,12 +236,12 @@ Run `cargo test --locked -p xtask --test profiles` for the
 
 | Case | Result of the control | Evidence still needed |
 | --- | --- | --- |
-| #57 T1 | Both 8-bit luma units match. Main 10 stays untested. | Decoded HEVC pictures compared with full reference frames |
+| #57 T1 | Both synthetic 8-bit luma units match. Main 10 stays untested in this control. | Matching 8-bit HEVC source. The [Main 10 comparison](hevc-vectors.md) covers a separate elementary stream. |
 | #57 T2, #12 T2 | AVC and AAC packet markers match for MKV. Reordering, a byte change or a 1 ns timestamp change fails. Unknown target containers are rejected. AV1 and Opus stay untested. | An actual remux into a compatible container and comparison of every packet |
-| #57 T3 | With a matching header, one observed frame instead of two yields the first difference at index 1. | A truncated HEVC payload read by a decoder |
+| #57 T3 | With a matching header, one observed frame instead of two yields the first difference at index 1. | Repeat the [single-byte HEVC truncation](hevc-vectors.md) inside the required containers. |
 | #57 T4 | The two track tables retain all eight streams. The Rust sidecar matcher supplies SRT language and flags. A changed flag, language or PGS location fails the comparison. | Complete MP4 and MKV samples with the listed streams and independent measurements |
 | #57 T5 | Removing each of the six tracks from `remux4k` and `av1` individually opens its own row. Removing both samples also exposes the gaps. | The corresponding 4K samples and per-stage measurements |
-| #12 T1 | The Main 10 header and four original markers match independently of the missing decoder in #69. | Identification and original delivery of the same Main 10 MKV |
+| #12 T1 | The Main 10 header and four original markers match independently of any decoder. | Identification and original delivery of the same Main 10 MKV |
 | #12 T3 | A declared native codec excludes the result even when both luma units match. | Dependency and runtime audit of the actual candidate in #58 |
 
 The [generated editions](../../xtask/tests/editions.rs) use constrained

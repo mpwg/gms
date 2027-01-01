@@ -11,6 +11,7 @@ publish.workspace = true
 h264r-common = { version = "0.2.1", default-features = false }
 h264r-encoder = { version = "0.2.1", default-features = false }
 ruaac = { version = "0.2.0", default-features = false, features = ["std"] }
+rust_h265 = "0.5.0"
 
 [dev-dependencies]
 rust_h264 = "0.6.1"

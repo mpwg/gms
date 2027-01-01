@@ -542,6 +542,7 @@ dependencies = [
  "h264r-encoder",
  "ruaac",
  "rust_h264",
+ "rust_h265",
  "symphonia-codec-aac",
  "symphonia-core",
 ]
@@ -1247,6 +1248,12 @@ name = "rust_h264"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "49a852e1544c48fba7d072620420c602f195092e3774655584ef5e4e6fd056a9"
+
+[[package]]
+name = "rust_h265"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "136c8cbd70fc2e95b3d40a089a06f8af6a5d913aae29954ef26faf78369773f6"
 
 [[package]]
 name = "rustix"

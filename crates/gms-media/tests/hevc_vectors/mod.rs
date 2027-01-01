@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Original HEVC Main 10 test pictures. See contracts/media/hevc-vectors.md.
+
+mod cabac;
+
+use cabac::{Cabac, Context};
+
+const COLUMNS: usize = 120;
+const ROWS: usize = 68;
+type Panels = [[u16; 3]; 4];
+
+pub struct Picture {
+    pub annex_b: Vec<u8>,
+    pub poc: i32,
+    /// Simulated container timestamp, supplied alongside the access unit.
+    pub pts_ns: u64,
+    /// Visible samples expected in each quarter of the picture, left to right.
+    pub panels: Panels,
+}
+
+/// A 3840 × 2160 IDR with four vertical Y/Cb/Cr panels. For each
+/// component, only the least significant two bits differ between panels.
+pub fn main10() -> Picture {
+    main10_with_transfer(16)
+}
+
+/// Override the VUI transfer characteristic without changing the samples.
+pub fn main10_with_transfer(transfer: u8) -> Picture {
+    let panels = [
+        [400, 480, 523],
+        [401, 481, 522],
+        [402, 482, 521],
+        [403, 483, 520],
+    ];
+    let mut annex_b = Vec::new();
+    parameter_sets(&mut annex_b, transfer);
+
+    let mut slice = Bits::default();
+    slice.fixed(2, 0b10); // first segment, do not discard prior pictures
+    slice.codes(&[0, 2, 0]); // PPS 0, I, slice_qp_delta 0
+    slice.stop();
+    intra(&mut slice, panels);
+    slice.append_nal(20, &mut annex_b);
+    Picture {
+        annex_b,
+        poc: 0,
+        pts_ns: 120_000_000,
+        panels,
+    }
+}
+
+/// Decode order is IDR, future reference, then the intervening B picture.
+pub fn reordered() -> [Picture; 3] {
+    [main10(), future_reference(), bidirectional()]
+}
+
+fn future_reference() -> Picture {
+    let panels = [
+        [720, 560, 427],
+        [721, 561, 426],
+        [722, 562, 425],
+        [723, 563, 424],
+    ];
+    let mut slice = Bits::default();
+    slice.fixed(1, 1);
+    slice.codes(&[0, 2]); // PPS 0, I
+    slice.fixed(4, 2); // POC 2
+    slice.fixed(1, 0); // inline short-term reference picture set
+    slice.codes(&[1, 0, 1]); // one negative reference, delta -2
+    slice.fixed(1, 0); // keep POC 0 without using it in this picture
+    slice.codes(&[0]); // QP delta
+    slice.stop();
+    intra(&mut slice, panels);
+    let mut annex_b = Vec::new();
+    slice.append_nal(1, &mut annex_b); // TRAIL_R
+    Picture {
+        annex_b,
+        poc: 2,
+        pts_ns: 200_000_000,
+        panels,
+    }
+}
+
+fn bidirectional() -> Picture {
+    let mut slice = Bits::default();
+    slice.fixed(1, 1);
+    slice.codes(&[0, 0]); // PPS 0, B
+    slice.fixed(4, 1); // POC 1
+    slice.fixed(1, 0);
+    slice.codes(&[1, 1]); // one negative and one positive reference
+    for _ in 0..2 {
+        slice.codes(&[0]);
+        slice.fixed(1, 1); // use POC -1 and POC +1 relative to this picture
+    }
+    slice.fixed(2, 0); // default list sizes, mvd_l1_zero_flag
+    slice.codes(&[4, 0]); // only one merge candidate, QP delta
+    slice.stop();
+
+    // The top-left skip block merges the zero-motion candidate. Every
+    // subsequent block inherits that same prediction from a neighbor.
+    let mut bins = Cabac::new();
+    let mut skip = [Context::new(197), Context::new(185), Context::new(201)];
+    for i in 0..COLUMNS * ROWS {
+        let neighbors = usize::from(i >= COLUMNS) + usize::from(i % COLUMNS != 0);
+        bins.flag(&mut skip[neighbors], true);
+        if i + 1 < COLUMNS * ROWS {
+            bins.more();
+        }
+    }
+    bins.finish(&mut slice);
+    let mut annex_b = Vec::new();
+    slice.append_nal(0, &mut annex_b); // TRAIL_N
+    Picture {
+        annex_b,
+        poc: 1,
+        pts_ns: 160_000_000,
+        panels: [
+            [560, 520, 475],
+            [561, 521, 474],
+            [562, 522, 473],
+            [563, 523, 472],
+        ],
+    }
+}
+
+// H.265 §§7.3.2 and 7.3.3. VPS and SPS signal one temporal layer.
+fn profile(bits: &mut Bits) {
+    bits.fixed(8, 0x22); // High tier, Main 10
+    bits.fixed(32, 1 << 29); // general_profile_compatibility_flag[2]
+    bits.fixed(4, 0b1011); // progressive, unpacked, frames only
+    bits.fixed(44, 0);
+    bits.fixed(8, 153); // Level 5.1
+}
+
+fn ordering(bits: &mut Bits) {
+    bits.fixed(1, 0);
+    bits.codes(&[2, 1, 0]); // three DPB slots, one reordered picture
+}
+
+fn parameter_sets(out: &mut Vec<u8>, transfer: u8) {
+    let mut vps = Bits::default();
+    vps.fixed(16, 0x0c01); // VPS 0, single base layer, temporal nesting
+    vps.fixed(16, 0xffff);
+    profile(&mut vps);
+    ordering(&mut vps);
+    vps.fixed(6, 0); // max_layer_id
+    vps.codes(&[0]);
+    vps.fixed(2, 0); // no VPS timing or extension
+    vps.stop();
+    vps.append_nal(32, out);
+
+    let mut sps = Bits::default();
+    sps.fixed(8, 1);
+    profile(&mut sps);
+    sps.codes(&[0, 1, 3840, 2176]); // SPS 0, 4:2:0
+    sps.fixed(1, 1);
+    sps.codes(&[0, 0, 0, 8]); // crop 16 luma rows from the bottom
+    sps.codes(&[2, 2, 0]); // ten bits per component, four POC bits
+    ordering(&mut sps);
+    sps.codes(&[2, 0, 0, 3, 0, 0]); // CU 32, TU 4..32, no recursion
+    sps.fixed(4, 1); // disable scaling, AMP, SAO and enable PCM
+    sps.fixed(8, 0x99); // 10-bit luma and chroma
+    sps.codes(&[2, 0]); // 32×32 PCM blocks
+    sps.fixed(1, 1); // disable PCM loop filter
+    sps.codes(&[0]); // short-term sets carried in the slice headers
+    sps.fixed(4, 1); // no long-term refs, TMVP or smoothing, VUI present
+    sps.fixed(8, 0b00110101); // video signal, unspecified format, limited range
+    sps.fixed(8, 9); // BT.2020 primaries
+    sps.fixed(8, u64::from(transfer));
+    sps.fixed(8, 9); // BT.2020 non-constant luminance
+    sps.fixed(1, 1); // chroma_loc_info_present_flag
+    sps.codes(&[1, 1]); // centered 4:2:0 in both fields (table E.6)
+    sps.fixed(5, 1); // timing present
+    sps.fixed(32, 1);
+    sps.fixed(32, 25);
+    sps.fixed(4, 0); // POC proportional, HRD, restrictions, extensions absent
+    sps.stop();
+    sps.append_nal(33, out);
+
+    let mut pps = Bits::default();
+    pps.codes(&[0, 0]); // PPS and SPS identifiers
+    pps.fixed(7, 0);
+    pps.codes(&[0, 0, 0]); // one active reference per list, QP 26
+    pps.fixed(3, 0);
+    pps.codes(&[0, 0]); // chroma offsets
+    pps.fixed(7, 0); // no weighting, bypass, tiles, WPP or cross-slice filters
+    pps.fixed(3, 0b101); // explicitly disable deblocking
+    pps.fixed(2, 0);
+    pps.codes(&[0]);
+    pps.fixed(2, 0);
+    pps.stop();
+    pps.append_nal(34, out);
+}
+
+fn intra(slice: &mut Bits, panels: Panels) {
+    // H.265 tables 9-11 to 9-13 and 9-21 to 9-22, I-slice, root TU.
+    let mut part = Context::new(184);
+    let mut prev = Context::new(184);
+    let mut chroma = Context::new(63);
+    let mut cbf_chroma = Context::new(94);
+    let mut cbf_luma = Context::new(141);
+    let mut bins = Cabac::new();
+    for color in panels {
+        for _ in 0..COLUMNS / 4 {
+            bins.flag(&mut part, true); // PART_2Nx2N
+            bins.finish(slice); // pcm_flag = 1
+            for (value, count) in color.into_iter().zip([1024, 256, 256]) {
+                for _ in 0..count {
+                    slice.fixed(10, u64::from(value));
+                }
+            }
+            bins.more(); // end_of_slice_segment_flag = 0
+        }
+    }
+    for i in COLUMNS..COLUMNS * ROWS {
+        bins.flag(&mut part, true);
+        bins.more(); // pcm_flag = 0
+        bins.flag(&mut prev, true);
+        // Vertical prediction is MPM 2 at the left edge, then MPM 0.
+        let left_edge = i % COLUMNS == 0;
+        bins.bypass(left_edge);
+        if left_edge {
+            bins.bypass(true);
+        }
+        bins.flag(&mut chroma, false); // same direction as luma
+        bins.flag(&mut cbf_chroma, false);
+        bins.flag(&mut cbf_chroma, false);
+        bins.flag(&mut cbf_luma, false);
+        if i + 1 < COLUMNS * ROWS {
+            bins.more();
+        }
+    }
+    bins.finish(slice);
+}
+
+#[derive(Default)]
+struct Bits(Vec<bool>);
+
+impl Bits {
+    fn fixed(&mut self, width: u32, value: u64) {
+        self.0
+            .extend((0..width).rev().map(|pos| value & (1 << pos) != 0));
+    }
+
+    fn codes(&mut self, values: &[u32]) {
+        for &value in values {
+            let code = value + 1;
+            self.fixed(1 + 2 * code.ilog2(), u64::from(code));
+        }
+    }
+
+    fn align(&mut self) {
+        self.0.resize(self.0.len().next_multiple_of(8), false);
+    }
+
+    fn stop(&mut self) {
+        self.0.push(true);
+        self.align();
+    }
+
+    fn append_nal(self, kind: u8, out: &mut Vec<u8>) {
+        let (bytes, remainder) = self.0.as_chunks::<8>();
+        assert!(remainder.is_empty());
+        out.extend([0, 0, 0, 1, kind << 1, 1]);
+        let mut zeros = 0;
+        for bits in bytes {
+            let byte = bits.iter().fold(0, |acc, &bit| (acc << 1) | u8::from(bit));
+            if zeros == 2 && byte <= 3 {
+                out.push(3);
+                zeros = 0;
+            }
+            out.push(byte);
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+        }
+    }
+}
