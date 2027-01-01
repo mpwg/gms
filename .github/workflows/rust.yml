@@ -47,4 +47,4 @@ jobs:
       - name: Database integration tests
         env:
           DATABASE_URL: postgresql://postgres:ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
-        run: cargo test --locked -p gms-store -- --ignored
+        run: cargo test --locked -p gms-store -p gms-server -- --ignored

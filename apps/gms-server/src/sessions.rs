@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::{ApiResult, account_status, authorization};
+use axum::{
+    Json,
+    extract::{State, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode},
+};
+use gms_store::{
+    accounts::{self, Role},
+    sessions::{self, Device, Session, SessionError},
+    startup,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Credentials {
+    #[serde(alias = "username")]
+    username: String,
+    #[serde(alias = "pw")]
+    pw: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct User {
+    name: String,
+    id: String,
+    server_id: String,
+    server_name: String,
+    has_password: bool,
+    has_configured_password: bool,
+    has_configured_easy_password: bool,
+    enable_auto_login: bool,
+    policy: Policy,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct Policy {
+    is_administrator: bool,
+    is_disabled: bool,
+    enable_all_folders: bool,
+    enabled_folders: Vec<String>,
+    enable_all_devices: bool,
+    authentication_provider_id: &'static str,
+    password_reset_provider_id: &'static str,
+}
+
+fn session_status(error: SessionError) -> StatusCode {
+    match error {
+        SessionError::InvalidDevice => StatusCode::BAD_REQUEST,
+        SessionError::Unauthorized => StatusCode::UNAUTHORIZED,
+        SessionError::Forbidden => StatusCode::FORBIDDEN,
+        SessionError::Unavailable => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn user(pool: &PgPool, session: &Session) -> ApiResult<User> {
+    let settings = startup::settings(pool).await.map_err(account_status)?;
+    let admin = session.role == Role::Admin;
+    let libraries = accounts::grants(pool, session.user_id)
+        .await
+        .map_err(account_status)?;
+    Ok(User {
+        name: session.username.clone(),
+        id: session.user_id.simple().to_string(),
+        server_id: settings.id.simple().to_string(),
+        server_name: settings.server_name,
+        has_password: true,
+        has_configured_password: true,
+        has_configured_easy_password: false,
+        enable_auto_login: false,
+        policy: Policy {
+            is_administrator: admin,
+            is_disabled: false,
+            enable_all_folders: admin,
+            enabled_folders: libraries.iter().map(|id| id.simple().to_string()).collect(),
+            enable_all_devices: true,
+            authentication_provider_id: "Gms.Local",
+            password_reset_provider_id: "Gms.Local",
+        },
+    })
+}
+
+pub async fn authenticate(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    body: Result<Json<Credentials>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let auth = authorization::parse(&headers)?;
+    let Json(dto) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let device = Device {
+        id: auth.device_id.as_deref().ok_or(StatusCode::BAD_REQUEST)?,
+        name: auth.device.as_deref().unwrap_or_default(),
+    };
+    let login = sessions::authenticate(&pool, &dto.username, dto.pw, device)
+        .await
+        .map_err(session_status)?;
+    let session = login.session;
+    let current = user(&pool, &session).await?;
+    Ok(Json(json!({
+        "User":current,
+        "SessionInfo":{
+            "Id":session.id.simple().to_string(),
+            "UserId":current.id,
+            "UserName":current.name,
+            "ServerId":current.server_id,
+            "DeviceId":session.external_id,
+            "DeviceName":session.device_name,
+            "Client":auth.client,
+            "ApplicationVersion":auth.version,
+            "IsActive":true,
+        },
+        "ServerId":current.server_id,
+        "AccessToken":login.token,
+    })))
+}
+
+pub async fn current(pool: &PgPool, headers: &HeaderMap) -> ApiResult<Session> {
+    let auth = authorization::parse(headers)?;
+    let token = auth.token.ok_or(StatusCode::UNAUTHORIZED)?;
+    sessions::resolve(pool, &token, auth.device_id.as_deref())
+        .await
+        .map_err(session_status)
+}
+
+pub async fn profile(State(pool): State<PgPool>, headers: HeaderMap) -> ApiResult<Json<User>> {
+    let session = current(&pool, &headers).await?;
+    Ok(Json(user(&pool, &session).await?))
+}
+
+pub async fn logout(State(pool): State<PgPool>, headers: HeaderMap) -> ApiResult<StatusCode> {
+    let auth = authorization::parse(&headers)?;
+    let token = auth.token.ok_or(StatusCode::UNAUTHORIZED)?;
+    sessions::logout(&pool, &token, auth.device_id.as_deref())
+        .await
+        .map_err(session_status)?;
+    Ok(StatusCode::NO_CONTENT)
+}

@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 pub mod accounts;
 pub mod sessions;
+pub mod startup;
 
 /// Apply pending migrations and return the identity shared by every server restart.
 pub async fn initialize(pool: &PgPool) -> Result<Uuid, sqlx::Error> {

@@ -4,7 +4,7 @@
 
 A cleanroom Rust media server for movies and TV series, targeting Jellyfin clients.
 
-**In development.** Rust libraries inspect MP4 and MKV metadata and store accounts in PostgreSQL 19. The server and transcoder build independently. Playback is not available yet.
+**In development.** The server supports initial setup, local sign-in and device sessions. The Rust media library inspects MP4 and MKV metadata. Playback is not available yet.
 
 ## Build and test
 
@@ -14,5 +14,7 @@ Install Git and [rustup](https://rustup.rs/). The repository pins the Rust toolc
 cargo build --locked -p gms-server -p gms-transcoder
 cargo test --workspace --locked
 ```
+
+To [run locally](docs/development.md#run-the-server), set `DATABASE_URL` for an empty PostgreSQL 19 database and run `cargo run --locked -p gms-server`.
 
 [Development](docs/development.md) · [Jellyfin API checks](contracts/README.md) · [Media profiles](contracts/media/README.md) · [AGPL-3.0-or-later](LICENSE)

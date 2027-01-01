@@ -12,6 +12,32 @@ cargo build --locked -p gms-transcoder --bin gms-transcoder
 Cargo places the binaries in `target/debug/` by default. Both share interface
 types from `crates/gms-types`. Project checks live in `xtask`.
 
+## Run the server
+
+Set `DATABASE_URL` to a PostgreSQL 19 database owned by the application
+role. Use UTF-8. GMS applies pending migrations at startup. The database
+connection currently requires a local socket or a trusted private network.
+
+```sh
+cargo run --locked -p gms-server
+curl -fsS http://127.0.0.1:8096/System/Info/Public
+```
+
+The server listens on `127.0.0.1:8096` by default. Keep setup local. The
+first successful JSON POST to `/Startup/User` with `Name` and `Password`
+claims the administrator account. POST to `/Startup/Complete` to finish.
+The development server serves HTTP. The `GMS_LISTEN` override accepts an
+IP address and port. The remote access preference does not change the
+listener. A browser setup interface is still in development.
+
+Use the [MediaBrowser header](https://gist.github.com/nielsvanvelzen/ea047d9028f676185832e51ffaf12a6f)
+with a device ID. POST `Username` and `Pw` as JSON to
+`/Users/AuthenticateByName`. Use the returned `AccessToken` as the
+`Token` in the header to GET `/Users/Me` or POST `/Sessions/Logout`.
+Keep credentials and tokens out of logs. Each sign-in creates a separate
+session with a 30-day lifetime. The reported API version identifies the
+contract target. Full compatibility is still under test.
+
 ## Local and CI checks
 
 Git, rustup and a native linker are required. The binary inspection step uses
@@ -26,6 +52,13 @@ The check stops at the first failing step. It covers formatting, file headers,
 dependency policy, Clippy, tests, documentation and both release builds. The
 release check reads build-script link directives and direct runtime dependencies.
 Dynamically loaded plugins and shipped container contents need separate checks.
+
+On macOS, SQLx uses `whoami` to obtain the default PostgreSQL username.
+Its Apple bindings link SystemConfiguration and CoreFoundation. The Rust
+`libc` crate also links the system iconv library on this platform. The
+checker accepts these exact system paths for the server only. Inspect the
+dependency chain with `cargo tree -i objc2-system-configuration` and the
+release binary with `otool -L target/release/gms-server`.
 
 ## Focused checks
 
@@ -56,7 +89,7 @@ SQLx creates a separate database for each test. Never point this command at a
 production cluster.
 
 ```sh
-cargo test --locked -p gms-store -- --ignored
+cargo test --locked -p gms-store -p gms-server -- --ignored
 ```
 
 The regular workspace tests skip these cases. The PostgreSQL job in CI runs

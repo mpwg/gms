@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             other => return Err(format!("Missing binary inspector for {other}").into()),
         };
         let report = read(Command::new(tool).env("LC_ALL", "C").arg(flag).arg(path))?;
-        eprintln!("{name} system runtime: {:?}", native_links(&report)?);
+        eprintln!("{name} system runtime: {:?}", native_links(&name, &report)?);
     }
     Ok(())
 }
@@ -109,7 +109,7 @@ fn inspect_build(output: &str) -> Result<BTreeMap<String, String>, String> {
 
 // System runtimes used by Rust on the two build targets. Additional native
 // libraries need a separate review before they can enter a release.
-fn native_links(output: &str) -> Result<BTreeSet<String>, String> {
+fn native_links(binary: &str, output: &str) -> Result<BTreeSet<String>, String> {
     let mut links = BTreeSet::new();
     for line in output.lines() {
         let name = if let Some((_, rest)) = line.split_once("(NEEDED)") {
@@ -122,6 +122,15 @@ fn native_links(output: &str) -> Result<BTreeSet<String>, String> {
             continue;
         };
         match name {
+            // SQLx uses whoami for the default PostgreSQL user. On Apple
+            // platforms its bindings link both frameworks. libc links iconv.
+            "/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration"
+            | "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+            | "/usr/lib/libiconv.2.dylib"
+                if binary == "gms-server" && line.contains(" (compatibility version ") =>
+            {
+                links.insert(name.to_owned());
+            }
             "/usr/lib/libSystem.B.dylib"
             | "libc.so.6"
             | "libm.so.6"
@@ -173,14 +182,40 @@ mod tests {
     fn reads_linux_and_macos_runtime_links() {
         let elf = "Dynamic section at offset 0x3000 contains 23 entries:\n 0x0001 (NEEDED) Shared library: [libc.so.6]\n 0x001 (NEEDED) Shared library: [libgcc_s.so.1]";
         assert_eq!(
-            native_links(elf).unwrap(),
+            native_links("gms-server", elf).unwrap(),
             BTreeSet::from(["libc.so.6".into(), "libgcc_s.so.1".into()])
         );
         let mach = "target/debug/gms-server:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)";
         assert_eq!(
-            native_links(mach).unwrap(),
+            native_links("gms-transcoder", mach).unwrap(),
             BTreeSet::from(["/usr/lib/libSystem.B.dylib".into()])
         );
+    }
+
+    #[test]
+    fn postgres_macos_libraries_are_reviewed_for_the_server_only() {
+        let paths = [
+            "/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration",
+            "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+            "/usr/lib/libiconv.2.dylib",
+        ];
+        for path in paths {
+            let report = format!("\t{path} (compatibility version 1.0.0, current version 1.0.0)");
+            assert_eq!(
+                native_links("gms-server", &report).unwrap(),
+                BTreeSet::from([path.to_owned()])
+            );
+            assert!(native_links("gms-transcoder", &report).is_err());
+            assert!(
+                native_links(
+                    "gms-server",
+                    &report
+                        .replace("/usr/lib/", "/opt/")
+                        .replace("/System/", "/opt/")
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
@@ -191,7 +226,7 @@ mod tests {
             "0x0001 (NEEDED) Shared library: [libc.so.6]\n0x0001 (NEEDED) broken",
             "",
         ] {
-            assert!(native_links(report).is_err(), "{report}");
+            assert!(native_links("gms-server", report).is_err(), "{report}");
         }
     }
 }

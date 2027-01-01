@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Jellyfin-compatible HTTP endpoints backed by PostgreSQL.
+
+mod authorization;
+mod sessions;
+mod startup;
+
+use axum::{
+    Router,
+    http::StatusCode,
+    routing::{get, post},
+};
+use gms_store::accounts::AccountError;
+use sqlx::PgPool;
+
+type ApiResult<T> = Result<T, StatusCode>;
+
+pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
+    gms_store::initialize(&pool).await?;
+    Ok(Router::new()
+        .route("/System/Info/Public", get(startup::public))
+        .route("/Users/AuthenticateByName", post(sessions::authenticate))
+        .route("/Users/Me", get(sessions::profile))
+        .route("/Sessions/Logout", post(sessions::logout))
+        .route(
+            "/Startup/Configuration",
+            get(startup::configuration).post(startup::configure),
+        )
+        .route(
+            "/Startup/User",
+            get(startup::first_user).post(startup::setup),
+        )
+        .route("/Startup/FirstUser", get(startup::first_user))
+        .route("/Startup/RemoteAccess", post(startup::remote))
+        .route("/Startup/Complete", post(startup::complete))
+        .with_state(pool))
+}
+
+fn account_status(error: AccountError) -> StatusCode {
+    match error {
+        AccountError::AlreadyConfigured => StatusCode::UNAUTHORIZED,
+        AccountError::Forbidden => StatusCode::FORBIDDEN,
+        AccountError::Invalid | AccountError::Duplicate => StatusCode::BAD_REQUEST,
+        AccountError::NotFound => StatusCode::NOT_FOUND,
+        AccountError::Database(_) | AccountError::Credentials(_) => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}

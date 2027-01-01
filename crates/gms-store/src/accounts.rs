@@ -191,3 +191,14 @@ pub async fn set_role(
     tx.commit().await?;
     Ok(())
 }
+
+/// Explicit grants for the user's Jellyfin policy. Administrator access is
+/// represented separately by EnableAllFolders.
+pub async fn grants(pool: &PgPool, user: Uuid) -> Result<Vec<Uuid>, AccountError> {
+    Ok(sqlx::query_scalar(
+        "SELECT library_id FROM library_grants WHERE user_id=$1 ORDER BY library_id",
+    )
+    .bind(user)
+    .fetch_all(pool)
+    .await?)
+}
