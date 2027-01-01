@@ -339,6 +339,82 @@ async fn every_user_data_route_is_session_bound_and_checks_access_and_identifier
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
+async fn long_movie_counts_starts_separately_from_watched_status(pool: PgPool) {
+    let f = Fixture::new(&pool, "movies").await;
+    sqlx::query("UPDATE media_files SET duration_ns=3860000000000 WHERE id=$1")
+        .bind(f.file)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let data = format!("/UserItems/{}/UserData", f.item);
+    let played = format!("/UserPlayedItems/{}", f.item);
+    let favorite = format!("/UserFavoriteItems/{}", f.item);
+    for (count, watched) in [(1, false), (2, true)] {
+        let session = &f.a.session;
+        let play = gms_store::progress::reserve(&pool, session.user_id, session.id, f.item)
+            .await
+            .unwrap();
+        let mut event =
+            json!({"ItemId":f.item,"PlaySessionId":play,"MediaSourceId":f.file,"PositionTicks":0});
+        for path in [
+            "/Sessions/Playing",
+            "/Sessions/Playing",
+            "/Sessions/Playing/Progress",
+            "/Sessions/Playing/Stopped",
+            "/Sessions/Playing/Stopped",
+        ] {
+            if !path.ends_with("/Playing") {
+                event["PositionTicks"] = json!(19_300_000_000i64);
+            }
+            request(
+                &f.app,
+                Some(&f.a),
+                "POST",
+                path,
+                Some(event.clone()),
+                StatusCode::NO_CONTENT,
+            )
+            .await;
+            let state = f.call(&f.a, "GET", &data).await;
+            assert_eq!(state["PlayCount"], count, "{path}");
+            assert_eq!(state["Played"], watched);
+            assert!(
+                state["LastPlayedDate"]
+                    .as_str()
+                    .is_some_and(|date| date.ends_with('Z'))
+            );
+            if !path.ends_with("/Playing") {
+                assert_eq!(state["PlayedPercentage"].as_f64(), Some(50.0));
+                assert_eq!(state["PlaybackPositionTicks"], 19_300_000_000i64);
+            }
+        }
+        let list = f
+            .call(&f.a, "GET", "/UserItems/Resume?mediaTypes=Video")
+            .await;
+        let row = &list["Items"][0];
+        assert_eq!(row["RunTimeTicks"], 38_600_000_000i64);
+        assert_eq!(row["UserData"]["PlayCount"], count);
+        assert_eq!(row["UserData"]["Played"], watched);
+        assert_eq!(row["UserData"]["IsFavorite"], watched);
+        assert_eq!(row["UserData"]["PlayedPercentage"].as_f64(), Some(50.0));
+        if !watched {
+            f.call(&f.a, "POST", &favorite).await;
+            f.call(&f.a, "POST", &played).await;
+        }
+    }
+    let other = f.call(&f.b, "GET", &data).await;
+    assert_eq!(other["PlayCount"], 0);
+    assert!(other.get("LastPlayedDate").is_none());
+    let cleared = f.call(&f.a, "DELETE", &played).await;
+    assert_eq!(cleared["PlayCount"], 0);
+    assert_eq!(cleared["IsFavorite"], true);
+    assert_eq!(cleared["PlaybackPositionTicks"], 0);
+    assert!(cleared.get("LastPlayedDate").is_none());
+    assert!(cleared.get("PlayedPercentage").is_none());
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
 async fn replaying_the_short_movie_preserves_favorite_and_the_other_viewers_position(pool: PgPool) {
     let f = Fixture::new(&pool, "movies").await;
     // The reference clip runs for two seconds. Stop it halfway through.

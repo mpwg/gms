@@ -2,18 +2,13 @@
 
 //! Playback notifications and per-edition resume positions.
 
-use std::collections::HashMap;
-
 use axum::{
     Json, Router,
     extract::{FromRequestParts, Query, rejection::JsonRejection},
     http::{StatusCode, request::Parts},
     routing::{get, post},
 };
-use gms_store::{
-    browse,
-    progress::{self, Event, Playback},
-};
+use gms_store::progress::{self, Event, Playback};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -149,67 +144,42 @@ async fn ping(viewer: Viewer) -> ApiResult<StatusCode> {
 #[serde(rename_all = "PascalCase")]
 struct ResumePage {
     items: Vec<Value>,
-    total_record_count: usize,
+    total_record_count: i64,
     start_index: u32,
 }
 
 async fn resume(catalog: Catalog) -> ApiResult<Json<ResumePage>> {
-    let positions = progress::resume(&catalog.pool, catalog.actor)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let start_index = catalog.options.start_index;
-    if positions.is_empty() {
-        return Ok(Json(ResumePage {
-            items: Vec::new(),
-            total_record_count: 0,
-            start_index,
-        }));
-    }
-    let ids: Vec<_> = positions.iter().map(|position| position.item_id).collect();
-    let filter = browse::Filter {
-        ids: &ids,
+    let filter = gms_store::resume::Filter {
         parent_id: catalog.parent_id(),
         search_term: catalog.options.search_term.as_deref(),
-        recursive: true,
-        ..browse::Filter::default()
+        start_index,
+        limit: catalog.options.limit,
     };
-    // Load titles once, then retain confirmation order and one row per cut.
-    let entries: HashMap<_, _> = browse::items(&catalog.pool, catalog.actor, &filter)
+    let page = gms_store::resume::page(&catalog.pool, catalog.actor, &filter)
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let items = page
         .items
         .into_iter()
-        .map(|entry| (entry.id, entry))
-        .collect();
-    let matches: Vec<_> = positions
-        .into_iter()
-        .filter_map(|position| {
-            entries
-                .get(&position.item_id)
-                .map(|entry| (position, entry))
-        })
-        .collect();
-    let total_record_count = matches.len();
-    let items = matches
-        .into_iter()
-        .skip(start_index as usize)
-        .take(catalog.options.limit.unwrap_or(u32::MAX) as usize)
-        .map(|(position, entry)| {
-            let mut item = catalog.present(entry);
-            if catalog.include_user_data() {
-                item["UserData"] = json!({
-                    "Key":position.edition_id.simple().to_string(),
-                    "ItemId":position.item_id.simple().to_string(),
-                    "PlaybackPositionTicks":position.position_ticks,
-                });
+        .map(|row| {
+            let mut item = catalog.present(&row.entry);
+            if let Some(duration) = row.data.runtime_ticks {
+                item["RunTimeTicks"] = json!(duration);
             }
-            item["MediaSources"] = json!([{"Id":position.file_id.simple().to_string()}]);
+            item["Container"] = json!(row.container);
+            if catalog.include_user_data() {
+                let mut data = crate::user_data::dto(row.data);
+                data["Key"] = json!(row.edition_id.simple().to_string());
+                item["UserData"] = data;
+            }
+            item["MediaSources"] = json!([{"Id":row.file_id.simple().to_string()}]);
             item
         })
         .collect();
     Ok(Json(ResumePage {
         items,
-        total_record_count,
+        total_record_count: page.total,
         start_index,
     }))
 }

@@ -165,6 +165,36 @@ pub async fn report(pool: &PgPool, play: Playback, event: Event) -> sqlx::Result
     } else {
         ("active", StopAction::Resume)
     };
+    // Serialize the history change with manual resets before allocating
+    // a position. A reset that waits for this writer must also supersede
+    // its position. The whole update commits as one transaction.
+    if start {
+        // Only the reserved -> active transition reaches this point for a
+        // start. A duplicate notification cannot increment the counter.
+        sqlx::query(
+            "INSERT INTO user_item_data AS d(user_id,item_id,play_count,last_played_at)
+             VALUES ($1,$2,1,clock_timestamp())
+             ON CONFLICT (user_id,item_id) DO UPDATE SET
+               play_count = least(d.play_count,2147483646) + 1,
+               last_played_at = excluded.last_played_at",
+        )
+        .bind(play.actor)
+        .bind(play.item_id)
+        .execute(&mut *tx)
+        .await?;
+    } else if action == StopAction::Played {
+        sqlx::query(
+            "INSERT INTO user_item_data AS d(user_id,item_id,play_count,played,last_played_at)
+             VALUES ($1,$2,1,true,clock_timestamp())
+             ON CONFLICT (user_id,item_id) DO UPDATE SET played=true,
+               play_count = greatest(d.play_count,1),
+               last_played_at = coalesce(d.last_played_at,excluded.last_played_at)",
+        )
+        .bind(play.actor)
+        .bind(play.item_id)
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query(
         "UPDATE playback_sessions SET edition_id = $2, file_id = $3, state = $4,
             last_seen_at = clock_timestamp(), position_ticks = coalesce($5, position_ticks),
@@ -181,16 +211,6 @@ pub async fn report(pool: &PgPool, play: Playback, event: Event) -> sqlx::Result
     .bind(action != StopAction::Resume)
     .execute(&mut *tx)
     .await?;
-    if action == StopAction::Played {
-        sqlx::query(
-            "INSERT INTO user_item_data AS d(user_id, item_id, play_count) VALUES ($1, $2, 1)
-             ON CONFLICT (user_id, item_id) DO UPDATE SET play_count = d.play_count + 1",
-        )
-        .bind(play.actor)
-        .bind(play.item_id)
-        .execute(&mut *tx)
-        .await?;
-    }
     tx.commit().await?;
     Ok(true)
 }

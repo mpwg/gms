@@ -5,13 +5,15 @@
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct UserData {
     pub item_id: Uuid,
     pub is_favorite: bool,
     pub played: bool,
     pub play_count: i32,
     pub position_ticks: i64,
+    pub runtime_ticks: Option<i64>,
+    pub last_played_date: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -33,17 +35,20 @@ pub async fn for_items(pool: &PgPool, actor: Uuid, ids: &[Uuid]) -> sqlx::Result
 
 async fn read(db: &mut PgConnection, actor: Uuid, ids: &[Uuid]) -> sqlx::Result<Vec<UserData>> {
     sqlx::query_as(
-        "WITH latest AS (
-             SELECT DISTINCT ON (item_id) item_id, position_ticks
+        r#"WITH latest AS (
+             SELECT DISTINCT ON (item_id) item_id, position_ticks, file_id
              FROM gms_current_positions($1, $2) ORDER BY item_id, confirmation DESC
          )
          SELECT i.id AS item_id, coalesce(d.is_favorite, false) AS is_favorite,
-                coalesce(d.play_count, 0) AS play_count, coalesce(d.play_count, 0) > 0 AS played,
+                coalesce(d.play_count, 0) AS play_count, coalesce(d.played, false) AS played,
+                to_char(d.last_played_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_played_date,
+                f.duration_ns / 100 AS runtime_ticks,
                 coalesce(p.position_ticks, 0) AS position_ticks
          FROM gms_available_items($1) i
          LEFT JOIN user_item_data d ON d.user_id = $1 AND d.item_id = i.id
          LEFT JOIN latest p ON p.item_id = i.id
-         WHERE i.id = ANY($2)",
+         LEFT JOIN media_files f ON f.id=p.file_id
+         WHERE i.id = ANY($2)"#,
     )
     .bind(actor)
     .bind(ids)
@@ -60,14 +65,21 @@ pub async fn update(
     let mut tx = pool.begin().await?;
     // Both watched actions reset older resume points. Changing only a favorite
     // must not change a position or a play count.
+    // On conflict allocate the reset marker after acquiring the row. The
+    // insert candidate can predate a start that was in flight at that time.
     let saved = sqlx::query(
-        "INSERT INTO user_item_data AS d(user_id, item_id, is_favorite, play_count, reset_confirmation)
-         SELECT $1, i.id, coalesce($3, false), CASE WHEN $4 THEN 1 ELSE 0 END,
+        "INSERT INTO user_item_data AS d(user_id,item_id,is_favorite,played,play_count,last_played_at,reset_confirmation)
+         SELECT $1, i.id, coalesce($3, false), coalesce($4,false), CASE WHEN $4 THEN 1 ELSE 0 END,
+                CASE WHEN $4 THEN clock_timestamp() END,
                 CASE WHEN $4 IS NOT NULL THEN nextval('playback_confirmation') END
          FROM gms_available_items($1) i WHERE i.id = $2
          ON CONFLICT (user_id, item_id) DO UPDATE SET
            is_favorite = coalesce($3, d.is_favorite),
-           reset_confirmation = coalesce(excluded.reset_confirmation, d.reset_confirmation),
+           played = coalesce($4, d.played),
+           last_played_at = CASE WHEN $4 IS NULL THEN d.last_played_at
+                                 WHEN $4 THEN coalesce(d.last_played_at,excluded.last_played_at) END,
+           reset_confirmation = CASE WHEN $4 IS NULL THEN d.reset_confirmation
+                                     ELSE nextval('playback_confirmation') END,
            play_count = CASE WHEN $4 IS NULL THEN d.play_count
                              WHEN $4 THEN greatest(d.play_count, 1) ELSE 0 END",
     )

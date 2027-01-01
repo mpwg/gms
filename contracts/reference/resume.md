@@ -79,3 +79,29 @@ With `enableResumable=false` the list was empty. With only
 cargo test --locked -p xtask --test long_episode
 cargo test --locked -p gms-server --test playback -- --ignored episode_resume_
 ```
+
+## Playback history
+
+On Jellyfin 12.4.0, a new viewer of Interval reported the following
+sequence. Check `GET /UserItems/{itemId}/UserData` after each step.
+
+| Action | PlayCount | Played | Position | Favorite |
+| --- | ---: | --- | --- | --- |
+| Initial read | 0 | false | 0 | false |
+| Start | 1 | false | 0 | false |
+| Progress and stop at 50% | 1 | false | 32:10 | false |
+| Mark favorite and watched | 1 | true | 0 | true |
+| Start again | 2 | true | 0 | true |
+| Progress and stop at 50% | 2 | true | 32:10 | true |
+| Mark unwatched | 0 | false | 0 | true |
+
+`LastPlayedDate` appeared on start and disappeared on the final reset.
+`PlayedPercentage` was 50 at the midpoint and absent at zero. The
+[HTTP tests](../../apps/gms-server/tests/user_data.rs) also repeat start
+notifications to ensure that a single playback only counts once.
+
+When upgrading an old GMS database, the exact start times of past
+playbacks are unavailable. The migration uses the last recorded activity
+after a manual reset and leaves dates unknown for marks without activity.
+It uses the recorded file duration to distinguish early stops from
+completed views. An already deleted session cannot be reconstructed.

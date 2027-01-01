@@ -7,6 +7,8 @@ use gms_store::{
     user_data::{Update, UserData, favorites, for_items, get, update},
 };
 use sqlx::{PgConnection, PgPool};
+use std::time::Duration;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 const SECOND: i64 = 10_000_000;
@@ -97,6 +99,178 @@ fn watched(value: bool) -> Update {
 
 #[sqlx::test]
 #[ignore = "requires a disposable PostgreSQL cluster"]
+async fn reset_during_start_keeps_position_and_history_in_the_same_order(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    reset_race(
+        pool,
+        "CREATE TRIGGER pause_start AFTER UPDATE ON playback_sessions
+                      FOR EACH ROW EXECUTE FUNCTION pause_start()",
+    )
+    .await
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn reset_during_start_rechecks_order_after_waiting_for_the_history_row(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    reset_race(
+        pool,
+        "CREATE TRIGGER pause_start AFTER INSERT ON user_item_data
+                      FOR EACH ROW EXECUTE FUNCTION pause_start()",
+    )
+    .await
+}
+
+async fn reset_race(pool: PgPool, trigger: &'static str) -> sqlx::Result<()> {
+    let (a, _) = viewers(&pool, "movies").await?;
+    // Pause after the start has assigned its position or play count.
+    // A concurrent reset must always clear both.
+    sqlx::query(
+        "CREATE FUNCTION pause_start() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_advisory_xact_lock(45); RETURN NEW; END $$;",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(trigger).execute(&pool).await?;
+    let mut pause = pool.begin().await?;
+    let guard: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(45)")
+        .fetch_one(&mut *pause)
+        .await?;
+    let db = pool.clone();
+    let start =
+        tokio::spawn(
+            async move { progress::report(&db, a, Event::Start(Some(600 * SECOND))).await },
+        );
+    let waiting = async |blocker: i32| {
+        loop {
+            let blocked: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+                 AND $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(blocker)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+            if let Some(pid) = blocked {
+                return pid;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let bound = Duration::from_secs(5);
+    let writer = timeout(bound, waiting(guard))
+        .await
+        .expect("start never reached the position update");
+    let db = pool.clone();
+    let mut reset =
+        tokio::spawn(async move { update(&db, a.actor, a.item_id, watched(false)).await });
+    let done = tokio::select! {
+        result = &mut reset => Some(result),
+        result = timeout(bound, waiting(writer)) => {
+            result.expect("reset neither finished nor waited for the pending start");
+            None
+        },
+    };
+    pause.commit().await?;
+    assert!(start.await.unwrap()?);
+    let result = match done {
+        Some(result) => result,
+        None => reset.await,
+    }
+    .unwrap()?
+    .unwrap();
+    let current = get(&pool, a.actor, a.item_id).await?.unwrap();
+    assert_eq!((current.play_count, current.position_ticks), (0, 0));
+    assert_eq!(current, result);
+    assert!(current.last_played_date.is_none());
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn history_upgrade_recovers_partial_plays_but_respects_manual_resets(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let migrations = sqlx::migrate!();
+    migrations.run_to(16, &pool).await?;
+    let (a, b) = viewers(&pool, "movies").await?;
+    let library = sqlx::query_scalar("SELECT library_id FROM items WHERE id=$1")
+        .bind(a.item_id)
+        .fetch_one(&pool)
+        .await?;
+    let mut db = pool.acquire().await?;
+    let c = viewer(&mut db, library, a.item_id, a.file_id, 3).await?;
+    let d = viewer(&mut db, library, a.item_id, a.file_id, 4).await?;
+    let e = viewer(&mut db, library, a.item_id, a.file_id, 5).await?;
+    let f = viewer(&mut db, library, a.item_id, a.file_id, 6).await?;
+    let g = viewer(&mut db, library, a.item_id, a.file_id, 7).await?;
+    drop(db);
+    sqlx::query(
+        "INSERT INTO user_item_data(user_id,item_id,play_count,reset_confirmation)
+        VALUES ($1,$3,1,nextval('playback_confirmation')), ($2,$3,5,NULL)",
+    )
+    .bind(e.actor)
+    .bind(f.actor)
+    .bind(a.item_id)
+    .execute(&pool)
+    .await?;
+    for viewer in [a, b, e, f, g] {
+        sqlx::query("INSERT INTO playback_sessions(user_id,session_id,item_id,edition_id,file_id,state,position_ticks,confirmation)
+            SELECT $1,$2,$3,edition_id,$4,'stopped',19300000000,nextval('playback_confirmation') FROM edition_files WHERE file_id=$4")
+          .bind(viewer.actor).bind(viewer.session_id).bind(viewer.item_id).bind(viewer.file_id).execute(&pool).await?;
+    }
+    sqlx::query("UPDATE playback_sessions SET reset_resume=true, position_ticks=38000000000 WHERE user_id=$1")
+        .bind(g.actor).execute(&pool).await?;
+    sqlx::query("INSERT INTO user_item_data(user_id,item_id,play_count) VALUES ($1,$2,1)")
+        .bind(g.actor)
+        .bind(g.item_id)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO user_item_data(user_id,item_id,is_favorite,reset_confirmation)
+        VALUES ($1,$2,true,nextval('playback_confirmation'))",
+    )
+    .bind(b.actor)
+    .bind(b.item_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query("INSERT INTO user_item_data(user_id,item_id,play_count) VALUES ($1,$2,5)")
+        .bind(c.actor)
+        .bind(c.item_id)
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO playback_sessions(user_id,session_id,item_id) VALUES ($1,$2,$3)")
+        .bind(d.actor)
+        .bind(d.session_id)
+        .bind(d.item_id)
+        .execute(&pool)
+        .await?;
+    migrations.run(&pool).await?;
+    let recovered = get(&pool, a.actor, a.item_id).await?.unwrap();
+    assert_eq!(
+        (recovered.play_count, recovered.position_ticks),
+        (1, 19_300_000_000)
+    );
+    assert!(!recovered.played && recovered.last_played_date.is_some());
+    let reset = get(&pool, b.actor, b.item_id).await?.unwrap();
+    assert_eq!((reset.play_count, reset.position_ticks), (0, 0));
+    assert!(!reset.played && reset.is_favorite && reset.last_played_date.is_none());
+    let watched = get(&pool, c.actor, c.item_id).await?.unwrap();
+    assert_eq!(watched.play_count, 5);
+    assert!(watched.played && watched.last_played_date.is_none());
+    assert_eq!(get(&pool, d.actor, d.item_id).await?.unwrap().play_count, 0);
+    for (viewer, expected) in [(g, 1), (e, 2), (f, 6)] {
+        let replay = get(&pool, viewer.actor, viewer.item_id).await?.unwrap();
+        assert_eq!(replay.play_count, expected);
+        assert!(replay.played && replay.last_played_date.is_some());
+    }
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
 async fn repeated_favorite_is_persistent_unique_and_private(pool: PgPool) -> sqlx::Result<()> {
     let (a, b) = viewers(&pool, "movies").await?;
     for _ in 0..2 {
@@ -169,18 +343,17 @@ async fn unwatch_only_changes_the_current_viewers_episode(pool: PgPool) -> sqlx:
             played: false,
             play_count: 0,
             position_ticks: 0,
+            last_played_date: None,
+            runtime_ticks: None,
         })
     );
-    assert_eq!(
-        for_items(&pool, b.actor, &[b.item_id]).await?,
-        [UserData {
-            item_id: b.item_id,
-            is_favorite: false,
-            played: true,
-            play_count: 1,
-            position_ticks: 0,
-        }]
-    );
+    let others = for_items(&pool, b.actor, &[b.item_id]).await?;
+    assert_eq!(others.len(), 1);
+    let other = &others[0];
+    assert_eq!(other.item_id, b.item_id);
+    assert!(other.played && !other.is_favorite);
+    assert_eq!((other.play_count, other.position_ticks), (1, 0));
+    assert!(other.last_played_date.is_some());
     Ok(())
 }
 
@@ -219,14 +392,11 @@ async fn short_replay_counts_once_and_preserves_favorite_and_other_account(
     ] {
         assert!(progress::report(&pool, a, event).await?);
     }
-    let replayed = UserData {
-        item_id: a.item_id,
-        is_favorite: true,
-        played: true,
-        play_count: 2,
-        position_ticks: 0,
-    };
-    assert_eq!(get(&pool, a.actor, a.item_id).await?, Some(replayed));
+    let replayed = get(&pool, a.actor, a.item_id).await?.unwrap();
+    assert_eq!(replayed.item_id, a.item_id);
+    assert!(replayed.is_favorite && replayed.played);
+    assert_eq!((replayed.play_count, replayed.position_ticks), (2, 0));
+    assert!(replayed.last_played_date.is_some());
     assert!(progress::resume(&pool, a.actor).await?.is_empty());
     assert_eq!(
         get(&pool, b.actor, b.item_id)
@@ -235,9 +405,15 @@ async fn short_replay_counts_once_and_preserves_favorite_and_other_account(
             .position_ticks,
         SECOND / 2
     );
+    let repeated = update(&pool, a.actor, a.item_id, watched(true))
+        .await?
+        .unwrap();
     assert_eq!(
-        update(&pool, a.actor, a.item_id, watched(true)).await?,
-        Some(replayed)
+        repeated,
+        UserData {
+            runtime_ticks: None,
+            ..replayed
+        }
     );
     assert!(progress::report(&pool, b, Event::Stop(Some(SECOND))).await?);
     assert_eq!(get(&pool, b.actor, b.item_id).await?.unwrap().play_count, 1);

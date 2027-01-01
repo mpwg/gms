@@ -11,6 +11,7 @@ pub mod next_up;
 pub mod policy;
 pub mod posters;
 pub mod progress;
+pub mod resume;
 pub mod scan;
 pub mod sessions;
 pub mod sources;

@@ -29,10 +29,10 @@ pub async fn episodes(pool: &PgPool, actor: Uuid, filter: &Filter) -> sqlx::Resu
              ORDER BY item_id, confirmation DESC
          ), episodes AS (
              SELECT e.*,
-                    coalesce(d.play_count,0) > 0 AS played,
+                    coalesce(d.played,false) AS played,
                     coalesce(p.position_ticks,0) > 0 AS resumable, p.confirmation,
                     max(greatest(d.reset_confirmation, p.confirmation)) OVER show AS activity,
-                    bool_or(coalesce(d.play_count,0) > 0 OR coalesce(p.position_ticks,0) > 0)
+                    bool_or(coalesce(d.played,false) OR coalesce(p.position_ticks,0) > 0)
                         OVER show AS started
              FROM gms_catalog_entries($1) e
              LEFT JOIN user_item_data d ON d.item_id = e.id AND d.user_id = $1

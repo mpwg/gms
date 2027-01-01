@@ -75,14 +75,24 @@ impl FromRequestParts<PgPool> for Target {
 
 pub(crate) fn dto(data: UserData) -> Value {
     let id = data.item_id.simple().to_string();
-    json!({
+    let mut result = json!({
         "Key": id,
         "ItemId": id,
         "PlaybackPositionTicks": data.position_ticks,
         "PlayCount": data.play_count,
         "IsFavorite": data.is_favorite,
         "Played": data.played,
-    })
+    });
+    if let Some(date) = data.last_played_date {
+        result["LastPlayedDate"] = json!(date);
+    }
+    if let Some(runtime) = data.runtime_ticks.filter(|&value| value > 0)
+        && data.position_ticks > 0
+    {
+        let percent = 100.0 * data.position_ticks as f64 / runtime as f64;
+        result["PlayedPercentage"] = json!(percent.min(100.0));
+    }
+    result
 }
 
 fn response(result: sqlx::Result<Option<UserData>>) -> ApiResult<Json<Value>> {
