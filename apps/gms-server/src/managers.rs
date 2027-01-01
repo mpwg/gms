@@ -4,7 +4,7 @@
 //! never supply paths, URLs or permissions to the scan.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -18,7 +18,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use gms_store::{
     api_keys::{self, MasterKey},
@@ -32,7 +32,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{ApiResult, authorization, manager_client};
+use crate::{ApiResult, admin, authorization, manager_client, sessions};
 
 const INVALID: &str = "GMS_MANAGERS_FILE contains an invalid mapping or unreadable service key";
 const REFRESH: Duration = Duration::from_secs(15 * 60);
@@ -43,6 +43,8 @@ struct Settings {
     instance: Uuid,
     operator: Uuid,
     key_id: i64,
+    #[serde(default)]
+    subtitle_key_ids: Vec<i64>,
     origin: String,
     api_key_file: PathBuf,
 }
@@ -55,6 +57,7 @@ struct Job {
 struct Channel {
     instance: Uuid,
     operator: Uuid,
+    subtitle_keys: HashSet<i64>,
     sender: mpsc::Sender<()>,
 }
 
@@ -83,14 +86,20 @@ impl Managers {
         let settings: Vec<Settings> =
             serde_json::from_str(&bounded(path, 1 << 20)?).map_err(|_| INVALID)?;
         let mut instances = HashSet::new();
+        let service_keys: HashSet<_> = settings.iter().map(|s| s.key_id).collect();
         let mut jobs = HashMap::new();
         for entry in settings {
+            let mut subtitles = HashSet::new();
             if entry.operator.is_nil()
                 || entry.instance.is_nil()
                 || entry.key_id <= 0
                 || !entry.api_key_file.is_absolute()
                 || !instances.insert(entry.instance)
                 || jobs.contains_key(&entry.key_id)
+                || entry
+                    .subtitle_key_ids
+                    .iter()
+                    .any(|id| *id <= 0 || service_keys.contains(id) || !subtitles.insert(*id))
             {
                 return Err(INVALID);
             }
@@ -113,6 +122,7 @@ impl Managers {
                 Channel {
                     operator: job.settings.operator,
                     instance: job.settings.instance,
+                    subtitle_keys: job.settings.subtitle_key_ids.iter().copied().collect(),
                     sender,
                 },
             );
@@ -123,6 +133,12 @@ impl Managers {
 
     fn channel(&self, id: i64) -> ApiResult<&Channel> {
         self.0.get(&id).ok_or(StatusCode::FORBIDDEN)
+    }
+
+    fn subtitle_channels(&self, id: i64) -> impl Iterator<Item = &Channel> {
+        self.0
+            .values()
+            .filter(move |ch| ch.subtitle_keys.contains(&id))
     }
 }
 
@@ -168,12 +184,57 @@ impl Job {
 
 pub(super) fn routes() -> Router<PgPool> {
     Router::new()
+        .route(
+            "/Library/VirtualFolders",
+            get(folders).layer(axum::middleware::map_response(admin::no_store)),
+        )
         .route("/Library/Media/Updated", post(update))
         .route("/Library/Refresh", post(refresh))
 }
 
 type Master = Option<Extension<Arc<MasterKey>>>;
 type Registry = Option<Extension<Managers>>;
+
+async fn folders(
+    State(pool): State<PgPool>,
+    master: Master,
+    registry: Registry,
+    headers: HeaderMap,
+) -> ApiResult<Json<Vec<Value>>> {
+    let mut allowed = BTreeMap::new();
+    if let Some(id) = key_id(&pool, master.as_ref().map(|m| m.0.as_ref()), &headers).await? {
+        let registry = registry.ok_or(StatusCode::FORBIDDEN)?;
+        for channel in registry.subtitle_channels(id) {
+            let scope = managed_lookup::scope(&pool, channel.operator, channel.instance)
+                .await
+                .map_err(lookup_error)?;
+            let kind = match scope.service {
+                managed::Service::Radarr => "movies",
+                managed::Service::Sonarr => "tvshows",
+            };
+            allowed.insert(scope.library, (scope.name, kind));
+        }
+        if allowed.is_empty() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    } else {
+        let session = sessions::current(&pool, &headers).await?;
+        let libraries = gms_store::browse::libraries(&pool, session.user_id)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        for library in libraries {
+            let kind = match library.kind.as_str() {
+                "movies" => "movies",
+                "shows" => "tvshows",
+                _ => continue,
+            };
+            allowed.insert(library.id, (library.name, kind));
+        }
+    }
+    Ok(Json(allowed.into_iter().map(|(id,(name,kind))| {
+        json!({"Name":name,"ItemId":id.simple().to_string(),"CollectionType":kind,"Locations":[]})
+    }).collect()))
+}
 
 async fn key_id(
     pool: &PgPool,

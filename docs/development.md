@@ -116,6 +116,19 @@ The GMS key grants access to the configured instance's title lookup and
 refresh routes. Revoking it disables new inbound requests. To stop
 periodic reads as well, remove the entry and restart GMS.
 
+### Bazarr discovery
+
+Create a separate GMS key for Bazarr. Add its numeric ID to
+`"subtitleKeyIds": [7]` in each manager entry whose library Bazarr
+should see, then restart GMS. Use the actual token in Bazarr's built-in
+Jellyfin connection. Do not reuse a Sonarr or Radarr key. Omitting
+`subtitleKeyIds` grants no subtitle client access to that instance.
+
+The connection test uses `GET /System/Info`. Library selection uses
+`GET /Library/VirtualFolders` and returns only the assigned movie and
+series libraries, without local paths. Revoking the token takes effect
+on the next request.
+
 ## Account activation
 
 Use an administrator's MediaBrowser header for the following POST requests.

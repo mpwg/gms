@@ -9,7 +9,7 @@ use std::fs;
 use gms_store::{
     catalog::{self, ExternalId, ItemKind},
     managed::{self, Error, Service},
-    managed_lookup::{Hit, lookup, scope},
+    managed_lookup::{Episode, Hit, episodes, lookup, scope},
     scan::scan_root,
 };
 use sqlx::PgPool;
@@ -162,6 +162,206 @@ async fn scope_excludes_other_roots_in_the_same_library(pool: PgPool) {
     let active = scope(&pool, lib.actor, lib.instance).await.unwrap();
     assert_eq!(active.service, Service::Radarr);
     assert_eq!(active.roots, roots);
+    assert_eq!(active.library, lib.library);
+    assert_eq!(active.name, "Test");
+    sqlx::query("UPDATE libraries SET name='Cinema' WHERE id=$1")
+        .bind(lib.library)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        scope(&pool, lib.actor, lib.instance).await.unwrap().name,
+        "Cinema"
+    );
+}
+
+// #53. Synthetic Sonarr 4.0.20.3014 v3 records. Bazarr can look up an
+// episode by its series and slot even when it shares a file with another.
+// https://wiki.bazarr.media/Additional-Configuration/Jellyfin/
+const SHOWS: &[u8] = br#"[
+    {"id":7,"title":"Wave","path":"/media/Blue","tvdbId":999},
+    {"id":8,"title":"Sand","path":"/media/Amber"}
+]"#;
+const EPISODES: &[u8] = br#"[
+    {"id":21,"seriesId":7,"seasonNumber":1,"episodeNumber":3,"title":"Three","episodeFileId":81},
+    {"id":22,"seriesId":7,"seasonNumber":0,"episodeNumber":2,"title":"Extra","episodeFileId":81,"tvdbId":301},
+    {"id":23,"seriesId":8,"seasonNumber":1,"episodeNumber":3,"title":"Other","episodeFileId":82}
+]"#;
+const EPISODE_FILES: &[u8] = br#"[
+    {"id":81,"seriesId":7,"relativePath":"Clip.mkv"},
+    {"id":82,"seriesId":8,"relativePath":"Clip.mkv"}
+]"#;
+
+async fn wave(pool: &PgPool, lib: &Library, instance: Uuid) -> Uuid {
+    let report = managed::sonarr(pool, lib.actor, instance, SHOWS, EPISODES, EPISODE_FILES)
+        .await
+        .unwrap();
+    assert_eq!(report.linked, 3);
+    lookup(pool, lib.actor, instance, ItemKind::Series, &[])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.provider == Some(999))
+        .unwrap()
+        .id
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn episode_lookup_preserves_slots_and_scopes_the_remote_path_to_one_instance(pool: PgPool) {
+    let lib = setup(&pool, Service::Sonarr).await;
+    let show = wave(&pool, &lib, lib.instance).await;
+    let other = managed::register(&pool, lib.actor, lib.library, Service::Sonarr)
+        .await
+        .unwrap();
+    managed::map_root(&pool, lib.actor, other, "/media", lib.root)
+        .await
+        .unwrap();
+    let another_show = wave(&pool, &lib, other).await;
+    let episode = async |value: &str| {
+        catalog::find_item(
+            &mut pool.acquire().await.unwrap(),
+            lib.library,
+            ExternalId {
+                source: "sonarr",
+                instance: &lib.instance.simple().to_string(),
+                kind: ItemKind::Episode,
+                value,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let first = Episode {
+        id: episode("22").await,
+        season: 0,
+        number: 2,
+        name: "Extra".into(),
+        path: "/media/Blue/Clip.mkv".into(),
+        tvdb: Some(301),
+    };
+    let next = Episode {
+        id: episode("21").await,
+        season: 1,
+        number: 3,
+        name: "Three".into(),
+        path: "/media/Blue/Clip.mkv".into(),
+        tvdb: None,
+    };
+    let find = async |instance, series| episodes(&pool, lib.actor, instance, series).await.unwrap();
+    assert_eq!(find(lib.instance, show).await, [first, next]);
+    assert!(find(lib.instance, another_show).await.is_empty());
+    assert!(find(other, show).await.is_empty());
+    assert!(find(other, Uuid::nil()).await.is_empty());
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn episode_lookup_never_guesses_an_ambiguous_or_unrelated_tvdb_id(pool: PgPool) {
+    let lib = setup(&pool, Service::Sonarr).await;
+    let show = wave(&pool, &lib, lib.instance).await;
+    let read = async || {
+        episodes(&pool, lib.actor, lib.instance, show)
+            .await
+            .unwrap()
+    };
+    let initial = read().await;
+    assert_eq!(initial.len(), 2);
+    let instance = format!("sonarr:{}", lib.instance.simple());
+    let mut db = pool.acquire().await.unwrap();
+    for (item, namespace, value) in [
+        (initial[0].id, "other", "500"),
+        (initial[1].id, "other", "501"),
+        (initial[1].id, instance.as_str(), "2147483648"),
+    ] {
+        catalog::save_external_id(
+            &mut db,
+            item,
+            ExternalId {
+                source: "tvdb",
+                instance: namespace,
+                kind: ItemKind::Episode,
+                value,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(read().await, initial);
+    catalog::save_external_id(
+        &mut db,
+        initial[0].id,
+        ExternalId {
+            source: "tvdb",
+            instance: &instance,
+            kind: ItemKind::Episode,
+            value: "302",
+        },
+    )
+    .await
+    .unwrap();
+    let mut expected = initial;
+    expected[0].tvdb = None;
+    assert_eq!(read().await, expected);
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn episode_lookup_checks_the_managed_link_even_when_a_manual_cut_is_playable(pool: PgPool) {
+    let lib = setup(&pool, Service::Sonarr).await;
+    let show = wave(&pool, &lib, lib.instance).await;
+    let read = async || {
+        episodes(&pool, lib.actor, lib.instance, show)
+            .await
+            .unwrap()
+    };
+    let initial = read().await;
+    assert_eq!(initial.len(), 2);
+    let mut db = pool.acquire().await.unwrap();
+    let item = initial[0].id;
+    let file = catalog::choices(&mut db, lib.library, item).await.unwrap()[0].file_id;
+    let manual = catalog::edition(&mut db, item, "Other").await.unwrap();
+    catalog::link_file(&mut db, manual, file).await.unwrap();
+    sqlx::query(
+        "UPDATE edition_files SET retired=true WHERE edition_id IN (
+        SELECT edition_id FROM managed_sources WHERE item_id=$1)",
+    )
+    .bind(item)
+    .execute(&mut *db)
+    .await
+    .unwrap();
+    assert!(
+        gms_store::browse::detail(&pool, lib.actor, item)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(read().await, initial[1..]);
+    sqlx::query("UPDATE media_files SET needs_review=true WHERE id=$1")
+        .bind(file)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    assert!(read().await.is_empty());
+    sqlx::query("UPDATE media_files SET needs_review=false WHERE id=$1")
+        .bind(file)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    drop(db);
+
+    // A changed title directory may share a prefix with an old file.
+    let moved = br#"[{"id":7,"title":"Wave","path":"/media/Blu","tvdbId":999}]"#;
+    managed::sonarr(&pool, lib.actor, lib.instance, moved, b"[]", b"[]")
+        .await
+        .unwrap();
+    assert!(read().await.is_empty());
+    wave(&pool, &lib, lib.instance).await;
+    assert_eq!(read().await, initial);
+    fs::remove_file(lib.dir.path().join("Blue/Clip.mkv")).unwrap();
+    scan_root(&pool, lib.actor, lib.root).await.unwrap();
+    assert!(read().await.is_empty());
 }
 
 #[sqlx::test]
@@ -261,10 +461,16 @@ async fn sonarr_returns_one_series_with_the_tvdb_id_for_two_shared_episodes(pool
 
 #[sqlx::test]
 #[ignore = "requires a disposable PostgreSQL cluster"]
-async fn both_queries_require_a_live_admin_and_a_matching_instance(pool: PgPool) {
+async fn queries_require_a_live_admin_and_a_matching_instance(pool: PgPool) {
     let lib = setup(&pool, Service::Radarr).await;
     let wrong = Uuid::new_v4();
     assert_eq!(scope(&pool, lib.actor, wrong).await, Err(Error::Invalid));
+    for instance in [lib.instance, wrong] {
+        assert_eq!(
+            episodes(&pool, lib.actor, instance, wrong).await,
+            Err(Error::Invalid)
+        );
+    }
     assert_eq!(
         lookup(&pool, lib.actor, wrong, ItemKind::Movie, &[]).await,
         Err(Error::Invalid)
@@ -285,6 +491,10 @@ async fn both_queries_require_a_live_admin_and_a_matching_instance(pool: PgPool)
             .unwrap();
         assert_eq!(
             scope(&pool, lib.actor, lib.instance).await,
+            Err(Error::Forbidden)
+        );
+        assert_eq!(
+            episodes(&pool, lib.actor, lib.instance, wrong).await,
             Err(Error::Forbidden)
         );
         assert_eq!(

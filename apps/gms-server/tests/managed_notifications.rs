@@ -277,3 +277,94 @@ async fn built_in_updates_pull_authoritative_data_only_for_the_bound_key(pool: P
     assert_eq!(call(&router, token, QUERY, None).await.0, 401);
     remote.abort();
 }
+
+// Bazarr 1.6.3 calls GET /Library/VirtualFolders after GET /System/Info.
+// One separate subtitle credential can cover both services.
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn subtitle_client_sees_only_configured_movie_and_show_libraries(pool: PgPool) {
+    use gms_store::accounts;
+    let app = gms_server::router(pool.clone()).await.unwrap();
+    let actor = accounts::setup_admin(&pool, "Operator", "fixture".into())
+        .await
+        .unwrap();
+    let master = Arc::new(MasterKey::new([93; 32]));
+    for label in ["Movies", "Shows", "Subtitles", "Unused"] {
+        api_keys::create(&pool, actor, &master, label)
+            .await
+            .unwrap();
+    }
+    let keys = api_keys::list(&pool, actor, &master).await.unwrap();
+    let token = &keys[2].token;
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("remote.key");
+    fs::write(&key, "test-service").unwrap();
+    let mut rows = Vec::new();
+    let mut ids = Vec::new();
+    for (name, kind, service) in [
+        ("Movies", "movies", Service::Radarr),
+        ("Series", "shows", Service::Sonarr),
+        ("Other", "movies", Service::Radarr),
+    ] {
+        let library =
+            sqlx::query_scalar("INSERT INTO libraries(name,kind) VALUES ($1,$2) RETURNING id")
+                .bind(name)
+                .bind(kind)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let instance = managed::register(&pool, actor, library, service)
+            .await
+            .unwrap();
+        if name != "Other" {
+            rows.push(
+                json!({"instance":instance,"operator":actor,"keyId":keys[rows.len()].id,
+                "origin":"http://127.0.0.1:1","apiKeyFile":key,"subtitleKeyIds":[keys[2].id]}),
+            );
+            ids.push(library);
+        }
+    }
+    let config = dir.path().join("managers.json");
+    fs::write(&config, json!(rows).to_string()).unwrap();
+    let managers = Managers::start(&pool, &config).expect("a shared subtitle key");
+    let app = app
+        .layer(Extension(master.clone()))
+        .layer(Extension(managers));
+    const FOLDERS: &str = "/Library/VirtualFolders";
+    for (credential, expected) in [
+        ("", 401),
+        ("invalid", 401),
+        (&keys[0].token, 403),
+        (&keys[3].token, 403),
+    ] {
+        let (code, body) = call(&app, credential, FOLDERS, None).await;
+        assert_eq!(code, expected);
+        assert!(body.is_empty());
+    }
+    let (status, body) = call(&app, token, FOLDERS, None).await;
+    assert_eq!(status, 200);
+    let list: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(list.len(), 2);
+    for (index, (name, ty)) in [("Movies", "movies"), ("Series", "tvshows")]
+        .into_iter()
+        .enumerate()
+    {
+        let folder = list.iter().find(|f| f["Name"] == name).unwrap();
+        assert_eq!(folder["ItemId"], ids[index].simple().to_string());
+        assert_eq!(folder["CollectionType"], ty);
+        assert_eq!(folder["Locations"], json!([]));
+    }
+    assert_eq!(call(&app, token, "/Users/Me", None).await.0, 401);
+    api_keys::revoke(&pool, actor, token).await.unwrap();
+    assert_eq!(call(&app, token, FOLDERS, None).await.0, 401);
+    for invalid in [
+        json!([0]),
+        json!([keys[1].id]),
+        json!([keys[2].id, keys[2].id]),
+    ] {
+        let mut bad = rows.clone();
+        bad[0]["subtitleKeyIds"] = invalid;
+        fs::write(&config, json!(bad).to_string()).unwrap();
+        assert!(Managers::start(&pool, &config).is_err());
+    }
+}

@@ -26,8 +26,69 @@ pub struct Hit {
 pub struct Scope {
     instance: Uuid,
     revision: i64,
+    pub library: Uuid,
+    pub name: String,
     pub service: Service,
     pub roots: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct Episode {
+    pub id: Uuid,
+    pub season: i32,
+    pub number: i32,
+    pub name: String,
+    /// Full file path in this Sonarr instance's namespace.
+    pub path: String,
+    /// A unique, positive episode ID supplied by this instance.
+    pub tvdb: Option<i32>,
+}
+
+/// Return the current managed episodes of one series in playback order.
+/// A shared file can belong to several episodes, each with its own ID.
+pub async fn episodes(
+    pool: &PgPool,
+    actor: Uuid,
+    instance: Uuid,
+    series: Uuid,
+) -> Result<Vec<Episode>, Error> {
+    let mut tx = admin_transaction(pool, actor).await?;
+    if configured(&mut tx, instance).await?.service != Service::Sonarr {
+        return Err(Error::Invalid);
+    }
+
+    // A playable manual cut cannot stand in for the manager's exact
+    // edition/file link. Never choose between conflicting provider IDs.
+    let episodes = sqlx::query_as(
+        "SELECT e.id,s.index_number AS season,e.index_number AS number,e.name,
+                r.remote || '/' || f.relative_path AS path,
+                CASE WHEN x.value ~ '^[1-9][0-9]{0,9}$' AND pg_input_is_valid(x.value,'integer')
+                     THEN x.value::integer END AS tvdb
+         FROM managed_titles t
+         JOIN gms_readable_libraries($1) l ON l.id=t.library_id
+         JOIN items s ON s.parent_id=t.item_id AND s.kind='season'
+         JOIN items e ON e.parent_id=s.id AND e.kind='episode'
+         JOIN managed_sources m ON m.instance_id=t.instance_id AND m.item_id=e.id
+         JOIN gms_active_files a ON a.edition_id=m.edition_id AND a.file_id=m.file_id
+         JOIN media_files f ON f.id=a.file_id AND f.available AND NOT f.needs_review
+         JOIN managed_roots r ON r.instance_id=m.instance_id AND r.root_id=f.root_id
+         LEFT JOIN LATERAL (
+             SELECT min(external_id) AS value FROM external_ids
+             WHERE item_id=e.id AND source='tvdb' AND instance=$4 AND kind='episode'
+             HAVING count(*)=1
+         ) x ON true
+         WHERE t.instance_id=$2 AND t.item_id=$3 AND t.kind='series'
+           AND starts_with(r.remote || '/' || f.relative_path, t.path || '/')
+         ORDER BY s.index_number,e.index_number,e.id",
+    )
+    .bind(actor)
+    .bind(instance)
+    .bind(series)
+    .bind(format!("sonarr:{}", instance.simple()))
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(episodes)
 }
 
 pub(crate) async fn save(
@@ -110,9 +171,9 @@ pub async fn lookup(
 
 pub(crate) async fn configured(db: &mut PgConnection, instance: Uuid) -> Result<Scope, Error> {
     sqlx::query_as(
-        "SELECT id AS instance, revision, service, ARRAY(SELECT root_id FROM managed_roots
-                               WHERE instance_id=m.id ORDER BY root_id) AS roots
-         FROM managed_instances m WHERE m.id=$1",
+        "SELECT m.id AS instance,m.revision,m.service,m.library_id AS library,l.name,
+                ARRAY(SELECT root_id FROM managed_roots WHERE instance_id=m.id ORDER BY root_id) AS roots
+         FROM managed_instances m JOIN libraries l ON l.id=m.library_id WHERE m.id=$1",
     )
     .bind(instance)
     .fetch_optional(db)

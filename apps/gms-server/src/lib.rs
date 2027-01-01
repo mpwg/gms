@@ -46,6 +46,10 @@ type ApiResult<T> = Result<T, StatusCode>;
 pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
     gms_store::initialize(&pool).await?;
     Ok(Router::new()
+        .route(
+            "/System/Info",
+            get(startup::info).layer(map_response(admin::no_store)),
+        )
         .route("/System/Info/Public", get(startup::public))
         .route("/System/Configuration", get(startup::system_configuration))
         .route("/Users/AuthenticateByName", post(sessions::authenticate))

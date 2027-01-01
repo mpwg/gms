@@ -21,6 +21,16 @@ use uuid::Uuid;
 
 type Input<T> = Result<Json<T>, JsonRejection>;
 
+pub async fn info(
+    State(pool): State<PgPool>,
+    master: Option<Extension<Arc<MasterKey>>>,
+    listener: Option<Extension<SocketAddr>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    authenticate_system_request(&pool, master, &headers).await?;
+    public(State(pool), listener).await
+}
+
 pub async fn public(
     State(pool): State<PgPool>,
     listener: Option<Extension<SocketAddr>>,
@@ -75,22 +85,31 @@ pub struct SystemConfiguration {
     quick_connect_available: bool,
 }
 
-pub async fn system_configuration(
-    State(pool): State<PgPool>,
+async fn authenticate_system_request(
+    pool: &PgPool,
     master: Option<Extension<Arc<MasterKey>>>,
-    headers: HeaderMap,
-) -> ApiResult<Json<SystemConfiguration>> {
-    let auth = authorization::integration(&headers)?;
+    headers: &HeaderMap,
+) -> ApiResult<()> {
+    let auth = authorization::integration(headers)?;
     let token = auth.token.as_deref().ok_or(StatusCode::UNAUTHORIZED)?;
     let application = match master {
-        Some(Extension(master)) => api_keys::authenticate(&pool, &master, token)
+        Some(Extension(master)) => api_keys::authenticate(pool, &master, token)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
         None => false,
     };
     if !application {
-        sessions::from_credentials(&pool, &auth).await?;
+        sessions::from_credentials(pool, &auth).await?;
     }
+    Ok(())
+}
+
+pub async fn system_configuration(
+    State(pool): State<PgPool>,
+    master: Option<Extension<Arc<MasterKey>>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<SystemConfiguration>> {
+    authenticate_system_request(&pool, master, &headers).await?;
     let settings = startup::settings(&pool).await.map_err(account_status)?;
     Ok(Json(SystemConfiguration {
         is_startup_wizard_completed: settings.wizard_finished,

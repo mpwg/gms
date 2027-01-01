@@ -11,7 +11,7 @@ use std::sync::Arc;
 use axum::{
     Extension, Router,
     body::{Body, to_bytes},
-    http::{Method, Request, StatusCode, header},
+    http::{Method, Request, StatusCode, header, request::Builder},
 };
 use gms_store::{
     accounts,
@@ -65,6 +65,10 @@ async fn request(
             format!(r#"MediaBrowser Token="{token}""#),
         );
     }
+    checked(app, request, expected).await
+}
+
+async fn checked(app: &Router, request: Builder, expected: StatusCode) -> Value {
     let response = app
         .clone()
         .oneshot(request.body(Body::empty()).unwrap())
@@ -84,6 +88,62 @@ async fn request(
         assert!(bytes.is_empty());
         Value::Null
     }
+}
+
+// #53. Bazarr 1.6.3 probes Jellyfin 12.4.0 GetSystemInfo with its full
+// MediaBrowser header. GMS exposes only the public server identity.
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn bazarr_system_info_checks_the_key_and_returns_only_public_fields(pool: PgPool) {
+    const INFO: &str = "/System/Info";
+    let base = gms_server::router(pool.clone()).await.unwrap();
+    let app = base
+        .clone()
+        .layer(Extension(Arc::new(MasterKey::new([45; 32]))));
+    let (admin, user) = admin_and_user(&pool).await;
+    let auth = Some(admin.as_str());
+    request(&app, Method::POST, CREATE, auth, StatusCode::NO_CONTENT).await;
+    let list = request(&app, Method::GET, KEYS, auth, StatusCode::OK).await;
+    let key = list["Items"][0]["AccessToken"].as_str().unwrap();
+    let bazarr = || {
+        Request::get(INFO).header(
+            header::AUTHORIZATION,
+            format!(r#"MediaBrowser Client="Bazarr", Version="1.6.3", Device="Fixture", DeviceId="sample", Token="{key}""#),
+        )
+    };
+    let expected = json!({
+        "Id": gms_store::initialize(&pool).await.unwrap().simple().to_string(),
+        "ServerName": "Géhri Media Server",
+        "ProductName": "Géhri Media Server",
+        "Version": "12.4.0",
+        "OperatingSystem": "",
+        "StartupWizardCompleted": false
+    });
+    assert!(checked(&app, bazarr(), StatusCode::OK).await == expected);
+    for (router, token) in [(&base, admin.as_str()), (&app, user.as_str())] {
+        assert!(request(router, Method::GET, INFO, Some(token), StatusCode::OK).await == expected);
+    }
+    for token in [None, Some("invalid")] {
+        request(&app, Method::GET, INFO, token, StatusCode::UNAUTHORIZED).await;
+    }
+    checked(&base, bazarr(), StatusCode::UNAUTHORIZED).await;
+    checked(
+        &app,
+        bazarr().header("X-MediaBrowser-Token", "conflict"),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    request(
+        &app,
+        Method::DELETE,
+        &format!("{KEYS}/{key}"),
+        auth,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    checked(&app, bazarr(), StatusCode::UNAUTHORIZED).await;
+    sessions::logout(&pool, &admin, None).await.unwrap();
+    request(&app, Method::GET, INFO, auth, StatusCode::UNAUTHORIZED).await;
 }
 
 #[sqlx::test(migrations = false)]
