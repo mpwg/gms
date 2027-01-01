@@ -70,7 +70,7 @@ pub async fn page(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Resu
          ), page AS (
              SELECT * FROM matches ORDER BY confirmation DESC LIMIT $5 OFFSET $6
          )
-         SELECT counts.total, page.*,
+         SELECT counts.total, page.*, d.likes,
                 coalesce(d.is_favorite, false) AS is_favorite,
                 coalesce(d.played, false) AS played,
                 coalesce(d.play_count, 0) AS play_count,

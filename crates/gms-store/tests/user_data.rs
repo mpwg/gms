@@ -4,7 +4,7 @@ use gms_store::{
     browse::{self, Filter},
     catalog::{self, Item},
     progress::{self, Event, Playback},
-    user_data::{Update, UserData, favorites, for_items, get, update},
+    user_data::{Update, UserData, favorites, for_items, get, rate, update},
 };
 use sqlx::{PgConnection, PgPool};
 use std::time::Duration;
@@ -143,24 +143,8 @@ async fn reset_race(pool: PgPool, trigger: &'static str) -> sqlx::Result<()> {
         tokio::spawn(
             async move { progress::report(&db, a, Event::Start(Some(600 * SECOND))).await },
         );
-    let waiting = async |blocker: i32| {
-        loop {
-            let blocked: Option<i32> = sqlx::query_scalar(
-                "SELECT pid FROM pg_stat_activity WHERE datname=current_database()
-                 AND $1 = ANY(pg_blocking_pids(pid))",
-            )
-            .bind(blocker)
-            .fetch_optional(&pool)
-            .await
-            .unwrap();
-            if let Some(pid) = blocked {
-                return pid;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
     let bound = Duration::from_secs(5);
-    let writer = timeout(bound, waiting(guard))
+    let writer = timeout(bound, blocked_by(&pool, guard))
         .await
         .expect("start never reached the position update");
     let db = pool.clone();
@@ -168,7 +152,7 @@ async fn reset_race(pool: PgPool, trigger: &'static str) -> sqlx::Result<()> {
         tokio::spawn(async move { update(&db, a.actor, a.item_id, watched(false)).await });
     let done = tokio::select! {
         result = &mut reset => Some(result),
-        result = timeout(bound, waiting(writer)) => {
+        result = timeout(bound, blocked_by(&pool, writer)) => {
             result.expect("reset neither finished nor waited for the pending start");
             None
         },
@@ -339,6 +323,7 @@ async fn unwatch_only_changes_the_current_viewers_episode(pool: PgPool) -> sqlx:
         get(&pool, a.actor, a.item_id).await?,
         Some(UserData {
             item_id: a.item_id,
+            likes: None,
             is_favorite: true,
             played: false,
             play_count: 0,
@@ -514,5 +499,205 @@ async fn long_movie_keeps_midpoint_but_excludes_intro_and_credits_from_resume(
             position == 0
         );
     }
+    Ok(())
+}
+
+// #96 T1. Rating a film changes only the signed-in viewer's preference.
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn ratings_preserve_favorites_watched_status_progress_and_the_other_viewer(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let (a, b) = viewers(&pool, "movies").await?;
+    set_duration(&pool, 3600).await?;
+    update(&pool, a.actor, a.item_id, watched(true)).await?;
+    update(&pool, a.actor, a.item_id, favorite(true)).await?;
+    assert!(progress::report(&pool, a, Event::Start(None)).await?);
+    assert!(progress::report(&pool, a, Event::Stop(Some(1800 * SECOND))).await?);
+    let initial = get(&pool, a.actor, a.item_id).await?.unwrap();
+    assert!(initial.is_favorite && initial.played);
+    assert_eq!(initial.position_ticks, 1800 * SECOND);
+    assert_eq!(initial.likes, None);
+    let disliked = rate(&pool, b.actor, b.item_id, Some(false)).await?.unwrap();
+    assert_eq!(disliked.likes, Some(false));
+    let mut expected = initial;
+    for likes in [Some(true), Some(false), None, None] {
+        let saved = rate(&pool, a.actor, a.item_id, likes).await?.unwrap();
+        expected.likes = likes;
+        assert_eq!(saved, expected);
+        assert_eq!(get(&pool, a.actor, a.item_id).await?, Some(saved));
+        assert_eq!(
+            for_items(&pool, b.actor, &[b.item_id]).await?,
+            std::slice::from_ref(&disliked)
+        );
+    }
+    let favorite = update(&pool, b.actor, b.item_id, favorite(true))
+        .await?
+        .unwrap();
+    assert_eq!(favorite.likes, Some(false));
+    let played = update(&pool, b.actor, b.item_id, watched(true))
+        .await?
+        .unwrap();
+    assert_eq!(played.likes, Some(false));
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn rating_denied_or_unavailable_items_never_changes_existing_data(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let (a, _) = viewers(&pool, "movies").await?;
+    let liked = rate(&pool, a.actor, a.item_id, Some(true)).await?.unwrap();
+    assert_eq!(liked.likes, Some(true));
+    for (deny, allow) in [
+        (
+            "UPDATE users SET enabled=false",
+            "UPDATE users SET enabled=true",
+        ),
+        (
+            "UPDATE media_files SET available=false",
+            "UPDATE media_files SET available=true",
+        ),
+        (
+            "DELETE FROM library_grants",
+            "INSERT INTO library_grants(user_id,library_id) SELECT u.id,l.id FROM users u CROSS JOIN libraries l",
+        ),
+    ] {
+        sqlx::query(deny).execute(&pool).await?;
+        assert!(rate(&pool, a.actor, a.item_id, None).await?.is_none());
+        assert!(
+            rate(&pool, a.actor, a.item_id, Some(false))
+                .await?
+                .is_none()
+        );
+        sqlx::query(allow).execute(&pool).await?;
+        assert_eq!(get(&pool, a.actor, a.item_id).await?.as_ref(), Some(&liked));
+    }
+    Ok(())
+}
+
+async fn blocked_by(pool: &PgPool, blocker: i32) -> i32 {
+    loop {
+        let blocked: Option<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+             AND $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(blocker)
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        if let Some(pid) = blocked {
+            return pid;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn revoke_during_write(
+    pool: &PgPool,
+    a: Playback,
+    write: impl Future<Output = sqlx::Result<Option<UserData>>>,
+) -> sqlx::Result<()> {
+    // Let the statement see the grant, then hold its target row until revocation.
+    let mut tx = pool.begin().await?;
+    let guard: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM user_item_data WHERE user_id=$1 AND item_id=$2 FOR UPDATE",
+    )
+    .bind(a.actor)
+    .bind(a.item_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (result, library) = tokio::try_join!(write, async {
+        timeout(Duration::from_secs(5), blocked_by(pool, guard))
+            .await
+            .expect("write never reached the history row");
+        let library: Uuid =
+            sqlx::query_scalar("DELETE FROM library_grants WHERE user_id=$1 RETURNING library_id")
+                .bind(a.actor)
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(library)
+    })?;
+    assert!(result.is_none());
+    sqlx::query("INSERT INTO library_grants(user_id,library_id) VALUES ($1,$2)")
+        .bind(a.actor)
+        .bind(library)
+        .execute(pool)
+        .await?;
+    let restored = get(pool, a.actor, a.item_id).await?.unwrap();
+    assert_eq!(restored.likes, Some(true));
+    assert!(!restored.is_favorite);
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn revocation_rolls_back_a_pending_rating(pool: PgPool) -> sqlx::Result<()> {
+    let (a, _) = viewers(&pool, "movies").await?;
+    rate(&pool, a.actor, a.item_id, Some(true)).await?.unwrap();
+    revoke_during_write(&pool, a, rate(&pool, a.actor, a.item_id, Some(false))).await?;
+    revoke_during_write(&pool, a, rate(&pool, a.actor, a.item_id, None)).await
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn revocation_rolls_back_a_pending_favorite(pool: PgPool) -> sqlx::Result<()> {
+    let (a, _) = viewers(&pool, "movies").await?;
+    rate(&pool, a.actor, a.item_id, Some(true)).await?.unwrap();
+    revoke_during_write(&pool, a, update(&pool, a.actor, a.item_id, favorite(true))).await
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn clearing_an_unrated_item_never_creates_history(pool: PgPool) -> sqlx::Result<()> {
+    let (a, _) = viewers(&pool, "movies").await?;
+    for _ in 0..2 {
+        let data = rate(&pool, a.actor, a.item_id, None).await?.unwrap();
+        assert_eq!(data.likes, None);
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM user_item_data")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(rows, 0);
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn a_late_grant_cannot_turn_a_skipped_rating_into_success(pool: PgPool) -> sqlx::Result<()> {
+    let (a, _) = viewers(&pool, "movies").await?;
+    let library: Uuid =
+        sqlx::query_scalar("DELETE FROM library_grants WHERE user_id=$1 RETURNING library_id")
+            .bind(a.actor)
+            .fetch_one(&pool)
+            .await?;
+    // A statement trigger also fires when the insert has no visible source row.
+    sqlx::raw_sql(
+        "CREATE FUNCTION pause_rating() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_advisory_xact_lock(96); RETURN NULL; END $$;
+         CREATE TRIGGER pause_rating AFTER INSERT ON user_item_data
+         FOR EACH STATEMENT EXECUTE FUNCTION pause_rating()",
+    )
+    .execute(&pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    let guard: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(96)")
+        .fetch_one(&mut *tx)
+        .await?;
+    let (result, ()) = tokio::try_join!(rate(&pool, a.actor, a.item_id, Some(true)), async {
+        timeout(Duration::from_secs(5), blocked_by(&pool, guard))
+            .await
+            .expect("rating never reached the insert");
+        sqlx::query("INSERT INTO library_grants(user_id, library_id) VALUES ($1,$2)")
+            .bind(a.actor)
+            .bind(library)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await
+    })?;
+    assert!(result.is_none());
+    assert_eq!(get(&pool, a.actor, a.item_id).await?.unwrap().likes, None);
     Ok(())
 }

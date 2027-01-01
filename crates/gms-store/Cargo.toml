@@ -14,7 +14,8 @@ gms-arr = { path = "../gms-arr" }
 gms-auth.workspace = true
 gms-files = { path = "../gms-files" }
 gms-media = { path = "../gms-media" }
-sqlx.workspace = true
+serde = { version = "1.0.230", features = ["derive"] }
+sqlx = { workspace = true, features = ["json"] }
 thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true

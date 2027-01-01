@@ -82,7 +82,7 @@ pub fn routes(pool: &PgPool) -> Router<PgPool> {
 }
 
 // Jellyfin 12.4.0 returns the same problem details for absent and denied items.
-async fn catalog_error(response: Response) -> Response {
+pub(crate) async fn catalog_error(response: Response) -> Response {
     if response.status() == StatusCode::NOT_FOUND {
         return (
             StatusCode::NOT_FOUND,

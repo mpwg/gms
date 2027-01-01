@@ -26,6 +26,18 @@ pub(crate) fn missing(field: &str, body: bool) -> Response {
     invalid(errors)
 }
 
+pub(crate) fn unsupported_media_type() -> Response {
+    (
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        Json(json!({
+            "type":"https://tools.ietf.org/html/rfc9110#section-15.5.16",
+            "title":"Unsupported Media Type",
+            "status":415
+        })),
+    )
+        .into_response()
+}
+
 pub(crate) fn invalid(errors: Value) -> Response {
     (
         StatusCode::BAD_REQUEST,

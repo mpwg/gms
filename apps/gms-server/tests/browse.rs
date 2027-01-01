@@ -27,6 +27,8 @@ mod ancestors;
 mod collections;
 #[path = "browse/counts.rs"]
 mod counts;
+#[path = "browse/display_preferences.rs"]
+mod display_preferences;
 #[path = "browse/facets.rs"]
 mod facets;
 #[path = "browse/latest.rs"]

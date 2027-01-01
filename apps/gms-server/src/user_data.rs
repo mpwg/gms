@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Favorites and played state belong to the authenticated account.
+//! Favorites, ratings and played state belong to the authenticated account.
 
 use axum::{
     Json, Router,
     body::HttpBody,
     extract::{FromRequest, FromRequestParts, Path, Query, Request, rejection::JsonRejection},
     http::{Method, StatusCode, request::Parts},
+    middleware::map_response,
     response::Result as HttpResult,
     routing::{get, post},
 };
@@ -22,6 +23,12 @@ pub fn routes() -> Router<PgPool> {
     Router::new()
         .route("/UserItems/{itemId}/UserData", get(read).post(update))
         .route(
+            "/UserItems/{itemId}/Rating",
+            post(rate)
+                .delete(rate)
+                .layer(map_response(crate::browse::catalog_error)),
+        )
+        .route(
             "/UserFavoriteItems/{itemId}",
             post(favorite).delete(favorite),
         )
@@ -32,6 +39,12 @@ pub fn routes() -> Router<PgPool> {
 struct AccountQuery {
     #[serde(rename = "userId", alias = "UserId")]
     user_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+struct Rating {
+    #[serde(alias = "Likes")]
+    likes: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -86,6 +99,10 @@ pub(crate) fn dto(data: UserData) -> Value {
         "IsFavorite": data.is_favorite,
         "Played": data.played,
     });
+    if let Some(likes) = data.likes {
+        result["Likes"] = json!(likes);
+        result["Rating"] = json!(if likes { 10 } else { 1 });
+    }
     if let Some(date) = data.last_played_date {
         result["LastPlayedDate"] = json!(date);
     }
@@ -132,19 +149,33 @@ async fn read(target: Target) -> HttpResult<Json<Value>> {
     response(user_data::get(&target.pool, target.actor, target.id()?).await)
 }
 
+async fn rate(
+    target: Target,
+    method: Method,
+    Query(query): Query<Rating>,
+) -> HttpResult<Json<Value>> {
+    let item_id = target.id()?;
+    let likes = match query.likes {
+        None => None,
+        Some(_) if method == Method::DELETE => None,
+        Some(value) if value.eq_ignore_ascii_case("true") => Some(true),
+        Some(value) if value.eq_ignore_ascii_case("false") => Some(false),
+        Some(value) => {
+            return Err(
+                validation::invalid(json!({"likes":validation::invalid_value(&value)})).into(),
+            );
+        }
+    };
+    response(user_data::rate(&target.pool, target.actor, item_id, likes).await)
+}
+
 async fn update(target: Target, request: Request) -> HttpResult<Json<Value>> {
     let empty = request.body().size_hint().exact() == Some(0);
     match Json::<Changes>::from_request(request, &()).await {
         Ok(Json(changes)) => target.save(changes).await,
-        Err(JsonRejection::MissingJsonContentType(_)) => Err((
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Json(json!({
-                "type":"https://tools.ietf.org/html/rfc9110#section-15.5.16",
-                "title":"Unsupported Media Type",
-                "status":415
-            })),
-        )
-            .into()),
+        Err(JsonRejection::MissingJsonContentType(_)) => {
+            Err(validation::unsupported_media_type().into())
+        }
         Err(JsonRejection::JsonSyntaxError(_)) if empty => {
             Err(validation::missing("userDataDto", true).into())
         }

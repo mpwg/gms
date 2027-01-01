@@ -44,6 +44,8 @@ The [long movie test](resume.md) uses a separate library for playback
 position checks after a restart.
 The [collections and playlists comparison](lists.md) covers ordering,
 permissions, repeated changes and membership reads.
+The [ratings and display preferences comparison](preferences.md) uses
+two accounts with separate viewing histories and the same client name.
 
 The [reference trace](jellyfin-12.4.json) combines selected JSON fields and
 headers from repeated HTTP observations of the unmodified Linux arm64

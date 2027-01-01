@@ -151,6 +151,9 @@ async fn latest_file_per_edition_carries_its_own_ticks_and_shared_item_history(
     .await?;
     drop(db);
 
+    user_data::rate(&pool, ep.actor, ep.id, Some(false))
+        .await?
+        .unwrap();
     let all = page(&pool, ep.actor, &Filter::default()).await?;
     assert_eq!(all.total, 2);
     assert_eq!(all.items.len(), 2);
@@ -160,6 +163,7 @@ async fn latest_file_per_edition_carries_its_own_ticks_and_shared_item_history(
     assert_eq!(first.entry.series_id, Some(ep.series));
     assert_eq!(first.entry.season_id, Some(ep.season));
     assert_eq!(first.data.item_id, ep.id);
+    assert_eq!(first.data.likes, Some(false));
     assert_eq!(first.container, "mkv");
     assert_eq!(first.data.position_ticks, 100);
     assert_eq!(first.data.runtime_ticks, Some(1_234_567));
@@ -171,6 +175,7 @@ async fn latest_file_per_edition_carries_its_own_ticks_and_shared_item_history(
         Some("2026-04-04T08:11:12.123456Z")
     );
     let second = &all.items[1];
+    assert_eq!(second.data.likes, Some(false));
     assert_eq!((second.edition_id, second.file_id), extended);
     assert_eq!(second.container, "mov,mp4,m4a,3gp,3g2,mj2");
     assert_eq!(second.data.position_ticks, 300);
@@ -315,9 +320,20 @@ async fn upgrade_ignores_a_newer_unknown_format_in_the_same_edition(
     drop(db);
 
     migrations.run_to(19, &pool).await?;
+    let positions: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT file_id, position_ticks FROM gms_current_positions($1, '{}'::uuid[])",
+    )
+    .bind(ep.actor)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(positions, [(tv.1, 30)]);
+
+    // The current page also includes ratings introduced after migration 19.
+    migrations.run(&pool).await?;
     let result = page(&pool, ep.actor, &Filter::default()).await?;
     assert_eq!(result.total, 1);
     assert_eq!(result.items[0].file_id, tv.1);
+    assert_eq!(result.items[0].data.likes, None);
     assert_eq!(result.items[0].data.position_ticks, 30);
     assert_eq!(ep.position(&pool).await?, 30);
     assert_eq!(ep.next_up(&pool).await?, [ep.id]);

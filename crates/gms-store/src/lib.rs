@@ -12,6 +12,7 @@ pub mod browse;
 mod candidates;
 pub mod catalog;
 pub mod collections;
+pub mod display_preferences;
 mod episode_slot;
 pub mod identification;
 pub mod inventory;

@@ -579,3 +579,136 @@ async fn replaying_the_short_movie_preserves_favorite_and_the_other_viewers_posi
     assert_eq!(theirs["IsFavorite"], false);
     assert_eq!(theirs["PlaybackPositionTicks"], 5_000_000);
 }
+
+// #96 T1. Jellyfin 12.4.0 maps likes to numeric endpoints. Clearing a
+// rating removes both fields instead of returning null or a numeric zero.
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn ratings_are_private_and_have_the_same_value_in_user_data_and_items(pool: PgPool) {
+    let f = Fixture::new(&pool, "movies").await;
+    let rate = format!("/UserItems/{}/Rating", f.item.simple());
+    let data = format!("/UserItems/{}/UserData", f.item);
+    let movie = format!("/Items/{}", f.item);
+    let list = "/Items?recursive=true&includeItemTypes=Movie";
+    for (actor, likes, number) in [(&f.a, true, 10), (&f.b, false, 1)] {
+        let response = send(
+            &f.app,
+            Some(actor),
+            "POST",
+            &format!("{rate}?likes={likes}"),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/json; charset=utf-8"
+        );
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let rated: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rated["Likes"], likes);
+        assert_eq!(rated["Rating"], number);
+        assert_eq!(rated["ItemId"], f.item.simple().to_string());
+        assert_eq!(f.call(actor, "GET", &data).await, rated);
+        assert_eq!(f.call(actor, "GET", &movie).await["UserData"], rated);
+        assert_eq!(
+            f.call(actor, "GET", list).await["Items"][0]["UserData"],
+            rated
+        );
+    }
+    for method in ["DELETE", "DELETE", "POST"] {
+        if method == "POST" {
+            let previous = f.call(&f.a, "POST", &format!("{rate}?Likes=True")).await;
+            assert_eq!(previous["Likes"], true);
+        }
+        let cleared = f.call(&f.a, method, &rate).await;
+        assert!(cleared.get("Likes").is_none());
+        assert!(cleared.get("Rating").is_none());
+        assert_eq!(f.call(&f.a, "GET", &data).await, cleared);
+        assert_eq!(
+            f.call(&f.a, "GET", list).await["Items"][0]["UserData"],
+            cleared
+        );
+        let other = f.call(&f.b, "GET", &data).await;
+        assert_eq!(other["Likes"], false);
+        assert_eq!(other["Rating"], 1);
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn rating_checks_the_session_and_access_before_writing(pool: PgPool) {
+    let f = Fixture::new(&pool, "movies").await;
+    let path = format!("/UserItems/{}/Rating", f.item);
+    let missing = format!("/UserItems/{}/Rating", Uuid::nil());
+    let denied = json!({
+        "type":"https://tools.ietf.org/html/rfc9110#section-15.5.5",
+        "title":"Not Found","status":404
+    });
+    let bad = |field: &str| {
+        json!({
+            "type":"https://tools.ietf.org/html/rfc9110#section-15.5.1",
+            "title":"One or more validation errors occurred.","status":400,
+            "errors":{(field):["The value 'wrong' is not valid."]}
+        })
+    };
+    for method in ["POST", "DELETE"] {
+        request(&f.app, None, method, &path, None, StatusCode::UNAUTHORIZED).await;
+        let spoof = format!("{path}?userId={}&likes=true", f.b.session.user_id);
+        request(
+            &f.app,
+            Some(&f.a),
+            method,
+            &spoof,
+            None,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        let invalid = send(&f.app, Some(&f.a), method, "/UserItems/wrong/Rating", None).await;
+        assert_problem(invalid, StatusCode::BAD_REQUEST, bad("itemId")).await;
+        let unknown = send(&f.app, Some(&f.a), method, &missing, None).await;
+        assert_problem(unknown, StatusCode::NOT_FOUND, denied.clone()).await;
+    }
+    let liked = f.call(&f.a, "POST", &format!("{path}?likes=true")).await;
+    let invalid = send(
+        &f.app,
+        Some(&f.a),
+        "POST",
+        &format!("{path}?likes=wrong"),
+        None,
+    )
+    .await;
+    assert_problem(invalid, StatusCode::BAD_REQUEST, bad("likes")).await;
+    accounts::set_grant(
+        &pool,
+        f.b.session.user_id,
+        f.a.session.user_id,
+        f.library,
+        false,
+    )
+    .await
+    .unwrap();
+    for method in ["POST", "DELETE"] {
+        let revoked = send(
+            &f.app,
+            Some(&f.a),
+            method,
+            &format!("{path}?likes=false"),
+            None,
+        )
+        .await;
+        assert_problem(revoked, StatusCode::NOT_FOUND, denied.clone()).await;
+    }
+    accounts::set_grant(
+        &pool,
+        f.b.session.user_id,
+        f.a.session.user_id,
+        f.library,
+        true,
+    )
+    .await
+    .unwrap();
+    let data = format!("/UserItems/{}/UserData", f.item);
+    assert_eq!(f.call(&f.a, "GET", &data).await, liked);
+    assert!(f.call(&f.b, "GET", &data).await.get("Rating").is_none());
+}

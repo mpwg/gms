@@ -11,6 +11,7 @@ mod authorization;
 mod browse;
 mod console;
 mod direct;
+mod display_preferences;
 mod hls;
 mod identification;
 mod library_root;
@@ -82,6 +83,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .merge(artwork_admin::routes())
         .merge(browse::routes(&pool))
         .merge(console::routes())
+        .merge(display_preferences::routes())
         .merge(identification::routes())
         .merge(limits::routes())
         .merge(managers::routes())
