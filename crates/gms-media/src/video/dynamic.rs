@@ -6,6 +6,8 @@ use super::{Color, Sample, hdr10plus, hevc};
 use crate::mkv::hevc::{mux, units};
 use std::io;
 
+pub mod vision;
+
 fn unsupported() -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, "expected a UHD HDR10+ IDR")
 }

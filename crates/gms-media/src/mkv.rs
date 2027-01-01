@@ -9,6 +9,7 @@ mod index;
 pub(crate) mod remux;
 pub use remux::av1_opus;
 pub mod subtitles;
+pub mod vision;
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;

@@ -8,6 +8,8 @@ use crate::video::{Sample, dynamic};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::time::Duration;
 
+const IDENTITY: [u32; 9] = [1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30];
+
 fn layout() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
@@ -42,7 +44,7 @@ pub fn remux_hdr10plus(reader: &mut (impl Read + Seek)) -> io::Result<Vec<u8>> {
     let [
         Some(stsd),
         Some(stts),
-        Some(stss),
+        stss,
         Some(stsc),
         Some(stsz),
         Some(stco),
@@ -65,7 +67,10 @@ pub fn remux_hdr10plus(reader: &mut (impl Read + Seek)) -> io::Result<Vec<u8>> {
         stco,
         [0, 1, u32::try_from(data.start).map_err(|_| layout())?],
     )?;
-    input.exact(stss, [0, count].into_iter().chain(1..=count))?;
+    // Absent stss marks every sample as a random access point.
+    if let Some(sync) = stss {
+        input.exact(sync, [0, count].into_iter().chain(1..=count))?;
+    }
 
     let mut payload = data;
     let mut frames = Vec::with_capacity(count as usize);
@@ -160,27 +165,16 @@ impl<R: Read + Seek> Source<'_, R> {
         {
             return Err(layout());
         }
+        // The output carries no movie or track presentation transform.
+        mvhd.take(16)?; // rate, volume and reserved fields after duration
+        self.exact(mvhd.take(36)?, IDENTITY)?;
         tkhd.take(16)?;
         if u128::from(self.word(&mut tkhd)?) != clock.as_millis() {
             return Err(layout());
         }
         tkhd.take(16)?;
-        self.exact(
-            tkhd,
-            [
-                1 << 16,
-                0,
-                0,
-                0,
-                1 << 16,
-                0,
-                0,
-                0,
-                1 << 30,
-                3840 << 16,
-                2160 << 16,
-            ],
-        )?;
+        self.exact(tkhd.take(36)?, IDENTITY)?;
+        self.exact(tkhd, [3840 << 16, 2160 << 16])?;
         Ok((table, clock))
     }
 
