@@ -15,7 +15,7 @@ Direct Play supports [external subtitles](docs/development.md#external-subtitles
 
 [Seerr](docs/development.md#seerr) can sign in and scan explicitly shared libraries. Its Jellyfin web links return 404 because GMS has no web player.
 
-Administrators can [limit simultaneous playback and remote bitrate](docs/development.md#streaming-limits) per account. Seeking reuses the same slot.
+The [admin console](docs/development.md#browser-administration) shows active streams, library scans and scan reports. Administrators can [limit simultaneous playback and remote bitrate](docs/development.md#streaming-limits) per account.
 
 The optional [Rust worker](docs/development.md#media-worker) can remux selected AVC and AAC tracks from MKV for [HLS playback](docs/development.md#hls-playback). It copies the compressed video and audio into fragmented MP4.
 

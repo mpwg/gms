@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 
 use crate::{ApiResult, admin, authorization, manager_client, sessions};
 
+mod activity;
 mod subtitles;
 
 const INVALID: &str = "GMS_MANAGERS_FILE contains an invalid mapping or unreadable service key";
@@ -50,6 +51,7 @@ struct Settings {
 struct Job {
     settings: Settings,
     secret: Zeroizing<String>,
+    activity: Arc<activity::Activity>,
 }
 
 struct Channel {
@@ -61,7 +63,10 @@ struct Channel {
 }
 
 #[derive(Clone)]
-pub struct Managers(Arc<HashMap<i64, Channel>>);
+pub struct Managers {
+    channels: Arc<HashMap<i64, Channel>>,
+    activity: Arc<activity::Activity>,
+}
 
 fn bounded(path: &Path, limit: u64) -> Result<Zeroizing<String>, &'static str> {
     let file = fs::File::open(path).map_err(|_| INVALID)?;
@@ -79,6 +84,12 @@ fn bounded(path: &Path, limit: u64) -> Result<Zeroizing<String>, &'static str> {
 }
 
 impl Managers {
+    /// Libraries in local manager refreshes, once each in UUID order.
+    /// Excludes queued requests, scope lookups and remote snapshot fetches.
+    pub(crate) fn scanning(&self) -> Vec<Uuid> {
+        self.activity.libraries()
+    }
+
     /// Start all jobs only after validating the complete local configuration.
     /// Drop the last handle to stop workers after their current refresh.
     pub fn start(pool: &PgPool, path: &Path) -> Result<Self, &'static str> {
@@ -87,6 +98,7 @@ impl Managers {
         let mut instances = HashSet::new();
         let service_keys: HashSet<_> = settings.iter().map(|s| s.key_id).collect();
         let mut jobs = HashMap::new();
+        let activity = Arc::new(activity::Activity::default());
         for entry in settings {
             let mut subtitles = HashSet::new();
             if entry.operator.is_nil()
@@ -110,6 +122,7 @@ impl Managers {
                 Job {
                     settings: entry,
                     secret,
+                    activity: activity.clone(),
                 },
             );
         }
@@ -137,11 +150,14 @@ impl Managers {
             );
             tokio::spawn(job.run(pool.clone(), receiver));
         }
-        Ok(Self(Arc::new(channels)))
+        Ok(Self {
+            channels: Arc::new(channels),
+            activity,
+        })
     }
 
     fn channel(&self, id: i64) -> ApiResult<&Channel> {
-        self.0.get(&id).ok_or(StatusCode::FORBIDDEN)
+        self.channels.get(&id).ok_or(StatusCode::FORBIDDEN)
     }
 
     async fn subtitle_grants(
@@ -150,7 +166,11 @@ impl Managers {
         id: i64,
     ) -> ApiResult<Vec<(&Channel, managed_lookup::Scope)>> {
         let mut grants = Vec::new();
-        for channel in self.0.values().filter(|ch| ch.subtitle_keys.contains(&id)) {
+        for channel in self
+            .channels
+            .values()
+            .filter(|ch| ch.subtitle_keys.contains(&id))
+        {
             match managed_lookup::scope(pool, channel.operator, channel.instance).await {
                 Ok(scope) => grants.push((channel, scope)),
                 Err(managed::Error::Forbidden | managed::Error::Invalid) => continue,
@@ -198,7 +218,11 @@ impl Job {
         )
         .await
         .map_err(|_| ())?;
-        managed::refresh(pool, actor, instance, &scope, snapshot)
+        self.activity
+            .scan(
+                scope.library,
+                managed::refresh(pool, actor, instance, &scope, snapshot),
+            )
             .await
             .map(|_| ())
             .map_err(|_| ())
@@ -308,7 +332,7 @@ async fn update(
     input: Result<Json<Changes>, JsonRejection>,
 ) -> ApiResult<StatusCode> {
     let (registry, id) = application(&pool, master, registry, &headers).await?;
-    let Some(channel) = registry.0.get(&id) else {
+    let Some(channel) = registry.channels.get(&id) else {
         let grants = registry.subtitle_grants(&pool, id).await?;
         let Json(changes) = input.map_err(|_| StatusCode::BAD_REQUEST)?;
         return subtitles::batch(&pool, grants, changes).await;
@@ -384,7 +408,7 @@ pub(super) async fn lookup(
         .extensions()
         .get::<Managers>()
         .ok_or(StatusCode::FORBIDDEN)?;
-    let manager = registry.0.get(&id);
+    let manager = registry.channels.get(&id);
     let grants = if manager.is_none() {
         registry.subtitle_grants(&pool, id).await?
     } else {

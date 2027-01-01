@@ -13,6 +13,8 @@
 
 use std::fmt::{self, Write};
 
+pub mod form;
+
 use argon2::{
     Algorithm, Argon2, Params, RECOMMENDED_SALT_LEN, Version,
     password_hash::{

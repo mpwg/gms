@@ -1,0 +1,97 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+
+:root {
+    color-scheme: dark;
+    font: 100%/1.5 system-ui, sans-serif;
+    --base: #101316;
+    --panel: #191d21;
+    --line: #33393f;
+    --dim: #adb6be;
+    --mint: #bcf581;
+    color: #f0f3f5;
+    background: var(--base);
+}
+* { box-sizing: border-box; }
+body, h1, h2, p, dl, dd, ul { margin: 0; }
+body { overflow-wrap: anywhere; }
+a { color: var(--mint); text-underline-offset: .26em; }
+a:hover { color: white; }
+:focus-visible { outline: 3px solid #96d7ff; outline-offset: 3px; }
+.skip { position: absolute; transform: translateY(-150%); padding: 1rem; background: var(--base); }
+.skip:focus { transform: none; }
+header, nav, header form, .brand, .heading, li, .settings div {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+}
+header, .heading, li, .settings div { justify-content: space-between; }
+header { padding: .8rem 4vw; border-bottom: 1px solid var(--line); }
+.brand { gap: .55rem; font-size: 1.25rem; font-weight: 720; line-height: 1.1; letter-spacing: -.04em; }
+.brand svg { color: var(--mint); flex: none; }
+small { display: block; color: var(--dim); font-size: .85rem; }
+.brand small { margin-top: .25rem; font-size: .68rem; letter-spacing: .025em; font-weight: 520; }
+header form { color: var(--dim); }
+header form span { max-width: 13rem; }
+nav { gap: .25rem; flex-wrap: wrap; }
+nav a, .quiet, .refresh {
+    display: inline-block;
+    font-size: .93rem;
+    font-weight: 560;
+    line-height: 1.35rem;
+    padding: .75rem .85rem;
+    border-radius: .55rem;
+    text-decoration: none;
+    color: var(--dim);
+    background: none;
+}
+nav a:hover, .quiet:hover, .refresh:hover { background: var(--line); color: white; }
+nav [aria-current] { color: var(--mint); background: #243126; }
+.quiet, .refresh { border: 1px solid var(--line); white-space: nowrap; color: inherit; }
+main { width: min(92%, 74rem); margin: clamp(2rem, 5vw, 4.25rem) auto; }
+main:focus { outline: none; }
+h1 { font-size: clamp(2rem, 5vw, 3.25rem); letter-spacing: -.055em; line-height: 1.12; }
+h2 { font-size: 1.18rem; font-weight: 600; letter-spacing: -.025em; }
+.heading { margin-bottom: 2rem; }
+.stats, .split { display: grid; gap: 1rem; }
+.stats { grid-template-columns: repeat(3,minmax(0,1fr)); margin-bottom: 2rem; }
+.stats div { padding: .9rem 0; border-top: 1px solid var(--line); }
+.stats dt, .settings dt, p { color: var(--dim); }
+.stats dd { font-size: 2.4rem; letter-spacing: -.04em; font-weight: 520; font-variant-numeric: tabular-nums; }
+.stats div:first-child dd, .live { color: var(--mint); }
+.split { grid-template-columns: repeat(2, minmax(0,1fr)); }
+section { margin-bottom: 1rem; border: 1px solid var(--line); border-radius: .9rem; background: var(--panel); padding: clamp(1.1rem, 3vw, 1.7rem); }
+section p, section ul, .settings { margin-top: 1.25rem; }
+ul { padding: 0; list-style: none; }
+li, .settings div { padding: .9rem 0; border-top: 1px solid var(--line); }
+li:last-child, .settings div:last-child { padding-bottom: 0; }
+li div:first-child { flex: 1; }
+li small { margin: .25rem 0; }
+.live { font-size: .87rem; font-weight: 600; white-space: nowrap; }
+.live::before { content: ""; display: inline-block; margin-right: .4rem; width: .45rem; height: .45rem; background: currentColor; border-radius: 50%; }
+.entry { margin-top: clamp(2rem, 14vh, 10rem); max-width: 24rem; }
+.entry .brand { margin-bottom: 3.5rem; }
+.entry h1 { margin-bottom: 2rem; font-size: clamp(1.8rem, 7vw, 2.3rem); }
+.entry a { display: inline-block; margin-top: 1rem; }
+label { display: block; margin-bottom: 1rem; font-size: .95rem; }
+input, select, button { font: inherit; }
+input, select { display: block; width: 100%; background: var(--panel); padding: .75rem; margin-top: .45rem; border: 1px solid #61696e; border-radius: .5rem; }
+button { border: 0; background: var(--mint); color: #132105; padding: .8rem 1rem; border-radius: .55rem; font-weight: 660; cursor: pointer; }
+button:hover { background: #d3ffac; }
+.entry button { width: 100%; margin-top: .8rem; }
+@media (max-width: 63rem) {
+    header { flex-wrap: wrap; }
+    nav { width: 100%; order: 1; }
+    header form span { max-width: 8rem; }
+}
+@media (max-width: 39rem) {
+    header { gap: .7rem; }
+    header form { gap: .5rem; }
+    header form span { max-width: 5rem; }
+    nav a, .quiet { padding-inline: .5rem; }
+    .split { display: block; }
+    .stats { gap: .65rem; }
+    .stats dt { font-size: .85rem; min-height: 3em; }
+    .stats dd { font-size: 1.9rem; }
+    li { flex-wrap: wrap; gap: .6rem; }
+    li div:first-child { flex-basis: 100%; }
+}

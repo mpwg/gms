@@ -262,6 +262,41 @@ async fn only_the_fifty_most_recent_devices_are_displayed_without_truncating_the
 
 #[sqlx::test]
 #[ignore = "requires a disposable PostgreSQL cluster"]
+async fn overview_remains_readable_while_the_same_admin_publishes_a_scan(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let (operator, library, _) = setup(&pool).await?;
+    let mut scan = pool.begin().await?;
+    sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+        .bind(operator)
+        .fetch_one(&mut *scan)
+        .await?;
+    sqlx::query(
+        "WITH roots AS (
+            UPDATE media_roots SET scan_generation=scan_generation+1 WHERE library_id=$1
+            RETURNING id, scan_generation)
+         INSERT INTO scan_incidents(root_id, generation, rejected_containers, symbolic_links)
+         SELECT id, scan_generation, 1, 0 FROM roots",
+    )
+    .bind(library)
+    .execute(&mut *scan)
+    .await?;
+
+    let before = tokio::time::timeout(std::time::Duration::from_secs(5), load(&pool, operator))
+        .await
+        .expect("overview blocked on the scan's administrator lock")
+        .unwrap();
+    assert_eq!(before.users, 2);
+    assert!(before.incidents.is_empty());
+    scan.commit().await?;
+    let after = load(&pool, operator).await.unwrap();
+    assert_eq!(after.incidents.len(), 1);
+    assert!(after.incidents[0].current);
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
 async fn scan_reports_retain_the_last_incident_and_distinguish_a_clean_retry(
     pool: PgPool,
 ) -> sqlx::Result<()> {

@@ -4,7 +4,7 @@
 //! account, login and play session. The worker sees an independent job ID.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -25,6 +25,9 @@ use uuid::Uuid;
 
 const IDLE: Duration = Duration::from_secs(90);
 const MAX_PRESENTATIONS: usize = 1024;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone)]
 pub struct Hls {
@@ -218,6 +221,21 @@ impl Hls {
             self.worker.cancel(presentation.job.id),
         )
         .await;
+    }
+
+    /// Only the current generation can establish a remux. The overview
+    /// intersects these playback IDs with live database slots.
+    pub(crate) async fn active_remuxes(&self) -> HashSet<Uuid> {
+        let active = self.active.lock().await;
+        let now = Instant::now();
+        active
+            .iter()
+            .filter_map(|(&play, entry)| {
+                (entry.current.segment_count().is_some()
+                    && now.duration_since(entry.touched) < IDLE)
+                    .then_some(play)
+            })
+            .collect()
     }
 
     pub(crate) async fn owns(&self, play: Playback) -> bool {

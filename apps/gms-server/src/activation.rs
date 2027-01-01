@@ -29,6 +29,12 @@ use crate::{ApiResult, sessions};
 #[derive(Clone, Debug)]
 pub struct PublicOrigin(String);
 
+impl PublicOrigin {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl FromStr for PublicOrigin {
     type Err = &'static str;
     fn from_str(value: &str) -> Result<Self, Self::Err> {

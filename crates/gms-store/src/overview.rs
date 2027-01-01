@@ -2,7 +2,7 @@
 
 //! Administrative overview without media locations or credentials.
 
-use crate::accounts::{AccountError, admin_transaction};
+use crate::accounts::AccountError;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -47,12 +47,12 @@ pub struct Incident {
     pub current: bool,
 }
 
-/// Read counts and ordered lists from one snapshot after locking the administrator.
+/// Check the administrator and read the overview in one snapshot without
+/// waiting for an ongoing scan to release its account lock.
 pub async fn load(pool: &PgPool, actor: Uuid) -> Result<Overview, AccountError> {
-    let mut tx = admin_transaction(pool, actor).await?;
     // Mirror slots::prune at a single instant. Progress writers can be
     // superseded while a GET still holds a live lease, or absent entirely.
-    let overview = sqlx::query_as(
+    sqlx::query_as(
         r#"WITH active AS (
              SELECT p.id, p.expires_at, u.username, d.name AS device, i.name AS title,
                     l.name AS library, p.play_session_id
@@ -79,10 +79,11 @@ pub async fn load(pool: &PgPool, actor: Uuid) -> Result<Overview, AccountError> 
                         FROM scan_incidents s
                         JOIN media_roots r ON r.id = s.root_id
                         JOIN libraries l ON l.id = r.library_id
-                        ORDER BY s.recorded_at DESC, s.root_id LIMIT 50) AS incidents"#,
+                        ORDER BY s.recorded_at DESC, s.root_id LIMIT 50) AS incidents
+           WHERE EXISTS (SELECT FROM users WHERE id=$1 AND enabled AND role='admin')"#,
     )
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(overview)
+    .bind(actor)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(AccountError::Forbidden)
 }

@@ -26,6 +26,8 @@ mod av1;
 mod bitrate;
 #[path = "../../../xtask/src/bin/fixtures/clips.rs"]
 mod clips;
+#[path = "playback/console.rs"]
+mod console;
 #[path = "playback/embedded_mkv.rs"]
 mod embedded_mkv;
 #[path = "playback/embedded_mp4.rs"]

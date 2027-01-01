@@ -45,6 +45,31 @@ revokes its sessions. Omit a setting to preserve it. `EnableAllFolders`
 grants the libraries present at the time of the request. New libraries
 need separate grants. Unknown restrictions return 400.
 
+## Browser administration
+
+Set `GMS_PUBLIC_ORIGIN=http://127.0.0.1:8096` for local development and
+restart the server. After [initial setup](#run-the-server), open
+`http://127.0.0.1:8096/admin` and sign in with a local administrator
+account. The console renders HTML and CSS on the server.
+
+On a private network, use the canonical HTTPS origin of a TLS proxy.
+Preserve the public Host and the browser's Origin on form submissions.
+GMS ignores forwarded headers. A missing public origin disables the console
+and link issuance. HTTP is accepted only for an explicit loopback origin.
+
+Sign-in sets an eight-hour browser cookie. API tokens and browser cookies
+are separate. Sign out to end this browser session. Removing the administrator
+role revokes all browser sessions for the account. Disabling the account
+revokes client sessions as well.
+
+Refresh Overview to see active playback slots and local scans started by
+the configured library managers. A ready HLS remux is labelled separately
+from Direct Play. The stream count includes all active slots. The list
+shows up to 50. Scan reports show rejected container and skipped symlink
+counts for up to 50 roots. Past reports remain visible after a clean scan.
+Server shows configured components. Video transcoding and Plex migration
+are unavailable in this build.
+
 ## Integration keys
 
 Set `GMS_KEY_FILE` to a private file containing exactly 32 random binary
