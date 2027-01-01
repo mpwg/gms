@@ -59,7 +59,7 @@ async fn catalog_error(response: Response) -> Response {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Options {
+pub(super) struct Options {
     #[serde(alias = "UserId")]
     user_id: Option<Uuid>,
     #[serde(alias = "SearchTerm")]
@@ -71,9 +71,9 @@ struct Options {
     #[serde(alias = "Recursive")]
     recursive: Option<bool>,
     #[serde(alias = "StartIndex", default)]
-    start_index: u32,
+    pub(super) start_index: u32,
     #[serde(alias = "Limit")]
-    limit: Option<u32>,
+    pub(super) limit: Option<u32>,
     #[serde(alias = "SeasonId")]
     season_id: Option<Uuid>,
     #[serde(alias = "Season")]
@@ -84,6 +84,10 @@ struct Options {
     enable_user_data: Option<bool>,
     #[serde(alias = "EnableImages")]
     enable_images: Option<bool>,
+    #[serde(alias = "ImageTypeLimit")]
+    image_type_limit: Option<u32>,
+    #[serde(alias = "EnableImageTypes")]
+    enable_image_types: Option<String>,
     #[serde(alias = "IsFavorite")]
     is_favorite: Option<bool>,
     #[serde(alias = "Filters")]
@@ -94,8 +98,9 @@ pub(super) struct Catalog {
     pub(super) pool: PgPool,
     pub(super) actor: Uuid,
     role: Role,
-    pub(super) server: Uuid,
-    options: Options,
+    server: Uuid,
+    pub(super) options: Options,
+    include_primary: bool,
 }
 
 #[derive(Serialize)]
@@ -137,6 +142,9 @@ impl FromRequestParts<PgPool> for Catalog {
         }
         if options.start_index > i32::MAX as u32
             || options.limit.is_some_and(|n| n > i32::MAX as u32)
+            || options
+                .image_type_limit
+                .is_some_and(|n| n > i32::MAX as u32)
             || options.season.is_some_and(|n| n < 0)
             || options
                 .search_term
@@ -145,12 +153,20 @@ impl FromRequestParts<PgPool> for Catalog {
         {
             return Err(StatusCode::BAD_REQUEST);
         }
+        let include_primary = options.enable_images != Some(false)
+            && options.image_type_limit != Some(0)
+            && options.enable_image_types.as_deref().is_none_or(|types| {
+                types
+                    .split(',')
+                    .any(|kind| kind.trim().eq_ignore_ascii_case("Primary"))
+            });
         Ok(Self {
             pool: pool.clone(),
             actor: session.user_id,
             role: session.role,
             server: startup::settings(pool).await.map_err(account_status)?.id,
             options,
+            include_primary,
         })
     }
 }
@@ -290,8 +306,14 @@ async fn details(catalog: Catalog, requested: RequestedId) -> ApiResult<Json<Val
 }
 
 impl Catalog {
+    pub(super) fn parent_id(&self) -> Option<Uuid> {
+        self.options
+            .parent_id
+            .filter(|&parent| parent != self.server)
+    }
+
     fn present(&self, mut entry: Entry) -> Value {
-        if self.options.enable_images == Some(false) {
+        if !self.include_primary {
             entry.primary_tag = None;
         }
         item(entry, self.server)
@@ -346,7 +368,7 @@ impl Catalog {
             }
         }
         let filter = Filter {
-            parent_id: options.parent_id.filter(|&parent| parent != self.server),
+            parent_id: self.parent_id(),
             is_favorite: options.is_favorite,
             search_term: options.search_term.as_deref(),
             kinds: &kinds,
@@ -378,10 +400,7 @@ async fn upcoming(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
     let filter = Filter {
         upcoming: true,
         recursive: true,
-        parent_id: catalog
-            .options
-            .parent_id
-            .filter(|&parent| parent != catalog.server),
+        parent_id: catalog.parent_id(),
         start_index: catalog.options.start_index,
         limit: catalog.options.limit,
         ..Filter::default()

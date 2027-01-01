@@ -144,7 +144,8 @@ account. An explicit `seriesId` can start an unwatched series.
 `/Shows/Upcoming` lists available episodes with a future premiere in
 chronological order. Dates come from `premieres` in PostgreSQL. There
 is no automatic schedule import yet. Both endpoints apply library grants
-before pagination. Setting `enableImages=false` omits poster tags.
+before pagination. Setting `enableImages=false`, `imageTypeLimit=0` or
+an `enableImageTypes` list without `Primary` omits poster tags.
 
 ## Direct Play
 

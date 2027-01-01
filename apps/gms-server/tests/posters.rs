@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! #41 T3. Local tests of GetItemImage and HeadItemImage from Jellyfin
+//! #41 T3. Local tests of GetItems, GetNextUp, GetItemImage and HeadItemImage from Jellyfin
 //! OpenAPI 12.4.0 (https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json).
 //! GMS requires a session for both methods to enforce library grants.
 //! RFC 9110 §9.3.2 requires HEAD to omit the image body.
@@ -166,7 +166,7 @@ impl Catalog {
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
-async fn poster_tag_tracks_content_and_can_be_suppressed(pool: PgPool) {
+async fn poster_tag_tracks_content(pool: PgPool) {
     let c = Catalog::new(&pool).await;
     let detail = format!("/Items/{}", c.movie.simple());
     async fn read(c: &Catalog, path: &str) -> Value {
@@ -183,14 +183,55 @@ async fn poster_tag_tracks_content_and_can_be_suppressed(pool: PgPool) {
         read(&c, "/Items?recursive=true").await["Items"][0]["ImageTags"]["Primary"],
         tag
     );
-    assert!(
-        read(&c, "/Items?recursive=true&enableImages=false").await["Items"][0]["ImageTags"]
-            .is_null()
-    );
     posters::save(&mut db, c.movie, &jpeg()).await.unwrap();
     let updated = read(&c, &detail).await["ImageTags"]["Primary"].clone();
     assert!(updated.is_string());
     assert_ne!(tag, updated);
+}
+
+// GetItems limits the number of images per type and selects output types
+// independently of the items returned. GMS also applies this to item details.
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn image_filters_control_primary_tags_without_hiding_the_item(pool: PgPool) {
+    let c = Catalog::new(&pool).await;
+    posters::save(&mut pool.acquire().await.unwrap(), c.movie, &png())
+        .await
+        .unwrap();
+    for (params, expect_primary) in [
+        ("enableImageTypes=Primary", true),
+        ("EnableImageTypes=Backdrop%2CPrimary&ImageTypeLimit=1", true),
+        ("imageTypeLimit=2147483647", true),
+        ("enableImages=false&enableImageTypes=Primary", false),
+        ("imageTypeLimit=0", false),
+        ("enableImageTypes=Backdrop", false),
+    ] {
+        let detail = format!("/Items/{}?{params}", c.movie);
+        let list = format!("/Items?recursive=true&{params}");
+        for path in [list, detail] {
+            let (_, body) = c.read("GET", &path, StatusCode::OK).await;
+            let result: Value = serde_json::from_slice(&body).unwrap();
+            let item = result.get("Items").map_or(&result, |items| &items[0]);
+            assert_eq!(item["Id"], c.movie.simple().to_string(), "{path}");
+            if expect_primary {
+                assert!(item["ImageTags"]["Primary"].is_string(), "{path}");
+            } else {
+                assert!(item.get("ImageTags").is_none(), "{path}");
+            }
+        }
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn image_type_limits_must_fit_a_nonnegative_int32(pool: PgPool) {
+    let c = Catalog::new(&pool).await;
+    for path in ["/Items", "/Shows/NextUp"] {
+        for params in ["imageTypeLimit=-1", "ImageTypeLimit=2147483648"] {
+            c.read("GET", &format!("{path}?{params}"), StatusCode::BAD_REQUEST)
+                .await;
+        }
+    }
 }
 
 #[sqlx::test(migrations = false)]
