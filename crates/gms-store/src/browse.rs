@@ -2,7 +2,7 @@
 
 //! Catalog reads scoped to the actor from the authenticated session.
 
-use sqlx::{FromRow, PgPool, Row};
+use sqlx::{FromRow, PgPool, Row, postgres::PgRow};
 use uuid::Uuid;
 
 #[derive(Debug, sqlx::FromRow)]
@@ -61,9 +61,18 @@ pub struct Filter<'a> {
 }
 
 #[derive(Debug)]
-pub struct Page {
-    pub items: Vec<Entry>,
+pub struct Page<T = Entry> {
+    pub items: Vec<T>,
     pub total: i64,
+}
+
+impl<T> Default for Page<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            total: 0,
+        }
+    }
 }
 
 pub async fn libraries(pool: &PgPool, actor: Uuid) -> sqlx::Result<Vec<Library>> {
@@ -131,7 +140,11 @@ pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Res
     page_from_rows(rows)
 }
 
-pub(crate) fn page_from_rows(rows: Vec<sqlx::postgres::PgRow>) -> sqlx::Result<Page> {
+/// A left join returns a null item ID on an empty page, preserving the total.
+pub(crate) fn page_from_rows<T>(rows: Vec<PgRow>) -> sqlx::Result<Page<T>>
+where
+    T: for<'r> FromRow<'r, PgRow>,
+{
     let mut page = Page {
         items: Vec::with_capacity(rows.len()),
         total: 0,
@@ -139,8 +152,32 @@ pub(crate) fn page_from_rows(rows: Vec<sqlx::postgres::PgRow>) -> sqlx::Result<P
     for row in rows {
         page.total = row.try_get("total")?;
         if row.try_get::<Option<Uuid>, _>("id")?.is_some() {
-            page.items.push(Entry::from_row(&row)?);
+            page.items.push(T::from_row(&row)?);
         }
     }
     Ok(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires a disposable PostgreSQL cluster"]
+    async fn only_a_null_id_can_omit_the_item_columns(pool: PgPool) -> sqlx::Result<()> {
+        let rows = sqlx::query("SELECT 3::bigint AS total, NULL::uuid AS id")
+            .fetch_all(&pool)
+            .await?;
+        let empty: Page = page_from_rows(rows)?;
+        assert_eq!(empty.total, 3);
+        assert!(empty.items.is_empty());
+
+        let rows = sqlx::query("SELECT 3::bigint AS total, $1::uuid AS id")
+            .bind(Uuid::from_u128(1))
+            .fetch_all(&pool)
+            .await?;
+        let incomplete: sqlx::Result<Page> = page_from_rows(rows);
+        assert!(matches!(incomplete, Err(sqlx::Error::ColumnNotFound(_))));
+        Ok(())
+    }
 }

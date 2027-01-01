@@ -2,10 +2,13 @@
 
 //! Resume pages for the current account, with one result per edition.
 
-use sqlx::{FromRow, PgPool, Row};
+use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{browse::Entry, user_data::UserData};
+use crate::{
+    browse::{self, Entry},
+    user_data::UserData,
+};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum VideoKinds {
@@ -36,11 +39,7 @@ pub struct Filter<'a> {
     pub limit: Option<u32>,
 }
 
-#[derive(Debug, Default)]
-pub struct Page {
-    pub total: i64,
-    pub items: Vec<ResumeItem>,
-}
+pub type Page = browse::Page<ResumeItem>;
 
 #[derive(Debug, sqlx::FromRow)]
 pub struct ResumeItem {
@@ -90,15 +89,5 @@ pub async fn page(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Resu
     .bind(i64::from(filter.start_index))
     .fetch_all(pool)
     .await?;
-    let mut result = Page {
-        total: 0,
-        items: Vec::with_capacity(rows.len()),
-    };
-    for row in rows {
-        result.total = row.try_get("total")?;
-        if row.try_get::<Option<Uuid>, _>("id")?.is_some() {
-            result.items.push(ResumeItem::from_row(&row)?);
-        }
-    }
-    Ok(result)
+    browse::page_from_rows(rows)
 }
