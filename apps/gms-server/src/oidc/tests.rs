@@ -75,6 +75,7 @@ struct Fixture {
     app: Router,
     idp: TestProvider,
     user: Uuid,
+    owner: Uuid,
 }
 
 fn signed(idp: &TestProvider) -> Oidc {
@@ -96,7 +97,12 @@ async fn setup(pool: &PgPool) -> Fixture {
     let user = accounts::create_user(pool, owner, "Robin", "existing-password".into())
         .await
         .unwrap();
-    Fixture { app, idp, user }
+    Fixture {
+        app,
+        idp,
+        user,
+        owner,
+    }
 }
 
 async fn request(
@@ -456,7 +462,7 @@ async fn local_login_survives_provider_outage_and_missing_configuration(pool: Pg
     password_sign_in(&app, f.user).await;
 }
 
-async fn password_sign_in(app: &Router, expected: Uuid) {
+async fn password_sign_in(app: &Router, expected: Uuid) -> serde_json::Value {
     let result = post_json(
         app,
         "/Users/AuthenticateByName",
@@ -465,6 +471,59 @@ async fn password_sign_in(app: &Router, expected: Uuid) {
     .await;
     assert_eq!(result["User"]["Id"], expected.simple().to_string());
     assert_eq!(result["User"]["Policy"]["IsAdministrator"], false);
+    result
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn linked_provider_failure_preserves_film_only_access_without_creating_an_admin(
+    pool: PgPool,
+) {
+    let f = setup(&pool).await;
+    let films: Uuid = sqlx::query_scalar(
+        "INSERT INTO libraries(name, kind) VALUES ('Films','movies') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO libraries(name, kind) VALUES ('TV','shows')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    accounts::set_grant(&pool, f.owner, f.user, films, true)
+        .await
+        .unwrap();
+    f.link().await;
+    f.idp.disconnect();
+    assert_eq!(
+        get(&f.app, "/oidc/login", "").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let result = password_sign_in(&f.app, f.user).await;
+    let policy = &result["User"]["Policy"];
+    assert_eq!(policy["EnableAllFolders"], false);
+    assert_eq!(
+        policy["EnabledFolders"],
+        json!([films.simple().to_string()])
+    );
+    let token = result["AccessToken"].as_str().unwrap();
+    let request = Request::post("/Users/New")
+        .header(
+            header::AUTHORIZATION,
+            format!(r#"MediaBrowser DeviceId="tablet",Token="{token}""#),
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"Name":"Unexpected"}).to_string()))
+        .unwrap();
+    let response = f.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM users),(SELECT count(*) FROM oidc_identities)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (2, 1));
 }
 
 async fn post_json(app: &Router, path: &str, payload: serde_json::Value) -> serde_json::Value {

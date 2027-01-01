@@ -7,7 +7,10 @@ use std::{
     collections::HashMap,
     future::{Ready, ready},
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use base64ct::{Base64, Encoding};
@@ -45,6 +48,7 @@ struct Grant {
 
 #[derive(Clone)]
 pub(in crate::oidc) struct TestProvider {
+    offline: Arc<AtomicBool>,
     key: Arc<CoreEdDsaPrivateSigningKey>,
     grants: Arc<Mutex<HashMap<String, Grant>>>,
     document: Value,
@@ -53,10 +57,15 @@ pub(in crate::oidc) struct TestProvider {
 impl TestProvider {
     pub(in crate::oidc) fn new() -> Self {
         Self {
+            offline: Arc::default(),
             key: Arc::new(signing_key()),
             grants: Arc::default(),
             document: metadata(),
         }
+    }
+
+    pub(in crate::oidc) fn disconnect(&self) {
+        self.offline.store(true, Ordering::Relaxed);
     }
 
     pub(in crate::oidc) fn authorize(&self, url: &Url, subject: &str) -> String {
@@ -123,6 +132,9 @@ impl<'a> AsyncHttpClient<'a> for TestProvider {
     type Future = Ready<io::Result<HttpResponse>>;
 
     fn call(&'a self, request: HttpRequest) -> Self::Future {
+        if self.offline.load(Ordering::Relaxed) {
+            return ready(Err(io::ErrorKind::ConnectionRefused.into()));
+        }
         ready(
             match (request.method(), request.uri().to_string().as_str()) {
                 (
