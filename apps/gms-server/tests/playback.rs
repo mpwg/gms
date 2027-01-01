@@ -90,8 +90,9 @@ impl Library {
         )
         .await
         .unwrap();
-        let (dir, source) = Self::scan_title(pool, admin, library, item, filename, bytes).await;
-        let login = Self::login(pool, "tablet").await;
+        let (dir, source) =
+            Self::scan_title(pool, admin, library, item, "Original", filename, bytes).await;
+        let login = Self::login(pool, "Lee", "tablet").await;
         Self {
             app,
             login,
@@ -109,6 +110,7 @@ impl Library {
         admin: Uuid,
         library: Uuid,
         item: Uuid,
+        edition_name: &str,
         filename: &str,
         bytes: &[u8],
     ) -> (TempDir, Uuid) {
@@ -124,7 +126,7 @@ impl Library {
         .unwrap();
         scan::scan_root(pool, admin, root_id).await.unwrap();
         let mut db = pool.acquire().await.unwrap();
-        let edition = catalog::edition(&mut db, item, "Original").await.unwrap();
+        let edition = catalog::edition(&mut db, item, edition_name).await.unwrap();
         let source: Uuid = sqlx::query_scalar("SELECT id FROM media_files WHERE root_id=$1")
             .bind(root_id)
             .fetch_one(&mut *db)
@@ -134,10 +136,10 @@ impl Library {
         (dir, source)
     }
 
-    async fn login(pool: &PgPool, device: &str) -> Login {
+    async fn login(pool: &PgPool, username: &str, device: &str) -> Login {
         sessions::authenticate(
             pool,
-            "Lee",
+            username,
             "fixture".into(),
             Device {
                 id: device,
@@ -455,36 +457,45 @@ async fn play_original(movie: &Library, expected: &[u8]) {
     assert!(body == expected, "Direct Play changed the original MP4");
 }
 
+async fn report(client: &Library, item: Uuid, info: &Value, path: &str, ticks: i64) {
+    let report = json!({
+        "PlaySessionId": info["PlaySessionId"],
+        "MediaSourceId": info["MediaSources"][0]["Id"],
+        "ItemId": item.simple().to_string(),
+        "PositionTicks": ticks,
+    });
+    let (status, _, bytes) = client.read("POST", path, None, Some(report)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "POST {path}");
+    assert!(bytes.is_empty());
+}
+
 async fn report_stop(client: &Library, item: Uuid, info: &Value, midpoint: i64) {
     for (path, ticks) in [
         ("/Sessions/Playing", 0),
         ("/Sessions/Playing/Progress", midpoint),
         ("/Sessions/Playing/Stopped", midpoint),
     ] {
-        let report = json!({
-            "PlaySessionId": info["PlaySessionId"],
-            "MediaSourceId": info["MediaSources"][0]["Id"],
-            "ItemId": item.simple().to_string(),
-            "PositionTicks": ticks,
-        });
-        let (status, _, bytes) = client.read("POST", path, None, Some(report)).await;
-        assert_eq!(status, StatusCode::NO_CONTENT, "POST {path}");
-        assert!(bytes.is_empty());
+        report(client, item, info, path, ticks).await;
     }
 }
 
-async fn handoff(pool: &PgPool) -> (Library, Vec<u8>, Login) {
-    let (mut movie, original) = interval(pool).await;
-    let info = interval_info(&movie).await;
-    play_original(&movie, &original).await;
-    report_stop(&movie, movie.item, &info, MIDPOINT).await;
+async fn restart_on_television(pool: &PgPool, mut movie: Library) -> (Library, Login) {
     drop(movie.app);
     movie.app = gms_server::router(pool.clone()).await.unwrap();
-    let next = Library::login(pool, "television").await;
+    let next = Library::login(pool, "Lee", "television").await;
     assert_eq!(next.session.user_id, movie.login.session.user_id);
     assert_ne!(next.session.device_id, movie.login.session.device_id);
     assert_ne!(next.session.id, movie.login.session.id);
     let first = std::mem::replace(&mut movie.login, next);
+    (movie, first)
+}
+
+async fn handoff(pool: &PgPool) -> (Library, Vec<u8>, Login) {
+    let (movie, original) = interval(pool).await;
+    let info = interval_info(&movie).await;
+    play_original(&movie, &original).await;
+    report_stop(&movie, movie.item, &info, MIDPOINT).await;
+    let (movie, first) = restart_on_television(pool, movie).await;
     (movie, original, first)
 }
 
@@ -600,8 +611,16 @@ async fn add_episode(pool: &PgPool, client: &Library, bytes: &[u8]) -> (TempDir,
         .await
         .unwrap();
     drop(db);
-    let (dir, file) =
-        Library::scan_title(pool, client.admin, shows, episode, EPISODE_FILE, bytes).await;
+    let (dir, file) = Library::scan_title(
+        pool,
+        client.admin,
+        shows,
+        episode,
+        "Original",
+        EPISODE_FILE,
+        bytes,
+    )
+    .await;
     (dir, episode, file)
 }
 
@@ -692,4 +711,187 @@ async fn episode_resume_returns_to_first_device_without_moving_the_film(pool: Pg
     check_page(&client, "/Shows/NextUp?enableResumable=false", &[]).await;
     assert!(fs::read(dir.path().join(EPISODE_FILE)).unwrap() == bytes);
     assert!(fs::read(client.dir.path().join("Interval (2026).mp4")).unwrap() == original_film);
+}
+
+// #5 T1–T3. Local GMS acceptance scenarios using Jellyfin OpenAPI 12.4.0
+// requests and synthetic files. The two devices are independent logins.
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn acceptance_selected_cut_survives_device_and_router_change(pool: PgPool) {
+    let (movie, original) = interval(&pool).await;
+    let abridged = clips::amber_mp4();
+    let (_dir, other) = Library::scan_title(
+        &pool,
+        movie.admin,
+        movie.library,
+        movie.item,
+        "Abridged",
+        "Short.mp4",
+        &abridged,
+    )
+    .await;
+    let editions = catalog::choices(
+        &mut pool.acquire().await.unwrap(),
+        movie.library,
+        movie.item,
+    )
+    .await
+    .unwrap();
+    let selected = editions.iter().find(|e| e.file_id == movie.source).unwrap();
+    let hits = movie
+        .get_json("/Items?searchTerm=Interval&includeItemTypes=Movie")
+        .await;
+    assert_eq!(hits["TotalRecordCount"], 1);
+    assert_eq!(hits["Items"][0]["Id"], movie.item.simple().to_string());
+    let choices = movie.get_json(&movie.info()).await;
+    let sources = choices["MediaSources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0]["Id"], other.simple().to_string());
+    assert_eq!(sources[1]["Name"], "Original");
+    let id = sources[1]["Id"].as_str().unwrap();
+    assert_eq!(id, movie.source.simple().to_string());
+    let info = movie
+        .get_json(&format!("{}?MediaSourceId={id}", movie.info()))
+        .await;
+    let [source] = info["MediaSources"].as_array().unwrap().as_slice() else {
+        panic!("Only the selected edition should be returned");
+    };
+    assert_eq!(source["Id"], id);
+    assert_eq!(source["SupportsDirectPlay"], true);
+    assert_eq!(source["SupportsTranscoding"], false);
+    assert_eq!(source["RunTimeTicks"], 2 * MIDPOINT);
+    play_original(&movie, &original).await;
+    report_stop(&movie, movie.item, &info, MIDPOINT).await;
+
+    let (movie, _) = restart_on_television(&pool, movie).await;
+    let page = movie.get_json(RESUME).await;
+    assert_eq!(page["TotalRecordCount"], 1);
+    let row = &page["Items"][0];
+    assert_eq!(row["Id"], movie.item.simple().to_string());
+    assert_eq!(row["UserData"]["PlaybackPositionTicks"], MIDPOINT);
+    assert_eq!(
+        row["UserData"]["Key"],
+        selected.edition_id.simple().to_string()
+    );
+    assert_eq!(row["MediaSources"], json!([{"Id":id}]));
+    let (status, headers, bytes) = movie
+        .read("GET", &movie.url(".mp4"), Some("bytes=512-1023"), None)
+        .await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        headers[header::CONTENT_RANGE],
+        format!("bytes 512-1023/{}", original.len())
+    );
+    assert_ne!(&original[512..1024], &abridged[512..1024]);
+    assert!(bytes == original[512..1024], "Wrong bytes after handoff");
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn acceptance_known_episode_and_source_ids_cannot_bypass_a_library_grant(pool: PgPool) {
+    let mut client = Library::new(&pool, "mp4").await;
+    let bytes = clips::blue_mkv();
+    let (_dir, episode, file) = add_episode(&pool, &client, &bytes).await;
+    // The local posters.rs fixture, a single 8-bit gray pixel.
+    let poster = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0\x3a\x7e\x9b\x55\
+                   \0\0\0\x0dIDAT\x78\x01\x01\x02\0\xfd\xff\0\x80\0\x82\0\x81\xc3\x6e\x25\xe0\
+                   \0\0\0\0IEND\xae\x42\x60\x82";
+    gms_store::posters::save(&mut pool.acquire().await.unwrap(), episode, poster)
+        .await
+        .unwrap();
+    let id = episode.simple().to_string();
+    let file = file.simple().to_string();
+    let detail = format!("/Items/{id}");
+    let image = format!("{detail}/Images/Primary");
+    let info = format!("{detail}/PlaybackInfo?MediaSourceId={file}");
+    let stream = format!("/Videos/{id}/stream.mkv?Static=true&MediaSourceId={file}");
+    let range = Some("bytes=512-1023");
+    let searches = [
+        ("/Items?searchTerm=Pilot", "Items"),
+        ("/Search/Hints?searchTerm=Pilot", "SearchHints"),
+    ];
+    for (path, key) in searches {
+        let hits = client.get_json(path).await;
+        assert_eq!(hits["TotalRecordCount"], 1);
+        assert_eq!(hits[key][0]["Id"], id);
+    }
+    assert_eq!(client.get_json(&detail).await["Name"], "Pilot");
+    let (status, _, image_bytes) = client.read("GET", &image, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(image_bytes, poster);
+    assert_eq!(client.get_json(&info).await["MediaSources"][0]["Id"], file);
+    let (status, _, data) = client.read("GET", &stream, range, None).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(data, &bytes[512..1024]);
+
+    let restricted = accounts::create_user(&pool, client.admin, "Jo", "fixture".into())
+        .await
+        .unwrap();
+    accounts::set_grant(&pool, client.admin, restricted, client.library, true)
+        .await
+        .unwrap();
+    client.login = Library::login(&pool, "Jo", "phone").await;
+    assert_eq!(client.login.session.user_id, restricted);
+    assert_eq!(
+        client.get_json(&format!("/Items/{}", client.item)).await["Name"],
+        "Amber"
+    );
+    for (path, key) in searches {
+        let hits = client.get_json(path).await;
+        assert_eq!(hits["TotalRecordCount"], 0);
+        assert_eq!(hits[key], json!([]));
+    }
+    for (path, range) in [
+        (&detail, None),
+        (&image, None),
+        (&info, None),
+        (&stream, range),
+    ] {
+        let absent = path
+            .replace(&id, &Uuid::new_v4().simple().to_string())
+            .replace(&file, &Uuid::new_v4().simple().to_string());
+        let denied = client.read("GET", path, range, None).await;
+        assert_eq!(denied.0, StatusCode::NOT_FOUND, "GET {path}");
+        assert_eq!(
+            denied,
+            client.read("GET", &absent, range, None).await,
+            "GET {path}"
+        );
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn acceptance_late_reports_do_not_replace_a_newer_stop_or_extend_history(pool: PgPool) {
+    const MINUTE: i64 = 600_000_000;
+    let (movie, _) = interval(&pool).await;
+    let first = interval_info(&movie).await;
+    report_stop(&movie, movie.item, &first, 20 * MINUTE).await;
+    assert_eq!(first_resume(&movie).await, Ok(20 * MINUTE));
+    let second = interval_info(&movie).await;
+    assert_ne!(first["PlaySessionId"], second["PlaySessionId"]);
+    report_stop(&movie, movie.item, &second, 12 * MINUTE).await;
+    assert_eq!(first_resume(&movie).await, Ok(12 * MINUTE));
+    for (path, ticks) in [
+        ("/Sessions/Playing/Stopped", 20 * MINUTE),
+        ("/Sessions/Playing/Progress", 23 * MINUTE),
+    ] {
+        report(&movie, movie.item, &first, path, ticks).await;
+        assert_eq!(first_resume(&movie).await, Ok(12 * MINUTE));
+    }
+    let history: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT state, position_ticks FROM playback_sessions WHERE user_id=$1 AND item_id=$2 ORDER BY confirmation",
+    )
+    .bind(movie.user)
+    .bind(movie.item)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        history,
+        [
+            ("stopped".into(), 20 * MINUTE),
+            ("stopped".into(), 12 * MINUTE)
+        ]
+    );
 }
