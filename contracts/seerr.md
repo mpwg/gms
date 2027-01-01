@@ -109,9 +109,31 @@ at `/web/index.html`, with no redirect. Neither the administration
 interface nor a web player or app selector was reachable through them.
 
 Seerr's avatar proxy returned the same byte-identical PNG with and without
-the external address, including after credential rotation. These checks
-exercise the resources and links returned by the unmodified service over
-HTTP. They do not measure browser rendering or playback in a native app.
+the external address, including after credential rotation.
+
+## Rendered movie page
+
+After the two-account checks, a separate local test account signed in
+through **Login with Jellyfin** on the unmodified Seerr 3.5.2 web page.
+The avatar was a synthetic 48 by 48 PNG with a light diagonal cross on a
+dark background. The account menu identified the new account.
+
+Use the imported movie with TMDB ID 9761. Its details page showed
+**Available**, **Play on Jellyfin** and an icon link. The browser could
+not resolve the container hostname, so the two origins in this test
+used different addresses of the same isolated GMS container. Both public
+server information responses identified the same server.
+
+With the external URL blank, all three controls opened the internal
+address. With the second address configured, all three opened that
+address. In both cases the cross was visible in the account menu button
+and all three links used the same movie and server IDs. Each new tab
+showed a browser error page. Independent GET requests to the two target
+URLs returned empty 404 responses without a redirect. Neither action
+opened a player, app chooser or administration page. The test account
+signed out and the original connection settings were restored.
+
+Native player acceptance is a separate check.
 
 ## Requests and playback permissions
 
