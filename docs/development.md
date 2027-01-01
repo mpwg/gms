@@ -267,6 +267,49 @@ The [matching rules](../contracts/arr.md#files-outside-the-managed-catalog)
 apply within one library. These are GMS administration endpoints. They
 require an interactive session and do not accept manager keys.
 
+## Catalog languages
+
+Set the language and provider order for one library as an administrator.
+Send this JSON to `POST /Admin/Libraries/{libraryId}/TextPolicy`.
+
+```json
+{
+  "DefaultLanguage": "de",
+  "Fallbacks": ["en"],
+  "Providers": ["tmdb", "tvdb"]
+}
+```
+
+An authenticated viewer can send `{"Language":"fr"}` to
+`POST /Gms/Preferences/MetadataLanguage` for their own account.
+Use `{"Language":null}` to restore the library default. Language tags
+are case-insensitive. Configure regional variants such as `de-CH`
+explicitly. A viewer with a preference starts with that language.
+The library's ordered fallbacks apply to each field individually.
+Without a library policy, the server's metadata language is the default.
+
+The [text store](../crates/gms-store/src/metadata.rs) accepts translations
+for an existing item ID through `metadata::ingest`. A partial update
+retains fields absent from that response. At each language, a manual
+correction takes precedence, followed by providers in the configured
+order. Without a translated title, the original catalog name remains.
+Search, sort order, parent titles and episode names use the viewer's
+selection. A translation cannot move an episode or assign its number.
+
+An administrator can inspect the selected fields, their source and
+update time with `GET /Admin/Items/{itemId}/Text`. To lock a field in
+one language, POST to the same path with
+`{"Language":"de","Field":"Title","Value":"Die Insel"}`.
+The supported field names are `Title`, `OriginalTitle`, `Overview` and
+`Tagline`. POST the same language and field without a value to
+`/Admin/Items/{itemId}/Text/Unlock` to reveal the latest imported text.
+These settings endpoints are specific to GMS.
+
+For Jellyfin clients, item details include the available text. List
+requests can select `Fields=Overview,OriginalTitle,Taglines`.
+The [catalog tests](../apps/gms-server/tests/metadata.rs) use synthetic
+provider inputs. Automatic provider downloads are still in development.
+
 ## Posters
 
 The [poster API](../crates/gms-store/src/posters.rs) accepts original

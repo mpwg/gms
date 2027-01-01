@@ -27,6 +27,13 @@ pub struct Entry {
     pub season_name: Option<String>,
     pub premiere_date: Option<String>,
     pub primary_tag: Option<Uuid>,
+    // Older catalog projections used while upgrading do not expose text fields.
+    #[sqlx(default)]
+    pub overview: Option<String>,
+    #[sqlx(default)]
+    pub original_title: Option<String>,
+    #[sqlx(default)]
+    pub tagline: Option<String>,
 }
 
 #[derive(Debug, Default)]

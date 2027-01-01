@@ -310,3 +310,138 @@ async fn losing_the_last_file_hides_the_episode_and_empty_ancestors(
     }
     Ok(())
 }
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn localized_hierarchy_is_scoped_to_viewer_and_library_and_keeps_numbering(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    use gms_store::metadata::{self, Field, Provider, Translation};
+    let mut db = pool.acquire().await?;
+    let admin = user(&mut db, "admin").await?;
+    let viewer = user(&mut db, "user").await?;
+    let shows = library(&mut db, "shows", Some(viewer)).await?;
+    let (series, season, episode) = show(&mut db, shows, 1).await?;
+    let hidden = library(&mut db, "shows", None).await?;
+    let (_, _, secret) = show(&mut db, hidden, 2).await?;
+    drop(db);
+    metadata::configure(
+        &pool,
+        admin,
+        shows,
+        "en",
+        &["fr"],
+        &[Provider::Tmdb, Provider::Tvdb],
+    )
+    .await
+    .unwrap();
+    metadata::set_language(&pool, viewer, Some("de"))
+        .await
+        .unwrap();
+    for (id, language, value) in [
+        (series, "de", "Insel"),
+        (season, "fr", "Automne"),
+        (episode, "de", "Abend"),
+        (episode, "en", "Dusk"),
+        (secret, "de", "Abend"),
+    ] {
+        metadata::ingest(
+            &pool,
+            admin,
+            id,
+            Provider::Tmdb,
+            &[Translation {
+                language,
+                field: Field::Title,
+                value,
+            }],
+        )
+        .await
+        .unwrap();
+    }
+    let first = detail(&pool, viewer, episode).await?.unwrap();
+    assert_eq!(first.name, "Abend");
+    assert_eq!(first.series_name.as_deref(), Some("Insel"));
+    assert_eq!(first.season_name.as_deref(), Some("Automne"));
+    assert_eq!(first.parent_index_number, Some(2));
+    assert_eq!(first.index_number, Some(3));
+    let second = detail(&pool, admin, episode).await?.unwrap();
+    assert_eq!(second.id, first.id);
+    assert_eq!(second.name, "Dusk");
+    assert_eq!(second.series_name.as_deref(), Some("Island"));
+    assert_eq!(second.season_name.as_deref(), Some("Automne"));
+    let page = items(
+        &pool,
+        viewer,
+        &Filter {
+            search_term: Some("abend"),
+            ..Filter::default()
+        },
+    )
+    .await?;
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].id, episode);
+    assert!(detail(&pool, viewer, secret).await?.is_none());
+    let raw: String = sqlx::query_scalar("SELECT name FROM items WHERE id=$1")
+        .bind(episode)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(raw, "Sunset");
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn changing_language_also_reorders_favorites_without_rewriting_them(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    use gms_store::{
+        metadata::{self, Field, Provider, Translation},
+        user_data::{self, Update},
+    };
+    let mut db = pool.acquire().await?;
+    let admin = user(&mut db, "admin").await?;
+    let movies = library(&mut db, "movies", None).await?;
+    let first = create_item(&mut db, movies, Item::Movie, "Zulu").await?;
+    let second = create_item(&mut db, movies, Item::Movie, "Mitte").await?;
+    attach(&mut db, movies, first, 1).await?;
+    attach(&mut db, movies, second, 2).await?;
+    drop(db);
+    metadata::configure(&pool, admin, movies, "de", &[], &[Provider::Tmdb])
+        .await
+        .unwrap();
+    for id in [first, second] {
+        user_data::update(
+            &pool,
+            admin,
+            id,
+            Update {
+                is_favorite: Some(true),
+                ..Update::default()
+            },
+        )
+        .await?
+        .unwrap();
+    }
+    metadata::ingest(
+        &pool,
+        admin,
+        first,
+        Provider::Tmdb,
+        &[Translation {
+            language: "en",
+            field: Field::Title,
+            value: "Alpha",
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(user_data::favorites(&pool, admin).await?, [second, first]);
+    metadata::set_language(&pool, admin, Some("en"))
+        .await
+        .unwrap();
+    assert_eq!(user_data::favorites(&pool, admin).await?, [first, second]);
+    metadata::set_language(&pool, admin, None).await.unwrap();
+    assert_eq!(user_data::favorites(&pool, admin).await?, [second, first]);
+    Ok(())
+}

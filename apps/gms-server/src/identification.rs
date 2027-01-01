@@ -4,55 +4,27 @@
 
 use axum::{
     Json, Router,
-    extract::{FromRequest, FromRequestParts, Path, Request, State, rejection::PathRejection},
-    http::{HeaderValue, StatusCode, header, request::Parts},
+    extract::{Path, Request, State, rejection::PathRejection},
+    http::StatusCode,
     middleware::map_response,
-    response::Response,
     routing::post,
 };
-use gms_store::{
-    accounts::Role,
-    identification::{self, Entry, Error, Evidence, Outcome, ReviewReason},
-};
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json, value::RawValue};
+use gms_store::identification::{self, Entry, Error, Evidence, Outcome, ReviewReason};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{ApiResult, sessions};
+use crate::{
+    ApiResult,
+    admin::{Admin, no_store, object},
+};
 
 pub(super) fn routes() -> Router<PgPool> {
     Router::new()
         .route("/Admin/Identification", post(page))
         .route("/Admin/Files/{fileId}/Confirm", post(confirm))
         .route_layer(map_response(no_store))
-}
-
-async fn no_store(mut response: Response) -> Response {
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-}
-
-struct Admin(Uuid);
-
-impl FromRequestParts<PgPool> for Admin {
-    type Rejection = StatusCode;
-
-    async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> ApiResult<Self> {
-        let session =
-            sessions::current(pool, &parts.headers)
-                .await
-                .map_err(|status| match status {
-                    StatusCode::INTERNAL_SERVER_ERROR => StatusCode::SERVICE_UNAVAILABLE,
-                    other => other,
-                })?;
-        if session.role != Role::Admin {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        Ok(Self(session.user_id))
-    }
 }
 
 fn status(error: Error) -> StatusCode {
@@ -80,18 +52,6 @@ fn default_limit() -> u32 {
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 struct Selection {
     item_id: Uuid,
-}
-
-async fn object<T: DeserializeOwned>(request: Request) -> ApiResult<T> {
-    // Struct deserialization also accepts positional arrays. Retain the
-    // original object so duplicate fields are rejected during decoding.
-    let Json(raw) = Json::<Box<RawValue>>::from_request(request, &())
-        .await
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    if !raw.get().starts_with('{') {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    serde_json::from_str(raw.get()).map_err(|_| StatusCode::BAD_REQUEST)
 }
 
 fn evidence(value: Evidence) -> &'static str {

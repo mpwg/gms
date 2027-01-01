@@ -95,7 +95,7 @@ pub async fn update(
 
 pub async fn favorites(pool: &PgPool, actor: Uuid) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(
-        "SELECT i.id FROM gms_available_items($1) i
+        "SELECT i.id FROM gms_catalog_entries($1) i
          JOIN user_item_data d ON d.item_id = i.id AND d.user_id = $1
          WHERE d.is_favorite ORDER BY i.name, i.id",
     )

@@ -3,6 +3,7 @@
 //! Jellyfin-compatible HTTP endpoints backed by PostgreSQL.
 
 mod activation;
+mod admin;
 mod api_keys;
 mod authorization;
 mod browse;
@@ -10,6 +11,7 @@ mod direct;
 mod identification;
 mod manager_client;
 mod managers;
+mod metadata;
 mod next_up;
 mod playback;
 mod policy;
@@ -61,6 +63,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .merge(browse::routes(&pool))
         .merge(identification::routes())
         .merge(managers::routes())
+        .merge(metadata::routes())
         .merge(playback::routes())
         .merge(policy::routes())
         .merge(progress::routes())

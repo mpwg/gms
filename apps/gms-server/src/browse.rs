@@ -106,7 +106,49 @@ struct ItemTypes {
     include_item_types: Option<String>,
 }
 
+#[derive(Default)]
+struct TextFields {
+    overview: bool,
+    original_title: bool,
+    taglines: bool,
+}
+
+impl TextFields {
+    fn requested(query: &str) -> Self {
+        let mut fields = Self::default();
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if key.eq_ignore_ascii_case("fields") {
+                for field in value.split(',').map(str::trim) {
+                    fields.overview |= field.eq_ignore_ascii_case("Overview");
+                    fields.original_title |= field.eq_ignore_ascii_case("OriginalTitle");
+                    fields.taglines |= field.eq_ignore_ascii_case("Taglines");
+                }
+            }
+        }
+        fields
+    }
+
+    fn insert(&self, entry: &Entry, result: &mut Value) {
+        if self.overview
+            && let Some(value) = &entry.overview
+        {
+            result["Overview"] = json!(value);
+        }
+        if self.original_title
+            && let Some(value) = &entry.original_title
+        {
+            result["OriginalTitle"] = json!(value);
+        }
+        if self.taglines
+            && let Some(value) = &entry.tagline
+        {
+            result["Taglines"] = json!([value]);
+        }
+    }
+}
+
 pub(super) struct Catalog {
+    text_fields: TextFields,
     pub(super) pool: PgPool,
     pub(super) actor: Uuid,
     role: Role,
@@ -214,6 +256,7 @@ impl FromRequestParts<PgPool> for Catalog {
                     .any(|kind| kind.trim().eq_ignore_ascii_case("Primary"))
             });
         Ok(Self {
+            text_fields: TextFields::requested(parts.uri.query().unwrap_or_default()),
             pool: pool.clone(),
             actor: session.user_id,
             role: session.role,
@@ -317,7 +360,7 @@ async fn media_folders(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
 
 type RequestedId = Result<Path<String>, PathRejection>;
 
-async fn details(catalog: Catalog, requested: RequestedId) -> HttpResult<Json<Value>> {
+async fn details(mut catalog: Catalog, requested: RequestedId) -> HttpResult<Json<Value>> {
     let Path(requested) = requested.map_err(|_| StatusCode::BAD_REQUEST)?;
     let requested = validation::path_id("itemId", &requested)?;
     if requested == catalog.server {
@@ -327,6 +370,11 @@ async fn details(catalog: Catalog, requested: RequestedId) -> HttpResult<Json<Va
         .await
         .map_err(unavailable)?
     {
+        catalog.text_fields = TextFields {
+            overview: true,
+            original_title: true,
+            taglines: true,
+        };
         let mut result = catalog.present(&entry);
         if catalog.include_user_data() {
             let data = user_data::get(&catalog.pool, catalog.actor, requested)
@@ -365,6 +413,7 @@ impl Catalog {
         result["SeasonId"] = json!(entry.season_id.map(id));
         result["SeriesName"] = json!(entry.series_name);
         result["SeasonName"] = json!(entry.season_name);
+        self.text_fields.insert(entry, &mut result);
         if let Some(date) = &entry.premiere_date {
             result["PremiereDate"] = json!(date);
         }
