@@ -44,6 +44,8 @@ mod long_episode;
 mod long_movie;
 #[path = "playback/slots.rs"]
 mod slots;
+#[path = "playback/subtitle_delivery.rs"]
+mod subtitle_delivery;
 #[path = "support/worker.rs"]
 mod worker;
 

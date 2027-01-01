@@ -35,9 +35,26 @@ pub struct Packet {
     pub data: Vec<u8>,
 }
 
+pub enum BurnIn<'a> {
+    Ass(&'a crate::subtitle::ass::Track),
+    Pgs {
+        track: &'a crate::subtitle::pgs::Track,
+        forced_only: bool,
+    },
+}
+
+/// Apply the selected overlay at the original timestamp of each frame.
+pub fn encode_burned(frames: &[Frame8], target: Target, burn: BurnIn<'_>) -> io::Result<Encoded> {
+    batch(frames, target, Some(burn))
+}
+
 /// Encode up to two seconds of contiguous 1080p25 SDR into Annex B.
 /// Enforce the average bitrate over the complete batch, headers included.
 pub fn encode(frames: &[Frame8], target: Target) -> io::Result<Encoded> {
+    batch(frames, target, None)
+}
+
+fn batch(frames: &[Frame8], target: Target, burn: Option<BurnIn<'_>>) -> io::Result<Encoded> {
     let config = configuration(target)?;
     validate(frames, target)?;
     let mut budget =
@@ -45,6 +62,12 @@ pub fn encode(frames: &[Frame8], target: Target) -> io::Result<Encoded> {
     let mut encoder = Encoder::new(config).map_err(io::Error::other)?;
     let mut packets = Vec::with_capacity(frames.len());
     for frame in frames {
+        let painted = match &burn {
+            Some(BurnIn::Pgs { track, forced_only }) => Some(track.burn(frame, *forced_only)?),
+            Some(BurnIn::Ass(track)) => Some(track.burn(frame)?),
+            None => None,
+        };
+        let frame = painted.as_ref().unwrap_or(frame);
         let view = FrameView::I420 {
             width: frame.width as u32,
             height: frame.height as u32,

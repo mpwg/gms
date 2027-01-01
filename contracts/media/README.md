@@ -5,8 +5,20 @@
 The isolated processing tests cover [PCM and AAC-LC](audio.md),
 [Main 10 decoding and conversion](hevc-vectors.md),
 [4K to 1080p scaling](scale.md), [HDR10 to SDR conversion](hdr.md)
-and [1080p25 AVC encoding](avc.md).
+and [1080p25 AVC encoding](avc.md). A selected [ASS script](ass.md)
+or [PGS picture](pgs.md) can be composited into an SDR batch.
 The worker currently exposes only the remux path described below.
+
+The [Direct Play HTTP test](../../apps/gms-server/tests/playback/subtitle_delivery.rs)
+uses a synthetic two-second 64×48 MKV. Select German SRT, forced English
+WebVTT, French ASS and forced Japanese SUP separately. Each text file
+contains two cues. Check the original sidecar bytes, including text,
+timing and flags, and compare the entire video with its original after
+each selection. A negative control omits the SUP filename's forced
+marker. The object flag inside the SUP does not mark the entire track.
+
+Run this test against a disposable PostgreSQL cluster using
+`cargo test --locked -p gms-server --test playback subtitle_delivery -- --ignored`.
 
 ## Container inspection
 

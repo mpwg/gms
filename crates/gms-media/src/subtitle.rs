@@ -3,6 +3,9 @@
 //! Associate an external subtitle with one exact video basename.
 //! Naming alone cannot establish that the subtitle bytes can be decoded.
 
+pub mod ass;
+pub mod pgs;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Format {
     Srt,
