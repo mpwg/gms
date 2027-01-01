@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+#[path = "dependencies/runtime.rs"]
+mod runtime;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -145,6 +148,15 @@ fn selection(tree: &str) -> Result<BTreeMap<String, Selection>, Box<dyn Error>> 
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut violations = Vec::new();
+    let runtime = match args.as_slice() {
+        [] => None,
+        [flag, path] if flag == "--runtime" => {
+            Some(runtime::review(&std::fs::read(path)?, &mut violations)?)
+        }
+        _ => return Err("Usage: dependencies [--runtime <inventory.json>]".into()),
+    };
     let metadata: Metadata =
         serde_json::from_str(&cargo(&["metadata", "--locked", "--format-version", "1"])?)?;
     let selected = selection(&cargo(&[
@@ -169,7 +181,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 
     let mut report = Vec::new();
-    let mut violations = Vec::new();
     for (label, node) in &selected {
         let pkg = packages
             .get(label)
@@ -215,12 +226,21 @@ fn run() -> Result<(), Box<dyn Error>> {
     if report.is_empty() {
         return Err("The Cargo dependency tree is empty".into());
     }
-    println!("{}", json!({"packages": report, "violations": violations}));
+    let mut output = json!({"packages": report, "violations": violations});
+    if let Some(runtime) = runtime {
+        output["runtime"] = runtime;
+    }
+    println!("{output}");
     if !violations.is_empty() {
         return Err(violations.join("\n").into());
     }
     Ok(())
 }
+
+const CODECS: &[&str] = &[
+    "x264", "x265", "openh264", "dav1d", "aom", "vpx", "de265", "fdk-aac", "mp3lame", "opus",
+    "audiopus", "vorbis", "avif", "heif", "webp", "jpeg",
+];
 
 fn forbidden(name: &str) -> bool {
     let name = name.to_ascii_lowercase().replace('_', "-");
@@ -248,10 +268,6 @@ fn forbidden(name: &str) -> bool {
 
     // Rust ports can share codec names with their C counterparts.
     // Exclude only known native libraries and their bindings.
-    const CODECS: &[&str] = &[
-        "x264", "x265", "openh264", "dav1d", "aom", "vpx", "de265", "fdk-aac", "mp3lame", "opus",
-        "audiopus", "vorbis", "avif", "heif", "webp", "jpeg",
-    ];
     if matches!(name.as_str(), "x264" | "x265" | "openh264" | "dav1d") {
         return true;
     }

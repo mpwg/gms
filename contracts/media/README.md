@@ -84,7 +84,7 @@ non-empty ordered `units` array. Use the same representation on both sides.
 | --- | --- | --- |
 | `detect` | Omit | Header fields specified below |
 | `original` | Omit | One complete byte sequence at time zero. Identify the whole file, sidecar or exact original track in the oracle. Include every extension byte for Atmos and DTS:X. |
-| `remux` | Container | Each original packet payload in order, after documented packaging normalization |
+| `remux` | Container from the required matrix, currently `mp4` or `mkv` | Each original packet payload in order, after documented packaging normalization |
 | `decode` | Omit | Each complete output frame, PCM block or decoded subtitle in presentation order |
 | `filter` | Filter and output profile | Each filtered frame or PCM block |
 | `encode` | Encoder profile and settings | Each encoded access unit. The matrix covers video and audio encoders only. |
@@ -136,11 +136,28 @@ bytes observable without representing a codec bitstream.
 | `remux4k` | HEVC Main 10 HDR10 und default, TrueHD en default, DTS-HD MA fr |
 | `av1` | AV1 und default, Opus de default, WebVTT en forced |
 
-The Rust tests in [profiles.rs](../../xtask/tests/profiles.rs) supply the
-observations for [#57](https://github.com/mpwg/gms/issues/57) and the shared
-cases in [#12](https://github.com/mpwg/gms/issues/12). All real media cells
-remain open until measured with licensed sources. The following references
-identify the format work for the owners named in the report.
+Run `cargo test --locked -p xtask --test profiles` for the
+[comparison tests](../../xtask/tests/profiles.rs) for
+[#57](https://github.com/mpwg/gms/issues/57) and
+[#12](https://github.com/mpwg/gms/issues/12). The table records the
+`synthetic` controls at sample version 1 and, for observations, module
+`vector-test` version 1. The inventory checks run without observations.
+
+| Case | Result of the control | Evidence still needed |
+| --- | --- | --- |
+| #57 T1 | Both 8-bit luma units match. Main 10 stays untested. | Decoded HEVC pictures compared with full reference frames |
+| #57 T2, #12 T2 | AVC and AAC packet markers match for MKV. Reordering, a byte change or a 1 ns timestamp change fails. Unknown target containers are rejected. AV1 and Opus stay untested. | An actual remux into a compatible container and comparison of every packet |
+| #57 T3 | With a matching header, one observed frame instead of two yields the first difference at index 1. | A truncated HEVC payload read by a decoder |
+| #57 T4 | The two track tables retain all eight streams. The Rust sidecar matcher supplies SRT language and flags. A changed flag, language or PGS location fails the comparison. | Complete MP4 and MKV samples with the listed streams and independent measurements |
+| #57 T5 | Removing each of the six tracks from `remux4k` and `av1` individually opens its own row. Removing both samples also exposes the gaps. | The corresponding 4K samples and per-stage measurements |
+| #12 T1 | The Main 10 header and four original markers match independently of the missing decoder in #69. | Identification and original delivery of the same Main 10 MKV |
+| #12 T3 | A declared native codec excludes the result even when both luma units match. | Dependency and runtime audit of the actual candidate in #58 |
+
+The [generated editions](../../xtask/tests/editions.rs) use constrained
+baseline H.264 and mono AAC at 32 kHz. Their measurements do not transfer to
+the High profile and stereo AAC at 48 kHz required by `avc`. All real
+media cells remain open until measured with matching licensed sources.
+The following references identify follow-up work for the report.
 
 | Work | Follow-up | Format references |
 | --- | --- | --- |

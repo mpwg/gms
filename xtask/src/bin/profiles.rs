@@ -284,6 +284,16 @@ fn validate_samples<'a>(
             }
             let mut keys = BTreeSet::new();
             for r in &track.references {
+                if r.stage == Stage::Remux
+                    && !cases
+                        .iter()
+                        .any(|c| Some(&c.container) == r.target.as_ref())
+                {
+                    return Err(format!(
+                        "unknown remux target for {}/{}",
+                        sample.id, track.id
+                    ));
+                }
                 let needs_target = matches!(
                     r.stage,
                     Stage::Remux | Stage::Filter | Stage::Encode | Stage::Segment

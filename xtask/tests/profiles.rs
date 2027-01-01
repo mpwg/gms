@@ -74,14 +74,15 @@ fn example() -> Value {
 // #57 T2 and #12 T2. Opaque packet payloads in display order, never decoded samples.
 #[test]
 fn only_identical_ordered_packets_prove_the_requested_copy() {
-    for (first, second, want) in [
-        ("a100", "b201", "verified"),
-        ("b201", "a100", "mismatch"),
-        ("a100", "b200", "mismatch"),
+    for (first, second, pts, want) in [
+        ("a100", "b201", 20_000_000, "verified"),
+        ("b201", "a100", 20_000_000, "mismatch"),
+        ("a100", "b200", 20_000_000, "mismatch"),
+        ("a100", "b201", 20_000_001, "mismatch"),
     ] {
         let report = measure(json!([{
             "sample":"avc", "version":"1", "track":"a1", "stage":"remux", "target":"mkv",
-            "result":{"units":[{"pts_ns":0,"data":first},{"pts_ns":20000000,"data":second}]}
+            "result":{"units":[{"pts_ns":0,"data":first},{"pts_ns":pts,"data":second}]}
         }]));
         let rows = &report["rows"];
         let copy = &rows["avc/a1"]["remux"][0];
@@ -91,6 +92,21 @@ fn only_identical_ordered_packets_prove_the_requested_copy() {
         assert_eq!(rows["avc/v1"]["remux"][0]["status"], "untested");
         assert_eq!(rows["av1/a1"]["remux"][0]["status"], "untested");
     }
+}
+
+// #57 T2. A packet sequence needs a target container covered by the matrix.
+#[test]
+fn an_unknown_remux_destination_cannot_receive_copy_evidence() {
+    let mut manifest = example();
+    let avc = manifest["samples"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|sample| sample["id"] == "avc")
+        .unwrap();
+    avc["tracks"][1]["references"][0]["target"] = json!("unknown");
+    let output = run(&["-"], manifest);
+    assert!(!output.status.success() && output.stdout.is_empty());
 }
 
 // #57 T3. Header control values are independent of the two expected frames.
@@ -152,6 +168,70 @@ fn internal_and_sidecar_tracks_keep_independent_references() {
     assert_eq!(rows["avc/s1"]["encode"][0]["status"], "not_applicable");
     assert_eq!(report["scope"], "synthetic");
     assert_eq!(report["summary"]["verified"], 0);
+}
+
+// #57 T4. Exercise filename detection only. The files are not opened.
+#[test]
+fn sidecar_selection_must_match_the_language_flags_and_location() {
+    use gms_media::subtitle::{Format, sidecar};
+    for (name, expected) in [
+        ("Harbor.de.forced.srt", "verified"),
+        ("Harbor.en.forced.srt", "mismatch"),
+        ("Harbor.de.default.forced.srt", "mismatch"),
+        ("Harbor.de.srt", "mismatch"),
+    ] {
+        let track = sidecar("Harbor.mp4", name).unwrap();
+        assert_eq!(track.format, Format::Srt);
+        let report = measure(json!([{
+            "sample":"avc","version":"1","track":"s1","stage":"detect","result":{
+                "header":{"container":"mp4","profile":"SRT","language":track.language,
+                "default":track.default,"forced":track.forced,"external":true}
+            }
+        }]));
+        assert_eq!(
+            report["rows"]["avc/s1"]["detect"][0]["status"], expected,
+            "{name}"
+        );
+    }
+    let misplaced = measure(json!([{
+        "sample":"hevc8","version":"1","track":"s2","stage":"detect","result":{
+            "header":{"container":"mkv","profile":"PGS","language":"fr",
+            "default":false,"forced":true,"external":true}
+        }
+    }]));
+    assert_eq!(
+        misplaced["rows"]["hevc8/s2"]["detect"][0]["status"],
+        "mismatch"
+    );
+}
+
+// #57 T5. A single missing stream matters even when its siblings remain.
+#[test]
+fn omitting_one_required_track_opens_only_its_own_row() {
+    let baseline = catalog(example());
+    for (case, ids) in [("remux4k", ["v1", "a1", "a2"]), ("av1", ["v1", "a1", "s1"])] {
+        for id in ids {
+            let mut manifest = example();
+            let sample = manifest["samples"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|sample| sample["id"] == case)
+                .unwrap();
+            sample["tracks"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|track| track["id"] != id);
+            let report = catalog(manifest);
+            let key = format!("{case}/{id}");
+            let mut expected = baseline["open"].as_array().unwrap().clone();
+            expected.push(json!(key));
+            let actual = report["open"].as_array().unwrap();
+            assert_eq!(actual.len(), expected.len(), "{key}");
+            assert!(expected.iter().all(|row| actual.contains(row)), "{key}");
+            assert_eq!(report["rows"][&key]["detect"][0]["status"], "untested");
+        }
+    }
 }
 
 // #57 T5. Mandatory combinations exist outside the submitted manifest.
@@ -216,6 +296,7 @@ fn excluded_codec_is_reported_even_when_the_values_match() {
     }]));
     let decode = &report["rows"]["hevc8/v1"]["decode"][0];
     assert_eq!(decode["status"], "excluded");
+    assert_eq!(decode["values_match"], true);
     assert_eq!(decode["native_codec"], "example-codec 1");
     assert_eq!(report["summary"]["verified"], 0);
 }

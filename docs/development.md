@@ -236,6 +236,31 @@ The licence checker reads tracked and untracked files that Git does not ignore.
 The dependency report lists enabled packages, features, build scripts, licences,
 inactive optional dependencies and dependency paths across targets.
 
+To check a runtime inventory alongside the Cargo graph, run
+`cargo run --locked -p xtask --bin dependencies -- --runtime target/runtime.json`.
+Collect exact library paths and versions from the running processes and
+the shipped image separately. The following synthetic example records a
+host driver interface that was loaded but absent from the image.
+
+```json
+{
+  "loaded": [{"name":"/usr/lib/libvulkan.so.1","version":"1.4.0"}],
+  "shipped": [],
+  "boundaries": [
+    {"name":"/usr/lib/libvulkan.so.1","version":"1.4.0",
+     "kind":"driver","purpose":"GPU device discovery"}
+  ]
+}
+```
+
+Each reviewed `system` or `driver` entry needs a purpose and an exact
+path and version match. Known forbidden codec and tool names, unmatched
+reviews and unreviewed libraries fail the check. The tool classifies the
+supplied names. It cannot verify the completeness of an inventory, find
+renamed or statically linked code, or validate the stated purpose.
+Inspect build scripts, source, licences and executed paths separately.
+Runtime entries never establish codec support.
+
 Run `cargo test --locked -p xtask --test workspace` to verify separate builds
 with empty target directories and a locked dependency update in an isolated
 fixture. The [Jellyfin reference check](../contracts/README.md) requires a
