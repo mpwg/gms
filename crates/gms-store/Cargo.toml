@@ -14,4 +14,4 @@ thiserror = "2.0.30"
 uuid.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }

@@ -104,7 +104,7 @@ pub async fn require_admin(pool: &PgPool, actor: Uuid) -> Result<(), AccountErro
 }
 
 // Keep the authorization valid until the protected mutation commits.
-async fn admin_transaction(
+pub(crate) async fn admin_transaction(
     pool: &PgPool,
     actor: Uuid,
 ) -> Result<Transaction<'_, Postgres>, AccountError> {
