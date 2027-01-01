@@ -1,0 +1,56 @@
+[
+  {"id":"avc","container":"mp4","tracks":[
+    {"id":"v1","kind":"video","profile":"H.264 High 8-bit 1920x1080 SDR","decoder":75},
+    {"id":"a1","kind":"audio","profile":"AAC LC 2.0 48kHz","decoder":68},
+    {"id":"s1","kind":"subtitle","profile":"SRT","decoder":73,"external":true}
+  ]},
+  {"id":"avc4k","container":"mkv","tracks":[
+    {"id":"v1","kind":"video","profile":"H.264 High 8-bit 3840x2160 SDR","decoder":75},
+    {"id":"a1","kind":"audio","profile":"FLAC 5.1 24-bit 48kHz","decoder":68}
+  ]},
+  {"id":"hevc8","container":"mkv","tracks":[
+    {"id":"v1","kind":"video","profile":"HEVC Main 8-bit 3840x2160 SDR","decoder":75},
+    {"id":"a1","kind":"audio","profile":"AC-3 5.1 48kHz","decoder":68},
+    {"id":"a2","kind":"audio","profile":"DTS Core 5.1 48kHz","decoder":68},
+    {"id":"s1","kind":"subtitle","profile":"ASS","decoder":73},
+    {"id":"s2","kind":"subtitle","profile":"PGS","decoder":74}
+  ]},
+  {"id":"hevc8-mp4","container":"mp4","tracks":[
+    {"id":"v1","kind":"video","profile":"HEVC Main 8-bit 1920x1080 SDR","decoder":75},
+    {"id":"a1","kind":"audio","profile":"E-AC-3 5.1 48kHz","decoder":68}
+  ]},
+  {"id":"hevc10","container":"mkv","tracks":[
+    {"id":"v1","kind":"video","profile":"HEVC Main 10 10-bit 3840x2160 SDR","decoder":69}
+  ]},
+  {"id":"remux4k","container":"mkv","tracks":[
+    {"id":"v1","kind":"video","profile":"HEVC Main 10 10-bit 3840x2160 HDR10","decoder":69},
+    {"id":"a1","kind":"audio","profile":"TrueHD 7.1 48kHz","decoder":65},
+    {"id":"a2","kind":"audio","profile":"DTS-HD MA 7.1 48kHz","decoder":68}
+  ]},
+  {"id":"hdr10plus","container":"mp4","tracks":[
+    {"id":"v1","kind":"video","profile":"HEVC Main 10 10-bit 3840x2160 HDR10+","decoder":69},
+    {"id":"a1","kind":"audio","profile":"E-AC-3 Atmos 5.1 48kHz","decoder":68}
+  ]},
+  {"id":"dv5","container":"mp4","tracks":[
+    {"id":"v1","kind":"video","profile":"HEVC 10-bit 3840x2160 Dolby Vision 5","decoder":76}
+  ]},
+  {"id":"dv7","container":"mkv","tracks":[
+    {"id":"v1","kind":"video","profile":"HEVC 10-bit 3840x2160 Dolby Vision 7","decoder":76},
+    {"id":"a1","kind":"audio","profile":"TrueHD Atmos 7.1 48kHz","decoder":68},
+    {"id":"a2","kind":"audio","profile":"DTS-HD MA DTS:X 7.1 48kHz","decoder":68}
+  ]},
+  {"id":"dv8-1","container":"mkv","tracks":[
+    {"id":"v1","kind":"video","profile":"HEVC 10-bit 3840x2160 Dolby Vision 8.1","decoder":76}
+  ]},
+  {"id":"dv8-4","container":"mp4","tracks":[
+    {"id":"v1","kind":"video","profile":"HEVC 10-bit 3840x2160 Dolby Vision 8.4","decoder":76}
+  ]},
+  {"id":"av1","container":"mkv","tracks":[
+    {"id":"v1","kind":"video","profile":"AV1 Main 8-bit 3840x2160 SDR","decoder":75},
+    {"id":"a1","kind":"audio","profile":"Opus 2.0 48kHz","decoder":68},
+    {"id":"s1","kind":"subtitle","profile":"WebVTT","decoder":73}
+  ]},
+  {"id":"av1-mp4","container":"mp4","tracks":[
+    {"id":"v1","kind":"video","profile":"AV1 Main 10-bit 3840x2160 HDR10","decoder":75}
+  ]}
+]

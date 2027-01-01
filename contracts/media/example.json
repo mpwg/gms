@@ -1,0 +1,94 @@
+{
+  "scope": "synthetic",
+  "samples": [
+    {
+      "id": "hevc8", "version": "1", "container": "mkv",
+      "source": "GMS control vectors", "rights": "AGPL-3.0-or-later",
+      "oracle": "Track table in README. Alternating limited black and white luma, 25 Hz. The filter averages adjacent samples with half-up rounding.",
+      "tracks": [
+        {
+          "id": "v1", "profile": "HEVC Main 8-bit 3840x2160 SDR",
+          "language": "und", "default": true, "forced": false, "external": false,
+          "references": [
+            {"stage":"decode","units":[{"pts_ns":0,"data":"10eb"},{"pts_ns":40000000,"data":"eb10"}]},
+            {"stage":"filter","target":"1080p-sdr","units":[{"pts_ns":0,"data":"7e"}]},
+            {"stage":"filter","target":"720p-sdr","units":[{"pts_ns":0,"data":"7e"}]}
+          ]
+        },
+        {"id":"a1","profile":"AC-3 5.1 48kHz","language":"de","default":true,"forced":false,"external":false,"references":[]},
+        {"id":"a2","profile":"DTS Core 5.1 48kHz","language":"en","default":false,"forced":false,"external":false,"references":[]},
+        {"id":"s1","profile":"ASS","language":"de","default":true,"forced":false,"external":false,"references":[]},
+        {"id":"s2","profile":"PGS","language":"fr","default":false,"forced":true,"external":false,"references":[]}
+      ]
+    },
+    {
+      "id": "hevc10", "version": "1", "container": "mkv",
+      "source": "GMS control vectors", "rights": "AGPL-3.0-or-later",
+      "oracle": "Alternating black and white, 10-bit limited luma, 25 Hz, big-endian. Original byte control is 0, 1, 2, 255.",
+      "tracks": [
+        {
+          "id": "v1", "profile": "HEVC Main 10 10-bit 3840x2160 SDR",
+          "language": "und", "default": true, "forced": false, "external": false,
+          "references": [
+            {"stage":"original","units":[{"pts_ns":0,"data":"000102ff"}]},
+            {"stage":"decode","units":[{"pts_ns":0,"data":"004003ac"},{"pts_ns":40000000,"data":"03ac0040"}]}
+          ]
+        }
+      ]
+    },
+    {
+      "id":"avc","version":"1","container":"mp4",
+      "source":"GMS control vectors","rights":"AGPL-3.0-or-later",
+      "oracle":"Track table in README. Audio tags A1/0 then B2/1 at 20 ms intervals. Video tags C3/0 then D4/1 at 40 ms intervals.",
+      "tracks":[
+        {"id":"v1","profile":"H.264 High 8-bit 1920x1080 SDR","language":"und","default":true,"forced":false,"external":false,
+          "references":[{"stage":"remux","target":"mkv","units":[{"pts_ns":0,"data":"c300"},{"pts_ns":40000000,"data":"d401"}]}]},
+        {"id":"a1","profile":"AAC LC 2.0 48kHz","language":"en","default":true,"forced":false,"external":false,
+          "references":[{"stage":"remux","target":"mkv","units":[{"pts_ns":0,"data":"a100"},{"pts_ns":20000000,"data":"b201"}]}]},
+        {"id":"s1","profile":"SRT","language":"de","default":false,"forced":true,"external":true,"references":[]}
+      ]
+    },
+    {
+      "id":"remux4k","version":"1","container":"mkv",
+      "source":"GMS control vectors","rights":"AGPL-3.0-or-later",
+      "oracle":"Track table in README. HDR remux inventory only.",
+      "tracks":[
+        {"id":"v1","profile":"HEVC Main 10 10-bit 3840x2160 HDR10","language":"und","default":true,"forced":false,"external":false,"references":[]},
+        {"id":"a1","profile":"TrueHD 7.1 48kHz","language":"en","default":true,"forced":false,"external":false,"references":[]},
+        {"id":"a2","profile":"DTS-HD MA 7.1 48kHz","language":"fr","default":false,"forced":false,"external":false,"references":[]}
+      ]
+    },
+    {
+      "id":"hdr10plus","version":"1","container":"mp4",
+      "source":"GMS control vectors","rights":"AGPL-3.0-or-later",
+      "oracle":"Base marker 01 followed by extension marker A0.",
+      "tracks":[
+        {"id":"v1","profile":"HEVC Main 10 10-bit 3840x2160 HDR10+","language":"und","default":true,"forced":false,"external":false,"references":[]},
+        {"id":"a1","profile":"E-AC-3 Atmos 5.1 48kHz","language":"de","default":true,"forced":false,"external":false,
+          "references":[{"stage":"original","units":[{"pts_ns":0,"data":"01a0"}]}]}
+      ]
+    },
+    {
+      "id":"dv7","version":"1","container":"mkv",
+      "source":"GMS control vectors","rights":"AGPL-3.0-or-later",
+      "oracle":"Base marker 01 followed by extension marker A1 on the first track or D0 on the second.",
+      "tracks":[
+        {"id":"v1","profile":"HEVC 10-bit 3840x2160 Dolby Vision 7","language":"und","default":true,"forced":false,"external":false,"references":[]},
+        {"id":"a1","profile":"TrueHD Atmos 7.1 48kHz","language":"de","default":true,"forced":false,"external":false,
+          "references":[{"stage":"original","units":[{"pts_ns":0,"data":"01a1"}]}]},
+        {"id":"a2","profile":"DTS-HD MA DTS:X 7.1 48kHz","language":"en","default":false,"forced":false,"external":false,
+          "references":[{"stage":"original","units":[{"pts_ns":0,"data":"01d0"}]}]}
+      ]
+    },
+    {
+      "id":"av1","version":"1","container":"mkv",
+      "source":"GMS control vectors","rights":"AGPL-3.0-or-later",
+      "oracle":"Track table in README. AV1 inventory only.",
+      "tracks":[
+        {"id":"v1","profile":"AV1 Main 8-bit 3840x2160 SDR","language":"und","default":true,"forced":false,"external":false,"references":[]},
+        {"id":"a1","profile":"Opus 2.0 48kHz","language":"de","default":true,"forced":false,"external":false,"references":[]},
+        {"id":"s1","profile":"WebVTT","language":"en","default":false,"forced":true,"external":false,"references":[]}
+      ]
+    }
+  ]
+}

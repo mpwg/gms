@@ -15,4 +15,4 @@ cargo build --locked -p gms-server -p gms-transcoder
 cargo test --workspace --locked
 ```
 
-[Development](docs/development.md) · [Jellyfin API checks](contracts/README.md) · [AGPL-3.0-or-later](LICENSE)
+[Development](docs/development.md) · [Jellyfin API checks](contracts/README.md) · [Media profiles](contracts/media/README.md) · [AGPL-3.0-or-later](LICENSE)

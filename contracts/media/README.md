@@ -1,0 +1,129 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+
+# Media profile comparisons
+
+`profiles` compares a Rust module's observations with independent reference
+values. It reads JSON and emits one JSON report. It does not open media files,
+run codecs, approve modules or measure real-time performance.
+
+Run from the workspace root. The first command shows every missing sample.
+The second loads synthetic references without making any observations.
+
+```sh
+cargo run --locked -p xtask --bin profiles
+cargo run --locked -p xtask --bin profiles -- contracts/media/example.json
+```
+
+To exercise the comparison, submit a deliberately short result on stdin.
+
+```sh
+cargo run --locked -p xtask --bin profiles -- contracts/media/example.json - <<'JSON'
+{
+  "scope": "synthetic",
+  "module": "vector-test",
+  "version": "1",
+  "observations": [{
+    "sample": "hevc8", "version": "1", "track": "v1", "stage": "decode",
+    "result": {"units": [{"pts_ns": 0, "data": "10eb"}]}
+  }]
+}
+JSON
+```
+
+The `hevc8/v1` decode cell reports `mismatch` at index 1. The corresponding
+`hevc10/v1` cell stays `untested`. A valid report exits successfully even when
+it contains gaps or mismatches. Input errors exit unsuccessfully without a
+report. Either input can be a file or `-` for stdin, once per invocation.
+
+## Samples and references
+
+[required.json](required.json) is compiled into the CLI. Each case fixes a
+container and required tracks. Each track has an ID, kind, exact profile,
+external flag (default false) and decoder issue number. Add separate rows
+for new bit depths, channel layouts and Dolby Vision profiles. Every missing
+track remains in `rows` and appears in `open`, including when the entire case
+is absent. The requirements are independent of the supplied samples.
+
+Use [example.json](example.json) as the manifest template. For an actual
+measurement, use `scope` = `media` in both inputs. Keep the inputs outside
+version control and use public identifiers. The report repeats sample metadata
+and reasons. Retain the exact source revision and independent reference
+procedure under `source`, `version` and `oracle`, and the permitted use under
+`rights`. Change the version when the source bytes or the oracle changes.
+The CLI checks these fields for presence. The operator must verify provenance,
+rights and independence.
+
+Each sample identifies a required case by `id` and `container`. Each track's
+`id`, `profile`, `language`, `default`, `forced` and `external` form its detection
+reference. An empty `references` list supplies only that reference. For other
+stages add one reference per stage and target. Each reference contains a
+non-empty ordered `units` array. Use the same representation on both sides.
+
+| Stage | Target | Reference unit |
+| --- | --- | --- |
+| `detect` | Omit | Header fields specified below |
+| `original` | Omit | One complete byte sequence at time zero. Identify the whole file, sidecar or exact original track in the oracle. Include every extension byte for Atmos and DTS:X. |
+| `remux` | Container | Each original packet payload in order, after documented packaging normalization |
+| `decode` | Omit | Each complete output frame, PCM block or decoded subtitle in presentation order |
+| `filter` | Filter and output profile | Each filtered frame or PCM block |
+| `encode` | Encoder profile and settings | Each encoded access unit. The matrix covers video and audio encoders only. |
+| `segment` | Delivery profile | Each initialization or media segment in playlist order |
+
+A unit pairs a signed integer presentation time `pts_ns` in nanoseconds with
+`data`. Supply raw bytes as lowercase hexadecimal or a precomputed SHA-256
+digest as `sha256:` followed by 64 lowercase hex digits. Compare like with
+like. The CLI compares the supplied values exactly, including times, order
+and count. Generate observations with Rust. For real tests, document time
+conversion, channel order, pixel layout, colour metadata, padding and digest
+coverage in the oracle. An isolated packet or sampled pixel cannot establish
+a full-file or complete-frame comparison.
+
+## Measurements and results
+
+Use one run per module build. The top-level `version` identifies that build.
+Each observation must match the sample ID, sample version, track, stage and
+target of one cell. Omit unmeasured cells. Duplicate, stale or unmatched
+observations are errors. Supply one of the following shapes for `result`.
+
+- `{"header":{"container":"mkv","profile":"HEVC Main 8-bit 3840x2160 SDR","language":"und","default":true,"forced":false,"external":false}}` compares all six properties for detection.
+- `{"units":[{"pts_ns":0,"data":"10eb"}]}` compares the complete sequence with its independent reference. An empty observed array reports a mismatch.
+- `{"missing":"no Main 10 decoder"}` records a known gap and its reason. The issue number comes from the matrix.
+
+Each column lists cells by target. `verified` means that the supplied values
+matched in this scope. `mismatch` records a difference, with expected and
+actual counts and the first differing zero-based index for sequences.
+`missing`, `untested` and `not_applicable` never count as verified.
+If an active native codec was identified, set `native_codec` on that
+observation to its name and version. The report records `excluded` and
+`values_match` separately. The CLI cannot detect omitted dependencies.
+Every release still needs the build, licence, runtime and image checks in
+[#58](https://github.com/mpwg/gms/issues/58). No cell implies release approval.
+
+## Synthetic controls and follow-up work
+
+The version 1 controls are hand-specified values for testing the comparator.
+They contain no encoded media. For the two luma frames, black and white
+alternate at 25 Hz. Their 8-bit values are 16 and 235, and their 10-bit values
+are 64 and 940 in big-endian order. The filter control rounds 125.5 to 126.
+The audio extension controls use an arbitrary second byte. They make dropped
+bytes observable without representing a codec bitstream.
+
+| Input | Expected track selection in order |
+| --- | --- |
+| `avc` | H.264 und default, AAC en default, external SRT de forced |
+| `hevc8` | HEVC und default, AC-3 de default, DTS en, ASS de default, PGS fr forced |
+| `remux4k` | HEVC Main 10 HDR10 und default, TrueHD en default, DTS-HD MA fr |
+| `av1` | AV1 und default, Opus de default, WebVTT en forced |
+
+The Rust tests in [profiles.rs](../../xtask/tests/profiles.rs) supply the
+observations for [#57](https://github.com/mpwg/gms/issues/57) and the shared
+cases in [#12](https://github.com/mpwg/gms/issues/12). All real media cells
+remain open until measured with licensed sources. The following references
+identify the format work for the owners named in the report.
+
+| Work | Follow-up | Format references |
+| --- | --- | --- |
+| Detection, original delivery and remux | #38, #39, #42, #54, #63 | ISO/IEC 14496-12 and [Matroska RFC 9559](https://www.rfc-editor.org/rfc/rfc9559.html) |
+| HEVC Main 10, other video profiles, HDR transforms and H.264 output | #69–72, #75, #76 | [H.265](https://www.itu.int/itu-t/recommendations/rec.aspx?rec=H.265), [H.264](https://www.itu.int/itu-t/recommendations/rec.aspx?rec=H.264), [AV1](https://aomediacodec.github.io/av1-spec/) |
+| TrueHD, PCM processing, AAC output and remaining audio profiles | #65–68 | ISO/IEC 14496-3, [FLAC RFC 9639](https://www.rfc-editor.org/rfc/rfc9639.html), [Opus RFC 6716](https://www.rfc-editor.org/rfc/rfc6716.html). Vendor extensions need their own authorized vectors. |
+| Subtitle rendering and HLS | #73, #74, #64 | [WebVTT](https://www.w3.org/TR/webvtt1/) and [HLS RFC 8216](https://www.rfc-editor.org/rfc/rfc8216.html) |
