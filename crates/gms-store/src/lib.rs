@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 pub mod accounts;
 pub mod catalog;
+pub mod scan;
 pub mod sessions;
 pub mod startup;
 

@@ -102,5 +102,12 @@ components. Each lookup opens the path relative to the preceding directory
 descriptor. Scans ignore symlinks, special files and extensions other than
 MP4 and MKV. A failed read aborts the scan.
 
+The scanner compares the root's device and inode before publishing
+changes. A different mount or a concurrent scan leaves the previous
+catalog intact. File identity uses device, inode, length and modification
+time. Unique matches retain edition links across renames. Replacements
+and ambiguous moves remain unassigned until reviewed. A scan does not
+identify titles from filenames.
+
 Run `cargo test --locked -p gms-files` for repeated scans, symlink checks,
 file replacement and resource limits.

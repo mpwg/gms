@@ -477,7 +477,10 @@ name = "gms-store"
 version = "0.1.0"
 dependencies = [
  "gms-auth",
+ "gms-files",
+ "gms-media",
  "sqlx",
+ "tempfile",
  "thiserror",
  "tokio",
  "uuid",

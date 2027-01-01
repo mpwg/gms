@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Reconcile a complete, read-only snapshot of one media root.
+//! Never infer a title or a cut from a filename.
+
+use std::{collections::HashMap, path::Path, time::UNIX_EPOCH};
+
+use gms_files::Source;
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+use crate::{
+    accounts::{self, AccountError},
+    catalog::{self, Track, TrackKind},
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ScanError {
+    #[error("administrator access required")]
+    Permission(#[from] AccountError),
+    #[error("media scan could not complete")]
+    Read(#[from] std::io::Error),
+    #[error("a newer scan or a different media root was detected")]
+    Stale,
+    #[error("invalid media metadata or relative path")]
+    Invalid,
+    #[error("could not update the media catalog")]
+    Database(#[from] sqlx::Error),
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct Stamp {
+    device: i64,
+    inode: i64,
+    bytes: i64,
+    modified: i64,
+}
+
+impl Stamp {
+    fn from_source(file: &Source) -> Result<Self, ScanError> {
+        let modified = file
+            .modified
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| ScanError::Invalid)?;
+        Ok(Self {
+            // Device and inode are opaque 64-bit keys. Preserve their bit patterns.
+            device: file.device as i64,
+            inode: file.inode as i64,
+            bytes: i64::try_from(file.bytes).map_err(|_| ScanError::Invalid)?,
+            modified: i64::try_from(modified.as_nanos()).map_err(|_| ScanError::Invalid)?,
+        })
+    }
+}
+
+/// A completed scan publishes all changes or none. A path change with a
+/// unique, unchanged file identity retains existing links. Ambiguous changes
+/// produce new sources requiring review, with old associations left intact.
+pub async fn scan_root(pool: &PgPool, actor: Uuid, root: Uuid) -> Result<(), ScanError> {
+    accounts::require_admin(pool, actor).await?;
+    let (library, path, generation): (Uuid, String, i64) =
+        sqlx::query_as("SELECT library_id,path,scan_generation FROM media_roots WHERE id=$1")
+            .bind(root)
+            .fetch_one(pool)
+            .await?;
+    // No locks or database connections are held while reading the media tree.
+    let directory = std::path::PathBuf::from(&path);
+    let (key, sources) = tokio::task::spawn_blocking(move || snapshot(&directory))
+        .await
+        .map_err(|_| ScanError::Stale)??;
+    let mut tx = accounts::admin_transaction(pool, actor).await?;
+    let changed = sqlx::query(
+        "UPDATE media_roots SET scan_generation=scan_generation+1,fs_device=$5,fs_inode=$6
+         WHERE id=$1 AND library_id=$2 AND path=$3 AND scan_generation=$4 AND
+         (fs_device IS NULL OR (fs_device=$5 AND fs_inode=$6))",
+    )
+    .bind(root)
+    .bind(library)
+    .bind(path)
+    .bind(generation)
+    .bind(key.0 as i64)
+    .bind(key.1 as i64)
+    .execute(&mut *tx)
+    .await?;
+    if changed.rows_affected() != 1 {
+        return Err(ScanError::Stale);
+    }
+    reconcile(&mut tx, root, library, sources).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+fn snapshot(path: &Path) -> Result<((u64, u64), Vec<Source>), ScanError> {
+    let key = gms_files::root_key(path)?;
+    let sources = gms_files::scan(path)?;
+    if gms_files::root_key(path)? != key {
+        return Err(ScanError::Stale);
+    }
+    Ok((key, sources))
+}
+
+async fn reconcile(
+    db: &mut PgConnection,
+    root: Uuid,
+    library: Uuid,
+    sources: Vec<Source>,
+) -> Result<(), ScanError> {
+    let old: Vec<(Uuid, String, i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT id,relative_path,fs_device,fs_inode,byte_length,modified_ns
+         FROM media_files WHERE root_id=$1 AND fs_device IS NOT NULL",
+    )
+    .bind(root)
+    .fetch_all(&mut *db)
+    .await?;
+    let mut known: HashMap<Stamp, HashMap<String, Uuid>> = HashMap::new();
+    for (id, path, device, inode, bytes, modified) in old {
+        known
+            .entry(Stamp {
+                device,
+                inode,
+                bytes,
+                modified,
+            })
+            .or_default()
+            .insert(path, id);
+    }
+    let mut counts = HashMap::new();
+    for source in &sources {
+        *counts.entry(Stamp::from_source(source)?).or_insert(0usize) += 1;
+    }
+    // Free paths in the transaction before processing moves, including swaps.
+    sqlx::query("UPDATE media_files SET available=false WHERE root_id=$1 AND available")
+        .bind(root)
+        .execute(&mut *db)
+        .await?;
+    for file in sources {
+        let stamp = Stamp::from_source(&file)?;
+        let path = file.relative.to_str().ok_or(ScanError::Invalid)?;
+        let id = known
+            .get(&stamp)
+            .and_then(|candidates| {
+                if counts[&stamp] == 1 && candidates.len() == 1 {
+                    candidates.values().next()
+                } else {
+                    candidates.get(path)
+                }
+            })
+            .copied()
+            .unwrap_or_else(Uuid::new_v4);
+        catalog::save_file(db, library, root, id, path).await?;
+        let duration = file
+            .inspection
+            .duration
+            .map(|v| i64::try_from(v.as_nanos()))
+            .transpose()
+            .map_err(|_| ScanError::Invalid)?;
+        sqlx::query(
+            "UPDATE media_files SET fs_device=$2,fs_inode=$3,byte_length=$4,
+                     modified_ns=$5,duration_ns=$6 WHERE id=$1",
+        )
+        .bind(id)
+        .bind(stamp.device)
+        .bind(stamp.inode)
+        .bind(stamp.bytes)
+        .bind(stamp.modified)
+        .bind(duration)
+        .execute(&mut *db)
+        .await?;
+        save_tracks(db, id, &file.inspection.tracks).await?;
+    }
+    Ok(())
+}
+
+async fn save_tracks(
+    db: &mut PgConnection,
+    file: Uuid,
+    tracks: &[gms_media::Track],
+) -> Result<(), ScanError> {
+    let mut numbers = Vec::with_capacity(tracks.len());
+    for input in tracks {
+        let number = i64::try_from(input.number).map_err(|_| ScanError::Invalid)?;
+        numbers.push(number);
+        let kind = match input.kind {
+            gms_media::Kind::Video => TrackKind::Video,
+            gms_media::Kind::Audio => TrackKind::Audio,
+            gms_media::Kind::Subtitle => TrackKind::Subtitle,
+            gms_media::Kind::Other => TrackKind::Other,
+        };
+        let track = Track {
+            number,
+            kind,
+            codec: input.codec.as_deref(),
+            profile: input.profile.as_deref(),
+            language: input.language.as_deref(),
+            name: input.name.as_deref(),
+            enabled: input.enabled,
+            original: input.original,
+            is_default: input.default,
+            forced: input.forced,
+            width: input.video.as_ref().and_then(|v| v.width).map(i64::from),
+            height: input.video.as_ref().and_then(|v| v.height).map(i64::from),
+        };
+        catalog::save_track(db, file, &track).await?;
+    }
+    sqlx::query("DELETE FROM tracks WHERE file_id=$1 AND NOT(number=ANY($2))")
+        .bind(file)
+        .bind(&numbers)
+        .execute(&mut *db)
+        .await?;
+    Ok(())
+}

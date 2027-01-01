@@ -9,9 +9,13 @@ publish.workspace = true
 
 [dependencies]
 gms-auth.workspace = true
+gms-files = { path = "../gms-files" }
+gms-media = { path = "../gms-media" }
 sqlx.workspace = true
 thiserror = "2.0.30"
+tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tempfile = "3.27.0"
 tokio = { workspace = true, features = ["time"] }

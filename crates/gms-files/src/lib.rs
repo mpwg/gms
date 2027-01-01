@@ -83,6 +83,12 @@ fn root_directory(root: &Path) -> io::Result<OwnedFd> {
     descend(start, path)
 }
 
+/// Identify the opened directory so a missing mount cannot look like an empty library.
+pub fn root_key(root: &Path) -> io::Result<(u64, u64)> {
+    let metadata = File::from(root_directory(root)?).metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 fn regular_file(parent: impl AsFd, name: &OsStr) -> io::Result<(File, Metadata)> {
     let file = File::from(child(parent, name, OFlags::empty())?);
     let metadata = file.metadata()?;
