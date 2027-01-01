@@ -3,7 +3,8 @@
 # Media profile comparisons
 
 The isolated processing tests cover [PCM and AAC-LC](audio.md),
-[4K to 1080p scaling](scale.md) and [HDR10 to SDR conversion](hdr.md).
+[4K to 1080p scaling](scale.md), [HDR10 to SDR conversion](hdr.md)
+and [1080p25 AVC encoding](avc.md).
 The worker currently exposes only the remux path described below.
 
 ## Container inspection

@@ -8,8 +8,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+h264r-common = { version = "0.2.1", default-features = false }
+h264r-encoder = { version = "0.2.1", default-features = false }
 ruaac = { version = "0.2.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+rust_h264 = "0.6.1"
 symphonia-codec-aac = { version = "0.6.1", default-features = false }
 symphonia-core = { version = "0.6.1", default-features = false }

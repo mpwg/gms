@@ -538,7 +538,10 @@ dependencies = [
 name = "gms-media"
 version = "0.1.0"
 dependencies = [
+ "h264r-common",
+ "h264r-encoder",
  "ruaac",
+ "rust_h264",
  "symphonia-codec-aac",
  "symphonia-core",
 ]
@@ -611,6 +614,21 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "h264r-common"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2de1dfe5f65c19fe4d1e9fccf895d5fd037fa89f8114d195675850f143b68795"
+
+[[package]]
+name = "h264r-encoder"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "279b94bb550c3a9d87ee3954c3631bba3e6ad2e77df807dd8b89a6299c9b966d"
+dependencies = [
+ "h264r-common",
 ]
 
 [[package]]
@@ -1223,6 +1241,12 @@ name = "ruaac"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc45b4c3b8c69502aa5ed9c9f08370b9063d9a45e8f0d62c67657db51526871e"
+
+[[package]]
+name = "rust_h264"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49a852e1544c48fba7d072620420c602f195092e3774655584ef5e4e6fd056a9"
 
 [[package]]
 name = "rustix"

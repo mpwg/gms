@@ -4,6 +4,7 @@
 
 use std::io;
 
+pub mod avc;
 pub mod hdr;
 pub mod scale;
 
