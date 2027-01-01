@@ -1,17 +1,15 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 
-# Jellyfin-Vertrag
+# Jellyfin API checks
 
-Der Ausgangsstand verbindet [Server 12.4](https://github.com/jellyfin/jellyfin/releases/tag/v12.4)
-mit der [OpenAPI-Beschreibung 12.4.0](https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json).
-Die Datei [jellyfin.tsv](jellyfin.tsv) gibt für jede Methode und Pfadvorlage
-die zugehörige Operations-ID, die Kennzeichnung veralteter Aufrufe und die
-zuständige Teilaufgabe aus [#2](https://github.com/mpwg/gms/issues/2) an.
+The baseline pairs [Jellyfin 12.4](https://github.com/jellyfin/jellyfin/releases/tag/v12.4)
+with [OpenAPI 12.4.0](https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json).
+Each row in [jellyfin.tsv](jellyfin.tsv) maps one HTTP method and path template
+to its operation ID, deprecation flag and owning [issue](https://github.com/mpwg/gms/issues/2).
 
-## Reproduzieren
+## Verify the baseline
 
-Die folgenden Befehle im Projektstamm laden nur die veröffentlichte Schnittstelle.
-Die Download-Datei bleibt ausserhalb des versionierten Projektbestands.
+Run from the repository root. The downloaded specification stays in `target/`.
 
 ```sh
 mkdir -p target/reference
@@ -21,27 +19,20 @@ cargo run --locked -p xtask --bin inventory -- target/reference/jellyfin-12.4.js
 cargo test --locked -p xtask --test inventory -- --ignored
 ```
 
-Der Referenztest prüft 364 HTTP-Operationen auf 294 Pfaden, darunter
-12 veraltete Aufrufe, und die Aufteilung auf 23 Teilaufgaben. Die
-Offline-Tests prüfen veränderte Verträge mit eigenen Beispielen. Das
-Inventar setzt den Status anfangs für jede Operation auf «ungeprüft».
-Eine bestandene Zuordnungsprüfung belegt noch keine erfolgreiche Wiedergabe.
+The reference test checks 364 operations on 294 paths, including 12 deprecated
+operations, across 23 issues. Every operation starts untested. The inventory
+tracks ownership. Compatibility requires observed behaviour on both servers.
 
-## Versionswechsel
+## Compare versions
 
-1. [Aktuelles Release](https://github.com/jellyfin/jellyfin/releases/latest)
-   mit dem erfassten Stand vergleichen und die passende Beschreibung
-   versioniert speichern. Den vorherigen Stand für den Vergleich behalten.
-2. Die Tabelle anhand der gemeldeten Differenzen aktualisieren. Die
-   Spalten sind durch Tabulatoren getrennt. Jedes Paar aus Methode und
-   Pfad braucht genau eine fachliche Zuständigkeit. Werden neue Issues
-   aufgenommen, die erlaubten Nummern und die unabhängigen Erwartungen
-   im Referenztest aktualisieren.
-3. Dem Programm `inventory` die vorherige JSON-Datei als drittes Argument
-   übergeben. Im Feld `changes` erscheinen neue und entfallene Operationen
-   und geänderte Felder, auch hinter lokalen Schema-Verweisen. Externe
-   Verweise werden nicht nachgeladen.
-4. Rechte, Status, Header, Nutzdaten und Folgezustand an der unveränderten
-   Serverversion prüfen. Zusätzliche WebSocket-Ereignisse, HLS-Segmente,
-   Streaming-Adressen und ältere Clientrouten separat nachweisen. Nur
-   bereinigte, synthetische Beispiele veröffentlichen.
+1. Check the [latest stable release](https://github.com/jellyfin/jellyfin/releases/latest).
+   Keep the previous specification and save the new one under a distinct filename.
+2. Update the tab-separated mapping. Each method and path pair must have exactly
+   one owner. When adding an issue, update the accepted issue numbers and the
+   independent expectations in the reference test.
+3. Pass the previous JSON file as a third argument to `inventory`. The output
+   lists added and removed operations and changed fields under `changes`. Local
+   schema references are followed. External references are never fetched.
+4. Compare permissions, status, headers, payloads and state changes against the
+   unmodified server. Track WebSocket events, HLS segments, stream URLs and older
+   client routes separately. Publish only sanitised synthetic fixtures.

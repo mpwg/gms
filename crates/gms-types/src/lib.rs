@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Gemeinsame Schnittstellentypen für Server und Transcoder.
+//! Interface types shared by the server and transcoder.
 
-/// Die separat baubaren Programme des Media Servers.
+/// Independently built media server programs.
 pub enum Component {
     Server,
     Transcoder,
 }
 
 impl Component {
-    /// Name des Binärziels im Cargo-Workspace.
+    /// Name of the binary target in the Cargo workspace.
     pub const fn binary_name(self) -> &'static str {
         match self {
             Self::Server => "gms-server",
