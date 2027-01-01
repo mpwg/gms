@@ -7,10 +7,31 @@ use uuid::Uuid;
 
 use crate::{browse::Entry, user_data::UserData};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum VideoKinds {
+    #[default]
+    Both,
+    Movies,
+    Episodes,
+    Neither,
+}
+
+impl VideoKinds {
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::Both => &["movie", "episode"],
+            Self::Movies => &["movie"],
+            Self::Episodes => &["episode"],
+            Self::Neither => &[],
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Filter<'a> {
     pub parent_id: Option<Uuid>,
     pub search_term: Option<&'a str>,
+    pub kinds: VideoKinds,
     pub start_index: u32,
     pub limit: Option<u32>,
 }
@@ -46,8 +67,9 @@ pub async fn page(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Resu
                AND ($2::uuid IS NULL OR $2 IN (i.library_id, i.series_id, i.parent_id))
                AND ($3::text IS NULL OR strpos(casefold(i.name COLLATE "pg_unicode_fast"),
                                               casefold($3 COLLATE "pg_unicode_fast")) > 0)
+               AND i.kind = ANY($4::text[])
          ), page AS (
-             SELECT * FROM matches ORDER BY confirmation DESC LIMIT $4 OFFSET $5
+             SELECT * FROM matches ORDER BY confirmation DESC LIMIT $5 OFFSET $6
          )
          SELECT counts.total, page.*,
                 coalesce(d.is_favorite, false) AS is_favorite,
@@ -63,6 +85,7 @@ pub async fn page(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Resu
     .bind(actor)
     .bind(filter.parent_id)
     .bind(filter.search_term)
+    .bind(filter.kinds.names())
     .bind(filter.limit.map(i64::from))
     .bind(i64::from(filter.start_index))
     .fetch_all(pool)

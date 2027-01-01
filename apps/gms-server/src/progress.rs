@@ -2,15 +2,20 @@
 
 //! Playback notifications and per-edition resume positions.
 
+use std::collections::HashSet;
+
 use axum::{
     Json, Router,
     body::HttpBody,
-    extract::{FromRequest, FromRequestParts, Query, Request},
+    extract::{FromRequest, FromRequestParts, Query, RawQuery, Request},
     http::{StatusCode, request::Parts},
     response::Result as HttpResult,
     routing::{get, post},
 };
-use gms_store::progress::{self, Event, Playback};
+use gms_store::{
+    progress::{self, Event, Playback},
+    resume::VideoKinds,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -153,11 +158,93 @@ struct ResumePage {
     start_index: u32,
 }
 
-async fn resume(catalog: Catalog) -> ApiResult<Json<ResumePage>> {
+// Jellyfin 12.4.0 OpenAPI, BaseItemKind and MediaType. A valid but
+// unsupported inclusion (e.g. Season) differs from an unknown spelling.
+const ITEM_KINDS: &[&str] = &[
+    "AggregateFolder",
+    "Audio",
+    "AudioBook",
+    "BasePluginFolder",
+    "Book",
+    "BoxSet",
+    "Channel",
+    "ChannelFolderItem",
+    "CollectionFolder",
+    "Episode",
+    "Folder",
+    "Genre",
+    "ManualPlaylistsFolder",
+    "Movie",
+    "LiveTvChannel",
+    "LiveTvProgram",
+    "MusicAlbum",
+    "MusicArtist",
+    "MusicGenre",
+    "MusicVideo",
+    "Person",
+    "Photo",
+    "PhotoAlbum",
+    "Playlist",
+    "PlaylistsFolder",
+    "Program",
+    "Recording",
+    "Season",
+    "Series",
+    "Studio",
+    "Trailer",
+    "TvChannel",
+    "TvProgram",
+    "UserRootFolder",
+    "UserView",
+    "Video",
+    "Year",
+];
+const MEDIA_TYPES: &[&str] = &["Unknown", "Video", "Audio", "Photo", "Book"];
+
+fn video_kinds(query: &str) -> VideoKinds {
+    let mut media = HashSet::new();
+    let mut included = HashSet::new();
+    let mut excluded = HashSet::new();
+    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        let (choices, selected) = if name.eq_ignore_ascii_case("mediaTypes") {
+            (MEDIA_TYPES, &mut media)
+        } else if name.eq_ignore_ascii_case("includeItemTypes") {
+            (ITEM_KINDS, &mut included)
+        } else if name.eq_ignore_ascii_case("excludeItemTypes") {
+            (ITEM_KINDS, &mut excluded)
+        } else {
+            continue;
+        };
+        for token in value.split(',').map(str::trim) {
+            if let Some(&known) = choices.iter().find(|kind| kind.eq_ignore_ascii_case(token)) {
+                selected.insert(known);
+            }
+        }
+    }
+    if !media.is_empty() && !media.contains("Video") {
+        return VideoKinds::Neither;
+    }
+    let allows = |kind: &str| {
+        if included.is_empty() {
+            !excluded.contains(kind)
+        } else {
+            included.contains(kind)
+        }
+    };
+    match (allows("Movie"), allows("Episode")) {
+        (true, true) => VideoKinds::Both,
+        (true, false) => VideoKinds::Movies,
+        (false, true) => VideoKinds::Episodes,
+        (false, false) => VideoKinds::Neither,
+    }
+}
+
+async fn resume(catalog: Catalog, RawQuery(query): RawQuery) -> ApiResult<Json<ResumePage>> {
     let start_index = catalog.options.start_index;
     let filter = gms_store::resume::Filter {
         parent_id: catalog.parent_id(),
         search_term: catalog.options.search_term.as_deref(),
+        kinds: video_kinds(query.as_deref().unwrap_or_default()),
         start_index,
         limit: catalog.options.limit,
     };

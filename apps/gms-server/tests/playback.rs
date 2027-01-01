@@ -639,6 +639,55 @@ async fn episode_resume_returns_to_first_device_without_moving_the_film(pool: Pg
         &[current, (client.item, "Movie", 19_300_000_000)],
     )
     .await;
+    // #43. Jellyfin 12.4.0 with both titles halfway through. A valid
+    // include list takes precedence over exclusions, including overlaps.
+    let film = (client.item, "Movie", MIDPOINT);
+    for (query, expected) in [
+        ("mediaTypes=Video", &[current, film][..]),
+        (
+            "mediaTypes=Video&includeItemTypes=Movie&includeItemTypes=Episode",
+            &[current, film],
+        ),
+        ("mediaTypes=Audio", &[]),
+        ("mediaTypes=Audio,Video", &[current, film]),
+        ("mediaTypes=Audio&MediaTypes=VIDEO", &[current, film]),
+        ("includeItemTypes=Movie", &[film]),
+        ("includeItemTypes=Episode", &[current]),
+        ("mediaTypes=Video&includeItemTypes=Movie", &[film]),
+        ("mediaTypes=Video&includeItemTypes=Episode", &[current]),
+        ("mediaTypes=Video&excludeItemTypes=Episode", &[film]),
+        (
+            "mediaTypes=Video&excludeItemTypes=Movie&excludeItemTypes=Episode",
+            &[],
+        ),
+        (
+            "mediaTypes=Video&includeItemTypes=Movie,Episode&excludeItemTypes=Episode",
+            &[current, film],
+        ),
+        ("mediaTypes=Video&includeItemTypes=Season", &[]),
+        (
+            "mediaTypes=Video&includeItemTypes=Document",
+            &[current, film],
+        ),
+        (
+            "mediaTypes=Video&includeItemTypes=Document&excludeItemTypes=Movie",
+            &[current],
+        ),
+        (
+            "mediaTypes=video&IncludeItemTypes=movie%2CDocument&limit=1",
+            &[film],
+        ),
+    ] {
+        check_page(&client, &format!("{RESUME}?{query}"), expected).await;
+    }
+    let empty = client
+        .get_json(&format!(
+            "{RESUME}?mediaTypes=Video&includeItemTypes=Movie&startIndex=1&limit=1"
+        ))
+        .await;
+    assert_eq!(empty["TotalRecordCount"], 1);
+    assert_eq!(empty["StartIndex"], 1);
+    assert_eq!(empty["Items"], json!([]));
     check_page(&client, "/Shows/NextUp", &[current]).await;
     check_page(&client, "/Shows/NextUp?enableResumable=false", &[]).await;
     assert!(fs::read(dir.path().join(EPISODE_FILE)).unwrap() == bytes);

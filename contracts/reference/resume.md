@@ -134,3 +134,22 @@ start and before stop. The three calls returned 204 and one play was
 recorded. GMS tests also require denied writes to leave state unchanged.
 The resume comparison covers video results. Unfiltered series and season
 entries and every possible query option are outside this comparison.
+
+## Filters on the two video positions
+
+On Jellyfin 12.4.0, `mediaTypes=Video` returned Quartz then Interval.
+Including Movie or excluding Episode returned Interval alone. An explicit
+Movie inclusion still won with a Movie exclusion in the same request.
+Comma-separated and repeated fields both selected multiple kinds. Asking
+for Season under Video or Audio alone produced an empty page. The unknown
+kind Document left both videos visible. A page at offset one with limit
+one contained Interval and reported two matches. A zero limit preserved
+the total. Even with `enableTotalRecordCount=false` this endpoint reported
+two. Next Up handled the count flag differently.
+
+An invalid integer in `limit`, `startIndex` or `imageTypeLimit` returned
+400 with the offending value in the matching field. Negative limits and
+offsets are a known difference. Jellyfin accepted minus one in both
+cases and GMS rejects negative page bounds. Without a media type filter,
+the reference also returned the season and series after the two videos.
+The current GMS list contains playable items only.

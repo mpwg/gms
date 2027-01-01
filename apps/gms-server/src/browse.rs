@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use axum::{
     Json, Router,
     extract::{FromRequestParts, Path, Query, rejection::PathRejection},
-    http::{StatusCode, request::Parts},
+    http::{StatusCode, Uri, request::Parts},
     middleware::map_response,
     response::{IntoResponse, Response},
     routing::get,
@@ -22,7 +22,9 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{ApiResult, account_status, sessions};
+use crate::{ApiResult, account_status, sessions, validation};
+
+const RESUME: &str = "/UserItems/Resume";
 
 pub fn routes() -> Router<PgPool> {
     Router::new()
@@ -64,8 +66,6 @@ pub(super) struct Options {
     user_id: Option<Uuid>,
     #[serde(alias = "SearchTerm")]
     pub(super) search_term: Option<String>,
-    #[serde(alias = "IncludeItemTypes")]
-    include_item_types: Option<String>,
     #[serde(alias = "ParentId")]
     parent_id: Option<Uuid>,
     #[serde(alias = "Recursive")]
@@ -94,12 +94,19 @@ pub(super) struct Options {
     filters: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ItemTypes {
+    #[serde(rename = "includeItemTypes", alias = "IncludeItemTypes")]
+    include_item_types: Option<String>,
+}
+
 pub(super) struct Catalog {
     pub(super) pool: PgPool,
     pub(super) actor: Uuid,
     role: Role,
     server: Uuid,
     pub(super) options: Options,
+    include_item_types: Option<String>,
     include_primary: bool,
 }
 
@@ -118,17 +125,53 @@ struct SearchResult {
     total_record_count: i64,
 }
 
+// Only re-read rejected Resume queries. The typed extractor discards the
+// original strings that Jellyfin 12.4.0 reports for invalid Int32 parameters.
+fn invalid_query(uri: &Uri) -> Response {
+    if uri.path() == RESUME {
+        let mut errors = serde_json::Map::new();
+        let query = uri.query().unwrap_or_default();
+        for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            let field = match name.as_ref() {
+                "startIndex" | "StartIndex" => "startIndex",
+                "limit" | "Limit" => "limit",
+                "imageTypeLimit" | "ImageTypeLimit" => "imageTypeLimit",
+                _ => continue,
+            };
+            if value.parse::<i32>().is_err() {
+                errors.insert(
+                    field.to_owned(),
+                    json!([format!("The value '{value}' is not valid.")]),
+                );
+            }
+        }
+        if !errors.is_empty() {
+            return validation::invalid(Value::Object(errors));
+        }
+    }
+    StatusCode::BAD_REQUEST.into_response()
+}
+
 // A requested user ID can confirm the current account, never select another.
 impl FromRequestParts<PgPool> for Catalog {
-    type Rejection = StatusCode;
+    type Rejection = Response;
 
-    async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> ApiResult<Self> {
-        let session = sessions::current(pool, &parts.headers).await?;
-        let Query(mut options) = Query::<Options>::from_request_parts(parts, pool)
+    async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> Result<Self, Response> {
+        let session = sessions::current(pool, &parts.headers)
             .await
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
+            .map_err(IntoResponse::into_response)?;
+        let Query(mut options) =
+            Query::<Options>::try_from_uri(&parts.uri).map_err(|_| invalid_query(&parts.uri))?;
+        // Resume reads repeated item types as a list in its own filter.
+        let include_item_types = if parts.uri.path() == RESUME {
+            None
+        } else {
+            let Query(types) = Query::<ItemTypes>::try_from_uri(&parts.uri)
+                .map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
+            types.include_item_types
+        };
         if options.user_id.is_some_and(|id| id != session.user_id) {
-            return Err(StatusCode::FORBIDDEN);
+            return Err(StatusCode::FORBIDDEN.into_response());
         }
         if options
             .filters
@@ -136,7 +179,7 @@ impl FromRequestParts<PgPool> for Catalog {
             .is_some_and(|filters| filters.split(',').any(|value| value.trim() == "IsFavorite"))
         {
             if options.is_favorite == Some(false) {
-                return Err(StatusCode::BAD_REQUEST);
+                return Err(StatusCode::BAD_REQUEST.into_response());
             }
             options.is_favorite = Some(true);
         }
@@ -151,7 +194,7 @@ impl FromRequestParts<PgPool> for Catalog {
                 .as_ref()
                 .is_some_and(|term| term.contains('\0'))
         {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(invalid_query(&parts.uri));
         }
         let include_primary = options.enable_images != Some(false)
             && options.image_type_limit != Some(0)
@@ -164,8 +207,12 @@ impl FromRequestParts<PgPool> for Catalog {
             pool: pool.clone(),
             actor: session.user_id,
             role: session.role,
-            server: startup::settings(pool).await.map_err(account_status)?.id,
+            server: startup::settings(pool)
+                .await
+                .map_err(|error| account_status(error).into_response())?
+                .id,
             options,
+            include_item_types,
             include_primary,
         })
     }
@@ -355,7 +402,7 @@ impl Catalog {
     async fn search(&self, recursive: bool) -> ApiResult<browse::Page> {
         let options = &self.options;
         let mut kinds = Vec::new();
-        if let Some(types) = &options.include_item_types {
+        if let Some(types) = &self.include_item_types {
             for kind in types.split(',') {
                 kinds.push(match kind.trim() {
                     "Movie" => "movie",
@@ -387,7 +434,7 @@ async fn items(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
     if catalog.options.parent_id == Some(catalog.server)
         && !recursive
         && catalog.options.search_term.is_none()
-        && catalog.options.include_item_types.is_none()
+        && catalog.include_item_types.is_none()
         && catalog.options.is_favorite.is_none()
     {
         return views(catalog).await;

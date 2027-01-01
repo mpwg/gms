@@ -297,22 +297,25 @@ async fn second_device_reads_a_confirmed_stop_immediately_and_after_restart(pool
     );
 }
 
-async fn missing_input(response: Response, path: &str) -> Value {
+async fn validation_errors(response: Response, path: &str) -> Value {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
     assert_eq!(
-        response.headers()[header::CONTENT_TYPE],
-        "application/json; charset=utf-8",
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json; charset=utf-8"),
         "{path}"
     );
     let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
-    let problem: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut problem: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         problem["type"],
         "https://tools.ietf.org/html/rfc9110#section-15.5.1"
     );
     assert_eq!(problem["title"], "One or more validation errors occurred.");
     assert_eq!(problem["status"], 400);
-    problem["errors"].clone()
+    problem["errors"].take()
 }
 
 #[sqlx::test(migrations = false)]
@@ -332,7 +335,7 @@ async fn missing_playback_inputs_require_auth_and_preserve_the_active_session(po
     ] {
         request(&fixture.app, None, path, None, StatusCode::UNAUTHORIZED).await;
         let response = send(&fixture.app, Some(&fixture.viewer), path, None).await;
-        let errors = missing_input(response, path).await;
+        let errors = validation_errors(response, path).await;
         assert_eq!(
             errors[field],
             json!([format!("The {field} field is required.")])
@@ -348,7 +351,7 @@ async fn missing_playback_inputs_require_auth_and_preserve_the_active_session(po
                 Some(String::new()),
             )
             .await;
-            assert_eq!(missing_input(typed, path).await, errors);
+            assert_eq!(validation_errors(typed, path).await, errors);
         }
         fixture
             .check_resume(&fixture.app, &fixture.viewer, MINUTE)
@@ -485,6 +488,65 @@ async fn revoked_access_and_foreign_sessions_cannot_change_a_position(pool: PgPo
     request(&fixture.app, viewer, &ping, None, StatusCode::FORBIDDEN).await;
     let list = request(&fixture.app, viewer, RESUME, None, StatusCode::OK).await;
     assert_eq!(list["TotalRecordCount"], 0);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn resume_numbers_are_checked_after_auth_and_report_the_decoded_value(pool: PgPool) {
+    let fixture = Fixture::new(&pool).await;
+    let app = &fixture.app;
+    let viewer = Some(&fixture.viewer);
+    let play = fixture.reserve(&pool).await;
+    fixture.report(START, play, Some(MINUTE)).await;
+
+    // Unmodified Jellyfin 12.4.0 reports the rejected limit or startIndex.
+    // GMS checks imageTypeLimit using the same Int32 contract.
+    for (query, field, value) in [
+        ("limit=invalid", "limit", "invalid"),
+        ("Limit=2147483648", "limit", "2147483648"),
+        ("startIndex=wrong", "startIndex", "wrong"),
+        ("StartIndex=4294967296", "startIndex", "4294967296"),
+        (
+            "imageTypeLimit=bad%2Qnumber",
+            "imageTypeLimit",
+            "bad%2Qnumber",
+        ),
+        ("ImageTypeLimit=a%26b+c", "imageTypeLimit", "a&b c"),
+    ] {
+        let path = format!("{RESUME}?{query}");
+        request(app, None, &path, None, StatusCode::UNAUTHORIZED).await;
+        let response = send(app, viewer, &path, None).await;
+        assert_eq!(
+            validation_errors(response, &path).await,
+            json!({ (field): [format!("The value '{value}' is not valid.")] }),
+            "{path}"
+        );
+    }
+
+    let path = format!("{RESUME}?limit=2&startIndex=bad&imageTypeLimit=2147483648");
+    let response = send(app, viewer, &path, None).await;
+    assert_eq!(
+        validation_errors(response, &path).await,
+        json!({
+            "startIndex": ["The value 'bad' is not valid."],
+            "imageTypeLimit": ["The value '2147483648' is not valid."]
+        })
+    );
+
+    for (query, start) in [
+        ("limit=0&StartIndex=0&ImageTypeLimit=0", 0),
+        (
+            "Limit=2147483647&startIndex=2147483647&imageTypeLimit=2147483647",
+            2147483647,
+        ),
+    ] {
+        let path = format!("{RESUME}?{query}");
+        let page = request(app, viewer, &path, None, StatusCode::OK).await;
+        assert_eq!(
+            page,
+            json!({"TotalRecordCount":1,"Items":[],"StartIndex":start})
+        );
+    }
 }
 
 #[sqlx::test(migrations = false)]

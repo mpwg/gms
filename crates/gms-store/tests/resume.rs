@@ -6,7 +6,7 @@
 use gms_store::{
     catalog::{self, Item},
     next_up, progress,
-    resume::{Filter, page},
+    resume::{Filter, VideoKinds, page},
     user_data,
 };
 use sqlx::{PgConnection, PgPool};
@@ -189,6 +189,36 @@ async fn latest_file_per_edition_carries_its_own_ticks_and_shared_item_history(
 
 #[sqlx::test]
 #[ignore = "requires a disposable PostgreSQL cluster"]
+async fn resume_totals_respect_video_kinds_even_for_an_empty_page(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let mut db = pool.acquire().await?;
+    let ep = Episode::new(&mut db).await?;
+    let tv = ep.source(&mut db, "Broadcast", "TV.mkv").await?;
+    ep.confirm(&mut db, tv, 30).await?;
+    drop(db);
+
+    for (kinds, total) in [
+        (VideoKinds::Movies, 0),
+        (VideoKinds::Neither, 0),
+        (VideoKinds::Episodes, 1),
+        (VideoKinds::Both, 1),
+    ] {
+        let filter = Filter {
+            kinds,
+            start_index: 1,
+            limit: Some(1),
+            ..Filter::default()
+        };
+        let result = page(&pool, ep.actor, &filter).await?;
+        assert!(result.items.is_empty());
+        assert_eq!(result.total, total, "{kinds:?}");
+    }
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
 async fn folded_search_and_ancestor_filters_count_editions_before_paging(
     pool: PgPool,
 ) -> sqlx::Result<()> {
@@ -204,6 +234,7 @@ async fn folded_search_and_ancestor_filters_count_editions_before_paging(
         let filter = Filter {
             parent_id: Some(parent),
             search_term: Some("STRASSE"),
+            kinds: VideoKinds::Both,
             start_index: 1,
             limit: Some(1),
         };
