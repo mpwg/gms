@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod progress;
 pub mod scan;
 pub mod sessions;
+pub mod sources;
 pub mod startup;
 
 /// Apply pending migrations and return the identity shared by every server restart.

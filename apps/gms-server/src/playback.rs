@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Jellyfin playback negotiation and delivery of the original stream.
+
+use crate::{ApiResult, direct, sessions};
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State, rejection::JsonRejection},
+    http::{HeaderMap, Method, StatusCode},
+    response::Response,
+    routing::get,
+};
+use gms_store::{
+    progress,
+    sessions::Session,
+    sources::{self, Source, Stream},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use std::{fs::File, os::unix::fs::MetadataExt, path::Path as FilePath, time::UNIX_EPOCH};
+use uuid::Uuid;
+
+pub fn routes() -> Router<PgPool> {
+    Router::new()
+        .route("/Items/{itemId}/PlaybackInfo", get(info).post(posted))
+        .route("/Videos/{itemId}/{stream}", get(video).head(video))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Options {
+    #[serde(alias = "MediaSourceId")]
+    media_source_id: Option<Uuid>,
+    #[serde(alias = "UserId")]
+    user_id: Option<Uuid>,
+    #[serde(alias = "DeviceId")]
+    device_id: Option<String>,
+    #[serde(alias = "Container")]
+    container: Option<String>,
+    #[serde(alias = "EnableDirectPlay")]
+    enable_direct_play: Option<bool>,
+    #[serde(alias = "EnableDirectStream")]
+    enable_direct_stream: Option<bool>,
+}
+
+impl Options {
+    fn validate(&self, session: &Session) -> ApiResult<()> {
+        if self.user_id.is_some_and(|id| id != session.user_id)
+            || self
+                .device_id
+                .as_deref()
+                .is_some_and(|id| id != session.external_id)
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(())
+    }
+}
+
+fn database(error: sqlx::Error) -> StatusCode {
+    match error {
+        sqlx::Error::RowNotFound => StatusCode::NOT_FOUND,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn info(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(options): Query<Options>,
+) -> ApiResult<Json<Value>> {
+    negotiate(&pool, &headers, id, options, Options::default()).await
+}
+
+async fn posted(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(options): Query<Options>,
+    input: Result<Option<Json<Options>>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let request = input
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .map(|Json(value)| value)
+        .unwrap_or_default();
+    negotiate(&pool, &headers, id, options, request).await
+}
+
+async fn negotiate(
+    pool: &PgPool,
+    headers: &HeaderMap,
+    item: Uuid,
+    query: Options,
+    body: Options,
+) -> ApiResult<Json<Value>> {
+    let session = sessions::current(pool, headers).await?;
+    query.validate(&session)?;
+    body.validate(&session)?;
+    if let (Some(a), Some(b)) = (query.media_source_id, body.media_source_id)
+        && a != b
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let file = query.media_source_id.or(body.media_source_id);
+    let sources = sources::available(pool, session.user_id, item, file)
+        .await
+        .map_err(database)?;
+    if sources.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let play = query
+        .enable_direct_play
+        .or(body.enable_direct_play)
+        .unwrap_or(true);
+    let stream = query
+        .enable_direct_stream
+        .or(body.enable_direct_stream)
+        .unwrap_or(true);
+    if !play && !stream {
+        return Ok(Json(
+            json!({"MediaSources":[],"ErrorCode":"NoCompatibleStream"}),
+        ));
+    }
+    let ids = sources.iter().map(|s| s.id).collect::<Vec<_>>();
+    let tracks = sources::streams(pool, session.user_id, &ids)
+        .await
+        .map_err(database)?;
+    let mut list = Vec::new();
+    for file in sources {
+        let Some(container) = container(&file.relative_path) else {
+            continue;
+        };
+        let streams = tracks
+            .iter()
+            .filter(|t| t.file_id == file.id)
+            .enumerate()
+            .map(|(index, track)| media_stream(track, index))
+            .collect::<Vec<_>>();
+        list.push(json!({
+            "Id":file.id.simple().to_string(),
+            "Name":file.name,
+            "Container":if container=="mp4" {"mov,mp4,m4a,3gp,3g2,mj2"} else {container},
+            "Protocol":"File","Type":"Default","VideoType":"VideoFile",
+            "SupportsDirectPlay":play,"SupportsDirectStream":stream,"SupportsTranscoding":false,
+            "IsRemote":false,"Size":file.byte_length,
+            "RunTimeTicks":file.duration_ns.map(|n|n/100),
+            "MediaStreams":streams
+        }));
+    }
+    if list.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let id = progress::reserve(pool, session.user_id, session.id, item)
+        .await
+        .map_err(database)?;
+    Ok(Json(
+        json!({"PlaySessionId":id.simple().to_string(),"MediaSources":list}),
+    ))
+}
+
+fn media_stream(track: &Stream, index: usize) -> Value {
+    let kind = match track.kind.as_str() {
+        "video" => "Video",
+        "audio" => "Audio",
+        "subtitle" => "Subtitle",
+        _ => "Data",
+    };
+    let codec = track.codec.as_deref().map(|tag| match tag {
+        "avc1" | "avc3" | "V_MPEG4/ISO/AVC" => "h264",
+        "hevc" | "hvc1" | "hev1" | "V_MPEGH/ISO/HEVC" => "hevc",
+        "av01" | "V_AV1" => "av1",
+        "mp4a" | "A_AAC" => "aac",
+        "A_OPUS" | "Opus" => "opus",
+        "A_FLAC" | "fLaC" => "flac",
+        "ac-3" | "A_AC3" => "ac3",
+        "ec-3" | "A_EAC3" => "eac3",
+        "A_TRUEHD" => "truehd",
+        "A_DTS" => "dts",
+        "S_TEXT/UTF8" => "subrip",
+        "S_TEXT/ASS" => "ass",
+        "S_TEXT/WEBVTT" | "wvtt" => "webvtt",
+        "S_HDMV/PGS" => "hdmv_pgs_subtitle",
+        other => other,
+    });
+    let mut dto = json!({"Index":index,"Type":kind,"Codec":codec,
+        "Profile":track.profile,"Language":track.language,"Title":track.name,
+        "Width":track.width,"Height":track.height,"IsDefault":track.is_default,
+        "IsForced":track.forced,"IsOriginal":track.original,"IsExternal":false});
+    if let Some(fields) = dto.as_object_mut() {
+        fields.retain(|_, v| !v.is_null());
+    }
+    dto
+}
+
+fn container(path: &str) -> Option<&'static str> {
+    match FilePath::new(path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mp4" => Some("mp4"),
+        "mkv" => Some("mkv"),
+        _ => None,
+    }
+}
+
+async fn video(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    method: Method,
+    Path((item, route)): Path<(Uuid, String)>,
+    Query(options): Query<Options>,
+) -> ApiResult<Response> {
+    let session = sessions::current(&pool, &headers).await?;
+    options.validate(&session)?;
+    let extension = match route.as_str() {
+        "stream" => None,
+        "stream.mp4" => Some("mp4"),
+        "stream.mkv" => Some("mkv"),
+        _ => return Err(StatusCode::NOT_FOUND),
+    };
+    let file = sources::available(&pool, session.user_id, item, options.media_source_id)
+        .await
+        .map_err(database)?
+        .into_iter()
+        .next()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let format = container(&file.relative_path).ok_or(StatusCode::NOT_FOUND)?;
+    if [extension, options.container.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|name| !name.eq_ignore_ascii_case(format))
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let length = file.byte_length as u64;
+    let handle = tokio::task::spawn_blocking(move || verified_open(&file))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    direct::stream(handle, length, format, &method, &headers).await
+}
+
+// Check the same handle that will be served. Never reopen by pathname.
+fn verified_open(source: &Source) -> Option<File> {
+    let file = gms_files::open(
+        FilePath::new(&source.root),
+        FilePath::new(&source.relative_path),
+    )
+    .ok()?;
+    let metadata = file.metadata().ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    (metadata.dev() == source.fs_device as u64
+        && metadata.ino() == source.fs_inode as u64
+        && metadata.len() == source.byte_length as u64
+        && modified == source.modified_ns as u128)
+        .then_some(file)
+}

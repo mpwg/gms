@@ -4,6 +4,8 @@
 
 mod authorization;
 mod browse;
+mod direct;
+mod playback;
 mod progress;
 mod sessions;
 mod startup;
@@ -37,6 +39,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .route("/Startup/RemoteAccess", post(startup::remote))
         .route("/Startup/Complete", post(startup::complete))
         .merge(browse::routes())
+        .merge(playback::routes())
         .merge(progress::routes())
         .with_state(pool))
 }

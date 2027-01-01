@@ -111,3 +111,15 @@ identify titles from filenames.
 
 Run `cargo test --locked -p gms-files` for repeated scans, symlink checks,
 file replacement and resource limits.
+
+## Direct Play
+
+The server lists approved files on `/Items/{itemId}/PlaybackInfo`. Use the
+selected source ID as `MediaSourceId` when requesting the original through
+`/Videos/{itemId}/stream`. Every request checks the authenticated account,
+library grant, item, source and current file identity. HEAD returns the full
+length. GET accepts a single byte range. No transcoder is required.
+
+The [playback tests](../apps/gms-server/tests/playback.rs) show how to scan
+the [generated media](../contracts/reference/README.md), assign editions,
+log in and read the original bytes with a disposable database.

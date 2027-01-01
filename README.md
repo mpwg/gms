@@ -4,7 +4,7 @@
 
 A cleanroom Rust media server for movies and TV series, targeting Jellyfin clients.
 
-**In development.** The server supports setup, local sign-in, library views, search and item details. Rust libraries scan MP4 and MKV media and store the catalog in PostgreSQL. Playback is not available yet.
+**In development.** GMS supports local accounts, library views, search, Direct Play of MP4 and MKV files and per-user resume positions. Library setup currently requires the Rust API. Transcoding is not available yet.
 
 ## Build and test
 
