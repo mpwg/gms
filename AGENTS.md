@@ -6,8 +6,14 @@
 
 - GMS ist eine eigenständige Cleanroom-Implementierung für Filme und Serien. Nutze veröffentlichte Schnittstellen, Dokumentation und beobachtbares Verhalten unveränderter Programme mit eigenen Testdaten. Übernimm keinen fremden Implementierungscode. Dokumentiere Quelle, Version und erwartetes Verhalten je Kompatibilitätstest.
 - Orientiere dich an der aktuellen stabilen Jellyfin-API. Ergänze ältere Aufrufe gezielt für nachgewiesene Clientanforderungen. Prüfe Infuse, Plezy, Sonarr, Radarr, Seerr und Bazarr ohne Änderungen an diesen Anwendungen.
-- Der Rust-Server, der separate FFmpeg-Dienst und PostgreSQL laufen in Docker. Die mit Bun und TypeScript gebaute Weboberfläche dient ausschliesslich der Administration. Halte Medien und Plex-Quellen beim Import schreibgeschützt.
+- Der Rust-Server, der separate Rust-Dienst für FFmpeg und PostgreSQL laufen in Docker. Die Weboberfläche dient ausschliesslich der Administration. Halte Medien und Plex-Quellen beim Import schreibgeschützt.
 - GitHub Issues sind öffentlich. Verwende synthetische Beispiele. Halte private Infrastruktur, persönliche Daten, Tokens, Datenbankkopien und unbereinigte Protokolle aus Repository, Issues und Testdaten heraus.
+
+## Sprachen
+
+- Schreibe Anwendungslogik, Server, Transcoder, Werkzeuge, Prüfprogramme, Automatisierungslogik und Tests in Rust. Rendere die Administration in Rust als HTML mit CSS. Nutze Formulare und die Funktionen des Browsers, wo sie ausreichen.
+- Kein handgeschriebenes JavaScript, auch nicht inline, in Konfigurationen, Skripten oder Tests. TypeScript nur für tatsächlich notwendige Browserinteraktionen. Begründe den Bedarf im jeweiligen Issue oder Review. Verwende dafür Bun und die neueste stabile TypeScript-Version. Erzeugte Browserdateien sind ausschliesslich Build-Ausgaben.
+- Verwende für Schemata und deklarative Dateien die jeweils nötige Syntax, etwa SQL, TOML oder YAML. Halte Geschäftslogik und Berechtigungsprüfungen in Rust.
 
 ## Lizenz und Dateiköpfe
 
