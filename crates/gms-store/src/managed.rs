@@ -519,9 +519,12 @@ async fn apply_shows(mut import: Import<'_>, rows: Vec<Series>) -> Result<Report
     import.finish().await
 }
 
-// Only an explicit assignment from the owning service can re-open a
-// withdrawn link. An ordinary scan or catalog insert must leave it closed.
-async fn activate(db: &mut sqlx::PgConnection, edition: Uuid, file: Uuid) -> Result<(), Error> {
+// A caller must first verify ownership. A scan alone cannot reopen a link.
+pub(crate) async fn activate(
+    db: &mut sqlx::PgConnection,
+    edition: Uuid,
+    file: Uuid,
+) -> Result<(), Error> {
     catalog::link_file(db, edition, file).await?;
     sqlx::query(
         "UPDATE edition_files SET retired=false WHERE edition_id=$1 AND file_id=$2 AND retired",

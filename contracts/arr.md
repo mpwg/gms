@@ -209,4 +209,21 @@ The [sidecar reader](../crates/gms-store/src/sidecars.rs) uses the media
 root's no-follow file operations for the matching `.nfo`, optional
 `movie.nfo` in a film folder and explicit `tvshow.nfo` in a series folder.
 It limits bytes while reading. An unavailable directory is distinct
-from an absent sidecar. Storing review decisions is a separate step.
+from an absent sidecar.
+
+The [identification pass](../docs/development.md#identify-unmanaged-files)
+checks each scanned file and its root before and after the NFO reads.
+An episode can use a series ID from a directory or a `tvshow.nfo` in
+the containing folder or its parent. A single S01E02-style marker then
+selects the exact episode. Ranges and ambiguous markers cannot establish
+a single episode from series evidence.
+
+The [store tests](../crates/gms-store/tests/identification.rs) exercise
+remakes, ambiguous titles, incomplete IDs, conflicting sidecars,
+concurrent scans and a manual selection surviving a rescan. A newly
+disputed automatic link is retired pending review. If Radarr or Sonarr
+claims the file, the [takeover](../crates/gms-store/tests/identification_takeover.rs)
+keeps playback history on the old item and preserves shared episodes.
+After a managed withdrawal even a matching Plex hint cannot reactivate
+the source. The [upgrade case](../crates/gms-store/tests/identification_upgrade.rs)
+checks this for links withdrawn before schema 26.

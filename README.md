@@ -8,6 +8,8 @@ A cleanroom Rust media server for movies and TV series, targeting Jellyfin clien
 
 [Radarr and Sonarr](docs/development.md#radarr-and-sonarr) can trigger catalog updates through their built-in Jellyfin connections. GMS also checks both services periodically. Registering a service and mapping its directories currently require the Rust API.
 
+Administrators can [match unmanaged files](docs/development.md#identify-unmanaged-files) to existing catalog entries and review ambiguous matches.
+
 ## Build and test
 
 Install Git and [rustup](https://rustup.rs/). The repository pins the Rust toolchain.

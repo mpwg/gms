@@ -98,7 +98,7 @@ fn document(root: &Path, path: &Path, kind: Kind) -> Result<Option<Document>, Er
     Ok(Some(doc))
 }
 
-fn merge(mut file: Document, mut folder: Document) -> Result<Document, Error> {
+pub(crate) fn merge(mut file: Document, mut folder: Document) -> Result<Document, Error> {
     file.title = agree(file.title, folder.title)?;
     file.year = agree(file.year, folder.year)?;
     for id in &folder.ids {

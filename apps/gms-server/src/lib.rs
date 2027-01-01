@@ -7,6 +7,7 @@ mod api_keys;
 mod authorization;
 mod browse;
 mod direct;
+mod identification;
 mod manager_client;
 mod managers;
 mod next_up;
@@ -58,6 +59,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .merge(activation::routes())
         .merge(api_keys::routes())
         .merge(browse::routes(&pool))
+        .merge(identification::routes())
         .merge(managers::routes())
         .merge(playback::routes())
         .merge(policy::routes())

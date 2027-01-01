@@ -238,6 +238,35 @@ Check the matches before assigning them to the existing editions.
 Run `cargo test --locked -p gms-files` for repeated scans, symlink checks,
 file replacement and resource limits.
 
+## Identify unmanaged files
+
+Scan a root and populate its library with candidate titles, provider IDs
+or premiere dates. To record a previous match from a Plex importer, call
+`identification::record_plex` with the administrator, scanned file and
+catalog item IDs. This records evidence only. A complete Plex migration
+is still in development.
+
+Use an administrator session and send JSON to `POST /Admin/Identification`.
+Start with `{}`. GMS checks 25 files by default. For subsequent pages,
+pass the previous `Next` UUID as `After`. Stop at a null `Next`. Each
+request accepts a `Limit` from 1 to 100 and applies each match separately.
+Files previously claimed by Radarr or Sonarr and other hand-linked
+editions are excluded.
+
+- `Assigned` returns the item and edition IDs with the deciding evidence.
+- `Review` includes the relative path, reason and any candidate hints.
+  Correct incomplete IDs or unreadable NFOs and retry. To confirm a
+  current candidate, send `{"ItemId":"<candidate UUID>"}` to
+  `POST /Admin/Files/{fileId}/Confirm`. Use the `FileId` from the row.
+  A changed file or concurrent update can return 409. Rescan and review
+  the new evidence before trying again.
+- `Managed` means a service claimed the file during review. `Failed`
+  indicates that the file could not be processed on this pass.
+
+The [matching rules](../contracts/arr.md#files-outside-the-managed-catalog)
+apply within one library. These are GMS administration endpoints. They
+require an interactive session and do not accept manager keys.
+
 ## Posters
 
 The [poster API](../crates/gms-store/src/posters.rs) accepts original
