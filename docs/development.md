@@ -94,3 +94,13 @@ cargo test --locked -p gms-store -p gms-server -- --ignored
 
 The regular workspace tests skip these cases. The PostgreSQL job in CI runs
 them against a fresh service container.
+
+## Media roots
+
+The Unix file reader accepts absolute physical directories with no symlink
+components. Each lookup opens the path relative to the preceding directory
+descriptor. Scans ignore symlinks, special files and extensions other than
+MP4 and MKV. A failed read aborts the scan.
+
+Run `cargo test --locked -p gms-files` for repeated scans, symlink checks,
+file replacement and resource limits.
