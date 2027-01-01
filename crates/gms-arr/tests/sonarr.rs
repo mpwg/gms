@@ -283,3 +283,15 @@ fn repeated_rows_coalesce_but_disagreeing_ids_or_episode_numbers_are_rejected() 
         Err(SnapshotError::Conflict)
     );
 }
+
+#[test]
+fn episode_tvdb_ids_must_be_nonnegative_int32_or_unknown() {
+    for invalid in [json!(-1), json!(2147483648u64), json!("42"), json!(1.5)] {
+        let episodes = changed(EPISODES, "tvdbId", invalid.clone());
+        assert!(snapshot(SERIES, &episodes, FILES).is_err(), "{invalid}");
+    }
+    for value in [json!(null), json!(0), json!(42)] {
+        let episodes = changed(EPISODES, "tvdbId", value);
+        snapshot(SERIES, &episodes, FILES).unwrap();
+    }
+}

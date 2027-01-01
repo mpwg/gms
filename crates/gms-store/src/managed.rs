@@ -511,12 +511,48 @@ async fn apply_shows(mut import: Import<'_>, rows: Vec<Series>) -> Result<Report
                     &ep.title,
                 )
                 .await?;
+            if let Some(tvdb) = ep.tvdb_id {
+                bind_episode(&mut import, id, tvdb).await?;
+            }
             import
                 .attach(id, ep.file.as_ref().map(|f| (f.id.get(), f.path.as_str())))
                 .await?;
         }
     }
     import.finish().await
+}
+
+// The manager and the episode are already locked by the import. Repeated
+// evidence is harmless. A reassignment in either direction needs review.
+async fn bind_episode(import: &mut Import<'_>, item: Uuid, tvdb: i32) -> Result<(), Error> {
+    let instance = format!("sonarr:{}", import.namespace);
+    let value = tvdb.to_string();
+    let old = sqlx::query_scalar::<_, String>(
+        "SELECT external_id FROM external_ids WHERE item_id=$1
+         AND source='tvdb' AND instance=$2 AND kind='episode' FOR SHARE",
+    )
+    .bind(item)
+    .bind(&instance)
+    .fetch_all(&mut *import.tx)
+    .await?;
+    if !old.is_empty() {
+        return if old == [value] {
+            Ok(())
+        } else {
+            Err(Error::Conflict)
+        };
+    }
+    let key = ExternalId {
+        source: "tvdb",
+        instance: &instance,
+        kind: ItemKind::Episode,
+        value: &value,
+    };
+    match catalog::save_external_id(&mut import.tx, item, key).await {
+        Ok(_) => Ok(()),
+        Err(sqlx::Error::RowNotFound) => Err(Error::Conflict),
+        Err(error) => Err(error.into()),
+    }
 }
 
 // A caller must first verify ownership. A scan alone cannot reopen a link.

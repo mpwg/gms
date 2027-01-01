@@ -34,6 +34,13 @@ to the instance and object type. A file without an exact match in a
 completed scan stays unresolved. Repeating a notification preserves item,
 edition and file IDs. A season is identified by its series and number.
 
+GMS records Sonarr's positive `EpisodeResource.tvdbId` separately from
+the series ID and Sonarr's internal episode number. Missing, null and
+zero IDs provide no new evidence. They leave existing associations intact.
+Within one Sonarr registration, assigning a different TheTVDB ID to an
+episode or moving an ID to another episode aborts the import. A translation
+cannot change the episode's position in Sonarr's season.
+
 Run the [Radarr](../crates/gms-store/tests/managed.rs) and
 [Sonarr](../crates/gms-store/tests/managed_shows.rs) tests against a
 disposable PostgreSQL 19 cluster with `cargo test --locked -p gms-store

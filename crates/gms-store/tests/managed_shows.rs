@@ -311,3 +311,46 @@ async fn t3_interrupted_list_preserves_links_then_a_full_retry_adds_the_missed_e
         assert_eq!(previous.get_or_insert(fourth.item), &fourth.item);
     }
 }
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn episode_tvdb_ids_are_scoped_by_sonarr_and_never_rebind_an_episode(pool: PgPool) {
+    let shows = Shows::new(pool).await;
+    shows.linked(EPISODES, FILES, 2).await;
+    let [two, three] = shows.pair(ORIGINAL).await;
+    let episodes = br#"[
+        {"id":22,"seriesId":7,"seasonNumber":1,"episodeNumber":2,"title":"Two","episodeFileId":81,"tvdbId":0},
+        {"id":23,"seriesId":7,"seasonNumber":1,"episodeNumber":3,"title":"Three","episodeFileId":81,"tvdbId":7003}
+    ]"#;
+    let bindings = || async {
+        sqlx::query_as::<_, (Uuid, String, String)>(
+            "SELECT item_id,instance,external_id FROM external_ids WHERE source='tvdb' AND kind='episode'"
+        ).fetch_all(&shows.pool).await.unwrap()
+    };
+    let expected = [(
+        three.item,
+        format!("sonarr:{}", shows.instance.simple()),
+        "7003".to_string(),
+    )];
+    for snapshot in [episodes.as_slice(), episodes, EPISODES] {
+        shows.linked(snapshot, FILES, 2).await;
+        assert_eq!(bindings().await, expected);
+    }
+    for conflict in [
+        std::str::from_utf8(episodes)
+            .unwrap()
+            .replace("7003", "7004"),
+        std::str::from_utf8(episodes)
+            .unwrap()
+            .replace("\"tvdbId\":0", "\"tvdbId\":7003"),
+    ] {
+        let conflict = conflict.replace("Two", "Renamed");
+        assert_eq!(
+            shows.import(conflict.as_bytes(), FILES).await,
+            Err(managed::Error::Conflict)
+        );
+        assert_eq!(bindings().await, expected);
+        let current = shows.pair(ORIGINAL).await;
+        assert_eq!((&current[0], &current[1]), (&two, &three));
+    }
+}

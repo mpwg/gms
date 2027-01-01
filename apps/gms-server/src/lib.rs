@@ -5,6 +5,7 @@
 mod activation;
 mod admin;
 mod api_keys;
+mod artwork_admin;
 mod authorization;
 mod browse;
 mod direct;
@@ -60,6 +61,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .route("/Startup/Complete", post(startup::complete))
         .merge(activation::routes())
         .merge(api_keys::routes())
+        .merge(artwork_admin::routes())
         .merge(browse::routes(&pool))
         .merge(identification::routes())
         .merge(managers::routes())

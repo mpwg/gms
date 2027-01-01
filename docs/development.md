@@ -330,6 +330,18 @@ unchanged. A manual selection takes precedence over every provider
 until an administrator unlocks that image type. Existing local posters
 retain their data and tags as manual selections on upgrade.
 
+Administrators can change the image priority with
+`POST /Admin/Libraries/{libraryId}/ArtworkPolicy` and a JSON object such
+as `{"Providers":["fanart","tvdb","tmdb"]}`. Supply a nonempty list of
+distinct providers. The default order is TMDB, TheTVDB, then Fanart.tv.
+
+Use `GET /Admin/Items/{itemId}/Artwork/{imageType}` to inspect the tag,
+source, asset identifier, timestamp and lock status for `Primary` or
+`Backdrop`. To lock a selection, POST the image bytes to the same URL
+with `Content-Type: image/png` or `Content-Type: image/jpeg`. To return
+to the current provider image, append `/Unlock` and send an empty POST.
+These administration routes are specific to GMS.
+
 ## Episodes
 
 `/Shows/NextUp` selects one episode per started series for the current

@@ -49,6 +49,8 @@ pub struct Series {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Episode {
     pub id: EpisodeId,
+    /// The external episode ID is separate from the series and Sonarr IDs.
+    pub tvdb_id: Option<i32>,
     pub title: String,
     pub season_number: i32,
     pub episode_number: i32,
@@ -77,6 +79,7 @@ struct SeriesResource {
 struct EpisodeResource {
     id: i32,
     series_id: i32,
+    tvdb_id: Option<i32>,
     title: String,
     season_number: i32,
     episode_number: i32,
@@ -220,7 +223,11 @@ pub fn snapshot(
     let mut owners = HashMap::new();
     let mut numbers = HashSet::new();
     for (id, ep) in resources::<EpisodeResource>(episodes, |ep| ep.id)? {
-        if ep.series_id <= 0 || ep.season_number < 0 || ep.episode_number < 0 {
+        if ep.series_id <= 0
+            || ep.season_number < 0
+            || ep.episode_number < 0
+            || ep.tvdb_id.is_some_and(|id| id < 0)
+        {
             return Err(SnapshotError::InvalidData);
         }
         let show = shows
@@ -239,6 +246,7 @@ pub fn snapshot(
         }
         show.episodes.push(Episode {
             id: EpisodeId(id),
+            tvdb_id: ep.tvdb_id.filter(|n| *n > 0),
             title: title(ep.title)?,
             season_number: ep.season_number,
             episode_number: ep.episode_number,
