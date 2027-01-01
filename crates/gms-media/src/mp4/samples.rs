@@ -15,6 +15,46 @@ fn word(bytes: &mut &[u8]) -> io::Result<u32> {
     Ok(u32::from_be_bytes(*value))
 }
 
+// Keep stz2 entries packed so that even four-bit sizes use just the
+// declared number of bytes, independent of the number of chunks.
+enum SampleSizes {
+    Fixed(u32),
+    Nibbles(Vec<u8>),
+    Bytes(Vec<u8>),
+    Shorts(Vec<u8>),
+    Words(Vec<u8>),
+}
+
+impl SampleSizes {
+    fn at(&self, index: usize) -> io::Result<u32> {
+        match self {
+            Self::Fixed(size) => Some(*size),
+            Self::Nibbles(bytes) => bytes.get(index / 2).map(|byte| {
+                u32::from(if index.is_multiple_of(2) {
+                    byte >> 4
+                } else {
+                    byte & 15
+                })
+            }),
+            Self::Bytes(bytes) => bytes.get(index).copied().map(u32::from),
+            Self::Shorts(bytes) => bytes
+                .as_chunks()
+                .0
+                .get(index)
+                .copied()
+                .map(u16::from_be_bytes)
+                .map(u32::from),
+            Self::Words(bytes) => bytes
+                .as_chunks()
+                .0
+                .get(index)
+                .copied()
+                .map(u32::from_be_bytes),
+        }
+        .ok_or_else(|| invalid("Short MP4 sample size table"))
+    }
+}
+
 // stts stores runs of (sample count, delta). Advance one sample at a time
 // without expanding a potentially large run into an array of timestamps.
 #[derive(Default)]
@@ -47,6 +87,47 @@ impl DecodeTimes<'_> {
 }
 
 impl<R: Read + Seek> Source<'_, R> {
+    fn sample_sizes(
+        &mut self,
+        mut data: Span,
+        compact: bool,
+        chapters: bool,
+    ) -> io::Result<(u32, SampleSizes)> {
+        if self.word(&mut data)? != 0 {
+            return Err(invalid("Unsupported MP4 sample size header"));
+        }
+        let field = self.word(&mut data)?;
+        let count = self.word(&mut data)?;
+        self.samples_left = self
+            .samples_left
+            .checked_sub(u64::from(count))
+            .ok_or_else(|| invalid("Too many MP4 samples"))?;
+        if chapters && count > 1024 {
+            return Err(invalid("Too many MP4 chapters"));
+        }
+        let mut read = |bits: u64| {
+            if data.len() != (u64::from(count) * bits).div_ceil(8) {
+                return Err(invalid("Invalid MP4 sample sizes"));
+            }
+            self.bytes(data, 16_000_000)
+        };
+        let sizes = match (compact, field) {
+            (false, 0) => SampleSizes::Words(read(32)?),
+            (false, size) if data.len() == 0 => SampleSizes::Fixed(size),
+            (true, 4) => {
+                let bytes = read(4)?;
+                if count % 2 == 1 && bytes.last().is_some_and(|last| last & 15 != 0) {
+                    return Err(invalid("Nonzero MP4 compact sample padding"));
+                }
+                SampleSizes::Nibbles(bytes)
+            }
+            (true, 8) => SampleSizes::Bytes(read(8)?),
+            (true, 16) => SampleSizes::Shorts(read(16)?),
+            _ => return Err(invalid("Invalid MP4 sample size field")),
+        };
+        Ok((count, sizes))
+    }
+
     fn table(&mut self, mut data: Span, stride: u64) -> io::Result<Vec<u8>> {
         data.take(4)?;
         let rows = self.word(&mut data)?;
@@ -91,7 +172,10 @@ impl<R: Read + Seek> Source<'_, R> {
             match &tag {
                 b"stsd" => descriptions = self.describe(body, track)?,
                 b"stts" => times = Some(body),
-                b"stsz" => sizes = Some(body),
+                b"stsz" | b"stz2" if sizes.is_some() => {
+                    return Err(invalid("Duplicate MP4 sample size table"));
+                }
+                b"stsz" | b"stz2" => sizes = Some((body, &tag == b"stz2")),
                 b"stco" | b"co64" => offsets = Some((body, &tag == b"co64")),
                 b"stsc" => mapping = Some(body),
                 b"stss" => sync = Some(body),
@@ -106,33 +190,20 @@ impl<R: Read + Seek> Source<'_, R> {
         if !chapters && !matches!(track.kind, Kind::Video | Kind::Audio) {
             return Ok(());
         }
-        let (Some(scale), Some(times), Some(mut sizes), Some((offsets, wide)), Some(mapping)) =
-            (item.scale, times, sizes, offsets, mapping)
+        let (
+            Some(scale),
+            Some(times),
+            Some((sizes, compact)),
+            Some((offsets, wide)),
+            Some(mapping),
+        ) = (item.scale, times, sizes, offsets, mapping)
         else {
             return Ok(());
         };
-        sizes.take(4)?;
-        let fixed_size = self.word(&mut sizes)?;
-        let count = self.word(&mut sizes)?;
+        let (count, sizes) = self.sample_sizes(sizes, compact, chapters)?;
         if count == 0 {
             return Ok(());
         }
-        self.samples_left = self
-            .samples_left
-            .checked_sub(u64::from(count))
-            .ok_or_else(|| invalid("Too many MP4 samples"))?;
-        if chapters && count > 1024 {
-            return Err(invalid("Too many MP4 chapters"));
-        }
-        let size_bytes = if fixed_size == 0 {
-            u64::from(count) * 4
-        } else {
-            0
-        };
-        if sizes.len() != size_bytes {
-            return Err(invalid("Invalid MP4 sample sizes"));
-        }
-        let mut sizes = &self.bytes(sizes, 16_000_000)?[..];
         let mut times = DecodeTimes {
             rows: &self.table(times, 8)?,
             ..Default::default()
@@ -177,13 +248,9 @@ impl<R: Read + Seek> Source<'_, R> {
             let implicit =
                 sync.is_none() && (chunk == chunks || (chunk - 1).is_multiple_of(spacing));
             for position in 0..samples_in_chunk {
+                let size = sizes.at(index as usize)?;
                 index += 1;
                 let ticks = times.advance()?;
-                let size = if fixed_size == 0 {
-                    word(&mut sizes)?
-                } else {
-                    fixed_size
-                };
                 let sample = payload.take(u64::from(size))?;
                 let explicit = sync_indices.next_if_eq(&index).is_some();
                 if chapters {
@@ -192,7 +259,7 @@ impl<R: Read + Seek> Source<'_, R> {
                         title: self.chapter_title(sample)?,
                     });
                 } else if explicit || (implicit && position == 0) {
-                    if result.seek_points.len() == 65_536 {
+                    if result.seek_points.len() == super::MAX_SEEK_POINTS {
                         return Err(invalid("Too many MP4 seek points"));
                     }
                     result.seek_points.push(SeekPoint {

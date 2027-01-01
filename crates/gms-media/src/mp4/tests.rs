@@ -352,3 +352,180 @@ fn unknown_language_and_missing_profile_are_not_defaults() {
     assert_eq!(track.profile, None);
     assert_eq!(track.duration, None);
 }
+
+// ISO/IEC 14496-12:2015 §8.7.3.3. The first nibble is the first sample.
+fn compact_movie(width: u32, count: u32, entries: &[u8], extra: Vec<u8>) -> Vec<u8> {
+    let sizes = [words(&[0, width, count]), entries.to_vec()].concat();
+    let tables = [
+        atom(b"stts", &words(&[0, 1, 3, 500])),
+        atom(b"stss", &words(&[0, 2, 2, 3])),
+        atom(b"stsc", &words(&[0, 1, 1, 3, 1])),
+        atom(b"stco", &words(&[0, 1, 32])),
+        atom(b"stz2", &sizes),
+        extra,
+    ]
+    .concat();
+    let video = track(7, b"vide", visual(b"avc1", vec![]), tables, vec![]);
+    movie(&[video], &[0; 1324])
+}
+
+#[test]
+fn compact_sizes_locate_sync_samples_at_all_three_widths() {
+    for (width, entries, second, third) in [
+        (4, &[0x39, 0x20][..], 35, 44),
+        (8, &[200, 22, 3], 232, 254),
+        (16, &[1, 35, 4, 5, 0, 4], 323, 1352),
+    ] {
+        let file = compact_movie(width, 3, entries, vec![]);
+        let result = inspect(&mut Cursor::new(file), 512).unwrap();
+        assert_eq!(
+            result.seek_points,
+            [
+                crate::SeekPoint {
+                    track: 7,
+                    time: Duration::from_millis(500),
+                    offset: second
+                },
+                crate::SeekPoint {
+                    track: 7,
+                    time: Duration::from_secs(1),
+                    offset: third
+                },
+            ],
+            "width {width}"
+        );
+    }
+}
+
+#[test]
+fn compact_sizes_require_exact_length_width_and_zero_padding() {
+    for (width, count, entries) in [
+        (12, 3, &[0; 5][..]),
+        (4, 3, &[0x39, 0x2f]),
+        (8, 3, &[0; 2]),
+        (16, 3, &[0; 7]),
+        (8, u32::MAX, &[]),
+    ] {
+        invalid(&compact_movie(width, count, entries, vec![]), 512);
+    }
+    let duplicate = atom(b"stsz", &words(&[0, 1, 3]));
+    invalid(&compact_movie(4, 3, &[0x39, 0x20], duplicate), 512);
+}
+
+// ISO/IEC 14496-12:2015 §§8.8.8–8.8.11. The moof header starts at byte 429.
+// The audio track uses 48 kHz and has two runs of three and two samples.
+fn fragmented(index: &[u8]) -> Vec<u8> {
+    let audio = track(9, b"soun", atom(b"mp4a", &[0; 28]), vec![], vec![]);
+    let extends = atom(b"mvex", &atom(b"trex", &words(&[0, 9, 1, 1024, 1, 0])));
+    let mut file = movie(&[audio, extends], &[]);
+    assert_eq!(file.len(), 429);
+    let traf = atom(
+        b"traf",
+        &[
+            atom(b"tfhd", &words(&[0x020000, 9])),
+            atom(b"trun", &words(&[1, 3, 92])),
+            atom(b"trun", &words(&[0, 2])),
+        ]
+        .concat(),
+    );
+    file.extend(atom(
+        b"moof",
+        &[atom(b"mfhd", &words(&[0, 1])), traf].concat(),
+    ));
+    file.extend(atom(b"mdat", &[0; 5]));
+    file.extend(index);
+    file
+}
+
+fn random_access(tables: &[u8]) -> Vec<u8> {
+    let size = u32::try_from(24 + tables.len()).unwrap();
+    let footer = atom(b"mfro", &words(&[0, size]));
+    atom(b"mfra", &[tables, &footer].concat())
+}
+
+#[test]
+fn fragment_index_uses_track_presentation_ticks_and_points_to_the_moof() {
+    // v0 uses one byte per number. v1 uses two, three and four bytes respectively.
+    for (header, numbers, expected) in [
+        (
+            words(&[0, 9, 0, 1, 60_000, 429]),
+            &[1, 1, 1][..],
+            Duration::from_millis(1250),
+        ),
+        (
+            words(&[1 << 24, 9, 0b01_10_11, 1, 1, 25_032_704, 0, 429]),
+            &[0, 1, 0, 0, 2, 0, 0, 0, 2],
+            Duration::from_secs(90_000),
+        ),
+    ] {
+        let tfra = atom(b"tfra", &[header.as_slice(), numbers].concat());
+        let file = fragmented(&random_access(&tfra));
+        let result = inspect(&mut Cursor::new(file), 512).unwrap();
+        assert_eq!(
+            result.seek_points,
+            [crate::SeekPoint {
+                track: 9,
+                time: expected,
+                offset: 429
+            }]
+        );
+    }
+}
+
+#[test]
+fn fragments_only_get_seek_points_for_listed_entries() {
+    let empty = atom(b"tfra", &words(&[0, 9, 0, 0]));
+    let one = atom(
+        b"tfra",
+        &[words(&[0, 9, 0, 1, 0, 429]), vec![1, 1, 1]].concat(),
+    );
+    for (index, count) in [
+        (vec![], 0),
+        (random_access(&[]), 0),
+        (random_access(&empty), 0),
+        (random_access(&one), 1),
+    ] {
+        let result = inspect(&mut Cursor::new(fragmented(&index)), 512).unwrap();
+        assert_eq!(result.seek_points.len(), count);
+        assert_eq!(result.tracks[0].number, 9);
+    }
+}
+
+#[test]
+fn fragment_index_targets_must_exist_in_the_matching_track_run() {
+    for (track_id, offset, numbers) in [
+        (99, 429, [1, 1, 1]),
+        (9, 430, [1, 1, 1]),
+        (9, 429, [0, 1, 1]),
+        (9, 429, [2, 1, 1]),
+        (9, 429, [1, 3, 1]),
+        (9, 429, [1, 1, 0]),
+        (9, 429, [1, 2, 3]),
+    ] {
+        let table = atom(
+            b"tfra",
+            &[words(&[0, track_id, 0, 1, 0, offset]), numbers.to_vec()].concat(),
+        );
+        invalid(&fragmented(&random_access(&table)), 512);
+    }
+}
+
+#[test]
+fn fragment_indexes_reject_invalid_widths_counts_and_footers() {
+    for fields in [
+        words(&[2 << 24, 9, 0, 0]),
+        words(&[0, 9, 64, 0]),
+        words(&[0, 9, 0, u32::MAX]),
+        words(&[0, 9, 0, 1, 0, 429]),
+        words(&[0, 9, 0, 0, 0]),
+    ] {
+        invalid(&fragmented(&random_access(&atom(b"tfra", &fields))), 512);
+    }
+    let empty = atom(b"tfra", &words(&[0, 9, 0, 0]));
+    invalid(&fragmented(&random_access(&empty.repeat(2))), 512);
+    invalid(&fragmented(&atom(b"mfra", &empty)), 512);
+    invalid(
+        &fragmented(&atom(b"mfra", &atom(b"mfro", &words(&[0, 25])))),
+        512,
+    );
+}

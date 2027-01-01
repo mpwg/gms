@@ -10,9 +10,10 @@ media payloads except for bounded metadata such as chapter titles.
 Run `cargo test --locked -p gms-media` for the Rust-generated examples.
 
 - MP4 inspection reads track descriptions, color information, QuickTime
-  and Nero chapters, and classic sample tables. Seek positions use decode
-  time. Edit lists, compact sample sizes and fragment indexes are not
-  resolved. An implicit sync table yields a sample of chunk starts.
+  and Nero chapters, classic sample tables and compact sample sizes.
+  Classic tables use decode time. An implicit sync table yields a sample
+  of chunk starts. Fragment indexes use the presentation time declared
+  in `tfra` and point to the `moof` header. Edit lists are not applied.
 - Matroska inspection reads EBML tracks, colors, chapters and cue points.
   Absent language and track flags follow Matroska defaults. A missing cue
   table produces an empty list.

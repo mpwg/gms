@@ -4,15 +4,19 @@
 //! Only known box paths are traversed. Nesting cannot grow with input depth.
 
 use crate::{Chapter, Inspection, Kind, Track};
+use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
 mod description;
+mod fragments;
 mod samples;
 
 #[cfg(test)]
 mod tests;
+
+const MAX_SEEK_POINTS: usize = 65_536;
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -275,6 +279,9 @@ fn duration(ticks: u64, scale: NonZeroU32) -> Duration {
 /// Inspect a seekable MP4 source from byte zero, reading at most `budget` bytes.
 /// Classic sample tables yield seek points on the track decode timeline.
 /// With no explicit sync table, a subset of chunk starts represents the track.
+/// Fragmented files contribute only explicit `tfra` entries. These carry
+/// presentation times in the track timescale and point to the `moof` header.
+/// Neither form is adjusted for edit lists or converted to another timeline.
 /// Only chapter text is read from media samples. Inspection is limited to
 /// 65,536 boxes, 256 tracks, 4,000,000 indexed samples, 1,024 chapters and
 /// 65,536 seek points. Invalid metadata and exhausted limits return
@@ -293,13 +300,22 @@ pub fn inspect<R: Read + Seek>(reader: &mut R, budget: u64) -> io::Result<Inspec
         media: Vec::new(),
     };
     let mut movie = None;
+    let mut fragments = BTreeMap::new();
+    let mut index = None;
+    let mut start = file.start;
     while let Some((tag, body)) = source.next(&mut file)? {
         match &tag {
             b"moov" if movie.is_some() => return Err(invalid("Duplicate MP4 movie")),
             b"moov" => movie = Some(body),
             b"mdat" => source.media.push(body),
+            b"moof" => {
+                fragments.insert(start, fragments::Fragment::new(body));
+            }
+            b"mfra" if index.is_some() => return Err(invalid("Duplicate MP4 fragment index")),
+            b"mfra" => index = Some((body, body.end - start)),
             _ => {}
         }
+        start = file.start;
     }
     let mut movie = movie.ok_or_else(|| invalid("Missing MP4 movie"))?;
     let mut result = Inspection::default();
@@ -332,12 +348,23 @@ pub fn inspect<R: Read + Seek>(reader: &mut R, budget: u64) -> io::Result<Inspec
             _ => {}
         }
     }
-    for mut item in pending {
+    for item in &mut pending {
         if let Some(table) = item.table {
-            source.samples(table, &mut item, chapter_id, &mut result)?;
+            source.samples(table, item, chapter_id, &mut result)?;
         }
-        result.tracks.push(item.track);
     }
+    if let Some((body, size)) = index {
+        source.fragment_index(
+            body,
+            size,
+            &pending,
+            &mut fragments,
+            &mut result.seek_points,
+        )?;
+    }
+    result
+        .tracks
+        .extend(pending.into_iter().map(|item| item.track));
     if result.chapters.is_empty()
         && let Some(data) = chapter_list
     {
