@@ -236,3 +236,86 @@ async fn replacement_never_inherits_a_cut_and_ambiguous_moves_require_review(poo
     scan_root(&pool, admin, root_id).await.unwrap();
     assert_eq!(files(&pool).await, found);
 }
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn concurrent_subtitle_requests_keep_one_index_per_name_after_embedded_tracks(pool: PgPool) {
+    use gms_store::sources::{subtitle_indices, subtitle_name};
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (admin, library, root_id) = setup(&pool, &root).await;
+    fs::write(root.join("a.mkv"), MKV).unwrap();
+    scan_root(&pool, admin, root_id).await.unwrap();
+    let file = files(&pool).await[0].0;
+    let mut db = pool.acquire().await.unwrap();
+    let movie = catalog::create_item(&mut db, library, catalog::Item::Movie, "River")
+        .await
+        .unwrap();
+    let edition = catalog::edition(&mut db, movie, "Original").await.unwrap();
+    catalog::link_file(&mut db, edition, file).await.unwrap();
+    drop(db);
+    let viewer = accounts::create_pending_user(&pool, admin, "Cam")
+        .await
+        .unwrap();
+    let first = ["a.fr.srt".to_owned(), "a.de.srt".to_owned()];
+    let second = ["a.en.vtt".to_owned(), "a.fr.srt".to_owned()];
+    assert!(matches!(
+        subtitle_indices(&pool, viewer, movie, file, &first).await,
+        Err(sqlx::Error::RowNotFound)
+    ));
+    accounts::set_grant(&pool, admin, viewer, library, true)
+        .await
+        .unwrap();
+    let (left, right) = tokio::try_join!(
+        subtitle_indices(&pool, viewer, movie, file, &first),
+        subtitle_indices(&pool, admin, movie, file, &second),
+    )
+    .unwrap();
+    assert_eq!(left.len(), 2);
+    assert_eq!(right.len(), 2);
+    assert_eq!(left[0], right[1]);
+    let mut all = [left[0], left[1], right[0]];
+    all.sort_unstable();
+    assert_eq!(all, [1, 2, 3]);
+    assert_eq!(
+        subtitle_name(&pool, viewer, movie, file, left[0])
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("a.fr.srt")
+    );
+    assert_eq!(
+        subtitle_indices(&pool, admin, movie, file, &first[1..])
+            .await
+            .unwrap(),
+        &left[1..]
+    );
+    assert!(
+        subtitle_indices(&pool, admin, movie, file, &["../else.srt".into()])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        subtitle_name(&pool, admin, Uuid::new_v4(), file, left[0])
+            .await
+            .unwrap(),
+        None
+    );
+    accounts::set_grant(&pool, admin, viewer, library, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        subtitle_name(&pool, viewer, movie, file, left[0])
+            .await
+            .unwrap(),
+        None
+    );
+    fs::remove_file(root.join("a.mkv")).unwrap();
+    scan_root(&pool, admin, root_id).await.unwrap();
+    assert_eq!(
+        subtitle_name(&pool, admin, movie, file, left[0])
+            .await
+            .unwrap(),
+        None
+    );
+}

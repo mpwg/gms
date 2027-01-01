@@ -18,6 +18,8 @@ use std::time::SystemTime;
 use gms_media::{Chapter, Inspection, SeekPoint, Track, mkv, mp4};
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 
+pub mod subtitles;
+
 #[cfg(test)]
 mod tests;
 

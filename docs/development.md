@@ -364,6 +364,28 @@ before pagination. Setting `enableImages=false` or `imageTypeLimit=0`
 omits artwork tags. Use `enableImageTypes=Primary,Backdrop` to select
 both types or just one name to limit the response.
 
+## External subtitles
+
+Put subtitles beside the video with the same case-sensitive filename
+stem. For `River.mkv`, examples are `River.de.default.forced.srt`,
+`River.en.sdh.ass`, `River.vtt` and `River.sup`. Language codes and
+flags follow the [Jellyfin naming conventions](https://jellyfin.org/docs/general/server/media/movies/#external-subtitles-and-audio-tracks).
+GMS skips free-form names, links, special files and ambiguous matches.
+Keep editions with identical stems in separate directories.
+
+`PlaybackInfo` discovers matching files on each request. Use the
+advertised `DeliveryUrl` with an authenticated GET or HEAD. The server
+checks the library grant, video identity and current subtitle file again
+on each request. It stores a stable index for each filename and source.
+A deleted track's URL cannot resolve to a newly added language. Replacing
+the same file updates the bytes without a rescan or a new URL.
+
+GMS serves the complete original file. It accepts nonempty UTF-8 text
+up to 8 MiB and checks the segment framing of PGS files up to 64 MiB.
+Listings allow up to 16,384 directory entries, 64 candidates and 128 MiB
+of subtitle data. If a listing fails, the video remains playable.
+There is no subtitle conversion, bitmap decoding or burn-in.
+
 ## Direct Play
 
 The server lists approved files on `/Items/{itemId}/PlaybackInfo`. Use the

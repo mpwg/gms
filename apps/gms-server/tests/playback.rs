@@ -466,6 +466,233 @@ async fn all_playback_routes_require_a_live_session_and_reject_user_substitution
     assert_eq!(info["MediaSources"], json!([]));
 }
 
+// #10, #54. Jellyfin OpenAPI 12.4.0 PlaybackInfo and subtitle stream routes.
+// Sidecars are added to an already scanned source, without rescanning the video.
+const SRT: &[u8] = b"1\n00:00:00,000 --> 00:00:01,000\nGuten Tag\n\n";
+const ASS: &[u8] = b"[Script Info]\nScriptType: v4.00+\n\n[Events]\n\
+    Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+    Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,[Birds chirp]\n";
+const VTT: &[u8] = b"WEBVTT\n\n00:00.000 --> 00:01.000\nHello\n\n";
+// Synthetic PGS display set with an empty 1920x1080 composition and an end segment.
+const SUP: &[u8] = &[
+    0x50, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0x16, 0, 11, 0x07, 0x80, 0x04, 0x38, 0x10, 0, 0, 0x80, 0,
+    0, 0, 0x50, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0,
+];
+
+async fn external_subtitles(movie: &Library, method: &str) -> Vec<Value> {
+    let body = (method == "POST").then(|| json!({"MediaSourceId":movie.source}));
+    let (status, _, data) = movie.read(method, &movie.info(), None, body).await;
+    assert_eq!(status, StatusCode::OK);
+    let info: Value = serde_json::from_slice(&data).unwrap();
+    let source = &info["MediaSources"][0];
+    assert_eq!(source["Id"], movie.source.simple().to_string());
+    let streams = source["MediaStreams"].as_array().unwrap();
+    let mut indices = std::collections::BTreeSet::new();
+    for stream in streams {
+        assert!(
+            indices.insert(stream["Index"].as_u64().unwrap()),
+            "duplicate stream index"
+        );
+    }
+    streams
+        .iter()
+        .filter(|stream| stream["Type"] == "Subtitle" && stream["IsExternal"] == true)
+        .cloned()
+        .collect()
+}
+
+async fn check_external_subtitles(pool: &PgPool, container: &str) {
+    let movie = Library::new(pool, container).await;
+    let sidecars = [
+        ("amber.de.default.forced.srt", "subrip", "srt", SRT),
+        ("amber.en.sdh.ass", "ass", "ass", ASS),
+        ("amber.vtt", "webvtt", "vtt", VTT),
+        ("amber.SUP", "hdmv_pgs_subtitle", "sup", SUP),
+    ];
+    for (filename, _, _, bytes) in sidecars {
+        fs::write(movie.dir.path().join(filename), bytes).unwrap();
+    }
+    fs::write(movie.dir.path().join("another.de.srt"), SRT).unwrap();
+    let get = external_subtitles(&movie, "GET").await;
+    let post = external_subtitles(&movie, "POST").await;
+    assert_eq!(get.len(), sidecars.len());
+    assert_eq!(post.len(), sidecars.len());
+    for (_, codec, ext, original) in sidecars {
+        let track = get
+            .iter()
+            .find(|t| t["Codec"] == codec)
+            .expect("missing external codec");
+        assert!(
+            post.contains(track),
+            "POST omitted or changed the {codec} stream"
+        );
+        if codec == "subrip" {
+            assert_eq!(track["Language"], "de");
+        } else if codec == "ass" {
+            assert_eq!(track["Language"], "en");
+        }
+        assert_eq!(track["IsDefault"], codec == "subrip");
+        assert_eq!(track["IsForced"], codec == "subrip");
+        assert_eq!(track["IsHearingImpaired"], codec == "ass");
+        assert_eq!(track["IsTextSubtitleStream"], ext != "sup");
+        assert_eq!(track["SupportsExternalStream"], true);
+        assert_eq!(track["DeliveryMethod"], "External");
+        assert!(track.get("Path").is_none());
+        let index = track["Index"].as_u64().unwrap();
+        let base = format!(
+            "/Videos/{}/{}/Subtitles/{index}/Stream",
+            movie.item.simple(),
+            movie.source.simple()
+        );
+        let url = track["DeliveryUrl"].as_str().unwrap();
+        assert_eq!(url, format!("{base}.{ext}"));
+        for method in ["GET", "HEAD"] {
+            let (status, headers, body) = movie.read(method, url, None, None).await;
+            assert_eq!(status, StatusCode::OK, "{method} {url}");
+            assert_eq!(headers[header::CONTENT_LENGTH], original.len().to_string());
+            assert!(
+                headers.get_all(header::CACHE_CONTROL).iter().all(|v| !v
+                    .to_str()
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .contains("max-age"))
+            );
+            assert_eq!(body, if method == "GET" { original } else { &[] });
+        }
+        let other_ext = if ext == "srt" { "vtt" } else { "srt" };
+        missing_subtitle(&movie, &format!("{base}.{other_ext}")).await;
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn external_subtitles_mp4_advertises_and_delivers_originals(pool: PgPool) {
+    check_external_subtitles(&pool, "mp4").await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn external_subtitles_mkv_advertises_and_delivers_originals(pool: PgPool) {
+    check_external_subtitles(&pool, "mkv").await;
+}
+
+async fn missing_subtitle(movie: &Library, path: &str) {
+    for method in ["GET", "HEAD"] {
+        let (status, _, body) = movie.read(method, path, None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+        assert!(body.is_empty());
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn external_subtitles_refresh_srt_without_reusing_deleted_indices(pool: PgPool) {
+    let movie = Library::new(&pool, "mp4").await;
+    assert!(external_subtitles(&movie, "GET").await.is_empty());
+    let file = movie.dir.path().join("amber.de.default.forced.srt");
+    fs::write(&file, SRT).unwrap();
+    let tracks = external_subtitles(&movie, "GET").await;
+    assert_eq!(tracks.len(), 1, "newly added SRT must appear exactly once");
+    let url = tracks[0]["DeliveryUrl"].as_str().unwrap();
+    assert_eq!(movie.read("GET", url, None, None).await.2, SRT);
+    let revision = b"1\n00:00:00,000 --> 00:00:01,000\nGute Zeit\n\n";
+    assert_eq!(revision.len(), SRT.len());
+    fs::write(&file, revision).unwrap();
+    assert_eq!(movie.read("GET", url, None, None).await.2, revision);
+    let refreshed = external_subtitles(&movie, "POST").await;
+    assert_eq!(refreshed.len(), 1);
+    assert_eq!(refreshed[0]["DeliveryUrl"], url);
+    fs::write(
+        movie.dir.path().join("amber.fr.srt"),
+        b"1\n00:00:00,000 --> 00:00:01,000\nBonjour\n\n",
+    )
+    .unwrap();
+    let both = external_subtitles(&movie, "GET").await;
+    assert_eq!(both.len(), 2);
+    let french = both.iter().find(|t| t["Language"] == "fr").unwrap();
+    assert_eq!(movie.read("GET", url, None, None).await.2, revision);
+    fs::remove_file(file).unwrap();
+    missing_subtitle(&movie, url).await;
+    let replacement = external_subtitles(&movie, "GET").await;
+    assert_eq!(replacement.len(), 1);
+    assert_eq!(replacement[0]["Language"], "fr");
+    assert_eq!(replacement[0]["Index"], french["Index"]);
+    assert_ne!(replacement[0]["Index"], tracks[0]["Index"]);
+    fs::write(
+        movie.dir.path().join("amber.cs.srt"),
+        b"1\n00:00:00,000 --> 00:00:01,000\nAhoj\n\n",
+    )
+    .unwrap();
+    let added = external_subtitles(&movie, "POST").await;
+    assert_eq!(added.len(), 2);
+    assert!(added.iter().all(|t| t["Index"] != tracks[0]["Index"]));
+    assert!(
+        added
+            .iter()
+            .any(|t| t["Language"] == "fr" && t["Index"] == french["Index"])
+    );
+    missing_subtitle(&movie, url).await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn external_subtitles_recheck_session_source_grant_and_file(pool: PgPool) {
+    let mut movie = Library::new(&pool, "mkv").await;
+    let file = movie.dir.path().join("amber.de.srt");
+    fs::write(&file, SRT).unwrap();
+    let tracks = external_subtitles(&movie, "GET").await;
+    assert_eq!(tracks.len(), 1);
+    let url = tracks[0]["DeliveryUrl"].as_str().unwrap();
+    assert_eq!(movie.read("GET", url, None, None).await.2, SRT);
+    for method in ["GET", "HEAD"] {
+        let request = Request::builder()
+            .method(method)
+            .uri(url)
+            .body(Body::empty())
+            .unwrap();
+        let response = movie.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let (_other_dir, other) = Library::scan_title(
+        &pool,
+        movie.admin,
+        movie.library,
+        movie.item,
+        "Other",
+        "other.mkv",
+        &original("mkv"),
+    )
+    .await;
+    let wrong = url.replace(
+        &movie.source.simple().to_string(),
+        &other.simple().to_string(),
+    );
+    missing_subtitle(&movie, &wrong).await;
+    accounts::create_user(&pool, movie.admin, "Sam", "fixture".into())
+        .await
+        .unwrap();
+    let lee = movie.login;
+    movie.login = Library::login(&pool, "Sam", "phone").await;
+    missing_subtitle(&movie, url).await;
+    movie.login = lee;
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("hidden.srt");
+        fs::write(&target, SRT).unwrap();
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(target, &file).unwrap();
+        missing_subtitle(&movie, url).await;
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, SRT).unwrap();
+    }
+    assert_eq!(movie.read("GET", url, None, None).await.2, SRT);
+    accounts::set_grant(&pool, movie.admin, movie.user, movie.library, false)
+        .await
+        .unwrap();
+    missing_subtitle(&movie, url).await;
+}
+
 // #6, Jellyfin 12.4.0, original Interval v1. The reference returned the
 // unmodified MP4 and identified both tracks in PlaybackInfo. These tests run
 // against the local HTTP router, without involving either device app.

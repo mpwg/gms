@@ -5,7 +5,7 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub struct Source {
     pub id: Uuid,
     pub name: String,
@@ -74,5 +74,89 @@ pub async fn streams(pool: &PgPool, actor: Uuid, files: &[Uuid]) -> sqlx::Result
     .bind(actor)
     .bind(files)
     .fetch_all(pool)
+    .await
+}
+
+/// Assign new external stream indices after existing tracks. A per-file
+/// lock serializes discoveries by concurrent clients. Return indices in
+/// input order, including for previously discovered names.
+pub async fn subtitle_indices(
+    pool: &PgPool,
+    actor: Uuid,
+    item: Uuid,
+    file: Uuid,
+    names: &[String],
+) -> sqlx::Result<Vec<i32>> {
+    let mut tx = pool.begin().await?;
+    let relative: String = sqlx::query_scalar(
+        "SELECT f.relative_path FROM gms_readable_libraries($1) l
+         JOIN editions e ON e.library_id=l.id
+         JOIN gms_active_files a ON a.edition_id=e.id
+         JOIN media_files f ON f.id=a.file_id
+         WHERE e.item_id=$2 AND f.id=$3 AND f.available AND NOT f.needs_review
+           AND f.fs_device IS NOT NULL FOR NO KEY UPDATE OF f",
+    )
+    .bind(actor)
+    .bind(item)
+    .bind(file)
+    .fetch_one(&mut *tx)
+    .await?;
+    let media = relative
+        .rsplit('/')
+        .next()
+        .ok_or(sqlx::Error::RowNotFound)?;
+    if names
+        .iter()
+        .any(|name| gms_media::subtitle::sidecar(media, name).is_none())
+    {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    sqlx::query(
+        "WITH missing AS (
+           SELECT name,min(ord) AS position FROM unnest($2::text[]) WITH ORDINALITY AS t(name,ord)
+           WHERE NOT EXISTS (SELECT FROM subtitle_indices s WHERE s.file_id=$1 AND s.name=t.name)
+           GROUP BY name
+         ), base AS (
+           SELECT greatest((SELECT count(*) FROM tracks WHERE file_id=$1),
+                           (SELECT max(stream_index)::bigint+1 FROM subtitle_indices WHERE file_id=$1)) AS start
+         )
+         INSERT INTO subtitle_indices(file_id,name,stream_index)
+         SELECT $1,name,start+row_number() OVER (ORDER BY position)-1 FROM missing CROSS JOIN base"
+    ).bind(file).bind(names).execute(&mut *tx).await?;
+    let indices = sqlx::query_scalar(
+        "SELECT s.stream_index FROM unnest($2::text[]) WITH ORDINALITY AS t(name,ord)
+         JOIN subtitle_indices s ON s.file_id=$1 AND s.name=t.name ORDER BY t.ord",
+    )
+    .bind(file)
+    .bind(names)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(indices)
+}
+
+/// Resolve the stored basename only for the current authorized source.
+/// The filesystem reader must verify it is still an unambiguous sidecar.
+pub async fn subtitle_name(
+    pool: &PgPool,
+    actor: Uuid,
+    item: Uuid,
+    file: Uuid,
+    index: i32,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT s.name FROM gms_readable_libraries($1) l
+         JOIN editions e ON e.library_id=l.id
+         JOIN gms_active_files a ON a.edition_id=e.id
+         JOIN media_files f ON f.id=a.file_id
+         JOIN subtitle_indices s ON s.file_id=f.id
+         WHERE e.item_id=$2 AND f.id=$3 AND f.available AND NOT f.needs_review
+           AND f.fs_device IS NOT NULL AND s.stream_index=$4",
+    )
+    .bind(actor)
+    .bind(item)
+    .bind(file)
+    .bind(index)
+    .fetch_optional(pool)
     .await
 }

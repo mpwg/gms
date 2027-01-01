@@ -21,8 +21,11 @@ use sqlx::PgPool;
 use std::{fs::File, os::unix::fs::MetadataExt, path::Path as FilePath, time::UNIX_EPOCH};
 use uuid::Uuid;
 
+mod subtitles;
+
 pub fn routes() -> Router<PgPool> {
     Router::new()
+        .merge(subtitles::routes())
         .route("/Items/{itemId}/PlaybackInfo", get(info).post(posted))
         .route("/Videos/{itemId}/{stream}", get(video).head(video))
 }
@@ -177,12 +180,13 @@ async fn negotiate(
         let Some(container) = container(&file.relative_path) else {
             continue;
         };
-        let streams = tracks
+        let mut streams = tracks
             .iter()
             .filter(|t| t.file_id == file.id)
             .enumerate()
             .map(|(index, track)| media_stream(track, index))
             .collect::<Vec<_>>();
+        streams.extend(subtitles::available(pool, session.user_id, item, &file).await?);
         list.push(json!({
             "Id":file.id.simple().to_string(),
             "Name":file.name,

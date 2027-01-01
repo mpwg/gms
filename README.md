@@ -11,6 +11,8 @@ A cleanroom Rust media server for movies and TV series, targeting Jellyfin clien
 Administrators can [match unmanaged files](docs/development.md#identify-unmanaged-files) to existing catalog entries and review ambiguous matches.
 GMS selects [translated titles and descriptions](docs/development.md#catalog-languages) per account. Each library has separate priorities for [posters and backdrops](docs/development.md#artwork). Provider imports currently require the Rust API.
 
+Direct Play supports [external subtitles](docs/development.md#external-subtitles) in SRT, ASS, WebVTT and PGS format.
+
 ## Build and test
 
 Install Git and [rustup](https://rustup.rs/). The repository pins the Rust toolchain.
