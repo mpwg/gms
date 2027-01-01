@@ -2,6 +2,26 @@
 
 # Media profile comparisons
 
+## Container inspection
+
+The [media crate](../../crates/gms-media/src/lib.rs) reads MP4 and MKV
+metadata from a seekable input. Both parsers take a byte budget. They skip
+media payloads except for bounded metadata such as chapter titles.
+Run `cargo test --locked -p gms-media` for the Rust-generated examples.
+
+- MP4 inspection reads track descriptions, color information, QuickTime
+  and Nero chapters, and classic sample tables. Seek positions use decode
+  time. Edit lists, compact sample sizes and fragment indexes are not
+  resolved. An implicit sync table yields a sample of chunk starts.
+- Matroska inspection reads EBML tracks, colors, chapters and cue points.
+  Absent language and track flags follow Matroska defaults. A missing cue
+  table produces an empty list.
+
+These are container observations. Verifying payloads, pixel output and
+playback requires independent measurements.
+
+## Running the comparison
+
 `profiles` compares a Rust module's observations with independent reference
 values. It reads JSON and emits one JSON report. It does not open media files,
 run codecs, approve modules or measure real-time performance.

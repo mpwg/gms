@@ -5,6 +5,7 @@ members = [
     "apps/gms-server",
     "apps/gms-transcoder",
     "crates/gms-auth",
+    "crates/gms-media",
     "crates/gms-types",
     "crates/gms-store",
     "xtask",

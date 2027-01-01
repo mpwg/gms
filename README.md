@@ -4,7 +4,7 @@
 
 A cleanroom Rust media server for movies and TV series, targeting Jellyfin clients.
 
-**In development.** The server and transcoder build independently. The storage library uses PostgreSQL 19. Playback is not available yet.
+**In development.** Rust libraries inspect MP4 and MKV metadata and store accounts in PostgreSQL 19. The server and transcoder build independently. Playback is not available yet.
 
 ## Build and test
 

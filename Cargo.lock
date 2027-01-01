@@ -374,6 +374,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gms-media"
+version = "0.1.0"
+
+[[package]]
 name = "gms-server"
 version = "0.1.0"
 dependencies = [

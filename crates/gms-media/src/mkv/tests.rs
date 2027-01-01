@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! #39. Synthetic Matroska v4 metadata based on RFC 9559 §5.1 and RFC 8794 §§4–7.
+
+use super::inspect;
+use crate::{Chapter, Inspection, Kind, SeekPoint, Video};
+use std::io::{self, Cursor, ErrorKind};
+use std::time::Duration;
+
+fn element(id: u32, payload: impl AsRef<[u8]>) -> Vec<u8> {
+    let payload = payload.as_ref();
+    let mut bytes = id
+        .to_be_bytes()
+        .into_iter()
+        .skip_while(|&b| b == 0)
+        .collect::<Vec<_>>();
+    let size = u32::try_from(payload.len()).unwrap();
+    assert!(size < 0x0fff_ffff);
+    bytes.extend((size | 0x1000_0000).to_be_bytes());
+    bytes.extend(payload);
+    bytes
+}
+
+fn document(body: Vec<u8>) -> Vec<u8> {
+    let header = [
+        element(0x4282, b"matroska"),
+        element(0x4287, [4]),
+        element(0x4285, [2]),
+    ]
+    .concat();
+    [element(0x1a45dfa3, header), element(0x18538067, body)].concat()
+}
+
+fn info(extra: Vec<u8>) -> Vec<u8> {
+    element(
+        0x1549a966,
+        [element(0x4d80, b"GMS"), element(0x5741, b"GMS"), extra].concat(),
+    )
+}
+
+fn entry(number: u8, kind: u8, codec: &str, extra: Vec<u8>) -> Vec<u8> {
+    element(
+        0xae,
+        [
+            element(0xd7, [number]),
+            element(0x73c5, [number]),
+            element(0x83, [kind]),
+            element(0x86, codec),
+            extra,
+        ]
+        .concat(),
+    )
+}
+
+fn parse(file: &[u8]) -> io::Result<Inspection> {
+    inspect(&mut Cursor::new(file), file.len() as u64)
+}
+
+#[test]
+fn distinguishes_german_and_original_audio_and_only_the_forced_subtitle() {
+    let tracks = element(
+        0x1654ae6b,
+        [
+            entry(
+                2,
+                2,
+                "A_AC3",
+                [
+                    element(0x22b59d, "de-CH"),
+                    element(0x22b59c, "ger"),
+                    element(0xe1, []),
+                ]
+                .concat(),
+            ),
+            entry(
+                5,
+                2,
+                "A_AC3",
+                [
+                    element(0x536e, "Original"),
+                    element(0x55ae, [1]),
+                    element(0x88, [0]),
+                    element(0xe1, []),
+                ]
+                .concat(),
+            ),
+            entry(7, 17, "S_TEXT/UTF8", element(0x22b59c, "ger")),
+            entry(
+                8,
+                17,
+                "S_TEXT/UTF8",
+                [element(0x22b59c, "ger"), element(0x55aa, [1])].concat(),
+            ),
+        ]
+        .concat(),
+    );
+    let file = document([info(vec![]), tracks].concat());
+    let observed = parse(&file).unwrap().tracks;
+    let summary: Vec<_> = observed
+        .iter()
+        .map(|t| (t.number, t.kind, t.language.as_deref(), t.default, t.forced))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (2, Kind::Audio, Some("de-CH"), Some(true), Some(false)),
+            (5, Kind::Audio, Some("eng"), Some(false), Some(false)),
+            (7, Kind::Subtitle, Some("ger"), Some(true), Some(false)),
+            (8, Kind::Subtitle, Some("ger"), Some(true), Some(true)),
+        ]
+    );
+    assert_eq!(observed[1].name.as_deref(), Some("Original"));
+    assert_eq!(observed[1].original, Some(true));
+    assert_eq!(observed[0].original, None);
+    assert_eq!(observed[0].enabled, Some(true));
+    assert_eq!(observed[1].codec.as_deref(), Some("A_AC3"));
+    assert_eq!(observed[3].codec.as_deref(), Some("S_TEXT/UTF8"));
+}
+
+fn audio() -> Vec<u8> {
+    element(0x1654ae6b, entry(1, 2, "A_AC3", element(0xe1, [])))
+}
+
+#[test]
+fn no_cues_preserves_tracks_without_inventing_seek_points() {
+    // One silent 16-bit mono PCM sample. Its cluster timestamp is not a cue.
+    let pcm = element(
+        0xe1,
+        [
+            element(0xb5, 48_000f32.to_be_bytes()),
+            element(0x9f, [1]),
+            element(0x6264, [16]),
+        ]
+        .concat(),
+    );
+    let tracks = element(0x1654ae6b, entry(1, 2, "A_PCM/INT/LIT", pcm));
+    let cluster = element(
+        0x1f43b675,
+        [element(0xe7, [0]), element(0xa3, [0x81, 0, 0, 0x80, 0, 0])].concat(),
+    );
+    let file = document([info(vec![]), tracks, cluster].concat());
+    let parsed = parse(&file).unwrap();
+    assert_eq!(parsed.tracks.len(), 1);
+    assert_eq!(parsed.tracks[0].number, 1);
+    assert_eq!(parsed.tracks[0].codec.as_deref(), Some("A_PCM/INT/LIT"));
+    assert!(parsed.seek_points.is_empty());
+    assert_eq!(parsed.duration, None);
+}
+
+#[test]
+fn rejects_truncated_element_then_reads_a_valid_file() {
+    let file = document([info(vec![]), audio()].concat());
+    let err = parse(&file[..file.len() - 1]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert_eq!(parse(&file).unwrap().tracks.len(), 1);
+}
+
+fn invalid(bytes: &[u8]) {
+    assert_eq!(parse(bytes).unwrap_err().kind(), ErrorKind::InvalidData);
+}
+
+#[test]
+fn rejects_invalid_vints_and_children_that_cross_their_parent() {
+    for broken in [
+        vec![0],
+        vec![0xae, 0xff],
+        vec![0xff, 0x80],
+        vec![0x40, 0x01, 0x80],
+        vec![0xae, 0x82, 0x86, 0x81],
+        vec![0xae, 0x81, 0xd7],
+    ] {
+        invalid(&document(
+            [info(vec![]), element(0x1654ae6b, broken), audio()].concat(),
+        ));
+    }
+}
+
+#[test]
+fn rejects_invalid_track_data_instead_of_returning_defaults() {
+    for bad_field in [
+        element(0x22b59d, "de\n"),
+        element(0x22b59c, "français"),
+        element(0xd7, [5]),
+        element(0x86, "A_FLAC"),
+        [element(0x88, [1]), element(0x88, [0])].concat(),
+        element(0x88, [2]),
+        element(0x55aa, [0; 9]),
+        element(0x536e, [0xff]),
+        element(0x536e, [b'a'; 5000]),
+    ] {
+        invalid(&document(
+            [
+                info(vec![]),
+                element(0x1654ae6b, entry(1, 2, "A_AC3", bad_field)),
+            ]
+            .concat(),
+        ));
+    }
+    let track = entry(1, 2, "A_AC3", vec![]);
+    for entry in [
+        entry(0, 2, "A_AC3", vec![]),
+        [track.clone(), track].concat(),
+        element(0xae, []),
+    ] {
+        invalid(&document(
+            [info(vec![]), element(0x1654ae6b, entry)].concat(),
+        ));
+    }
+}
+
+#[test]
+fn enforces_read_budget_and_skips_large_unrequested_data() {
+    let file = document([info(vec![]), element(0xec, vec![0; 1_000_000]), audio()].concat());
+    let mut input = Cursor::new(&file);
+    assert!(inspect(&mut input, 10).is_err());
+    assert!(input.position() <= 10);
+    assert_eq!(inspect(&mut input, 256).unwrap().tracks.len(), 1);
+}
+
+#[test]
+fn bounds_work_even_with_an_unlimited_read_budget() {
+    let file = document([info(vec![]), audio(), [0xec, 0x80].repeat(300_000)].concat());
+    assert!(inspect(&mut Cursor::new(file), u64::MAX).is_err());
+}
+
+#[test]
+fn checks_document_type_and_ebml_limits() {
+    let segment = element(0x18538067, [info(vec![]), audio()].concat());
+    for bad in [
+        element(0x4282, "webm"),
+        [element(0x4282, "matroska"), element(0x42f2, [8])].concat(),
+        [element(0x4282, "matroska"), element(0x42f3, [1])].concat(),
+        [element(0x4282, "matroska"), element(0x42f7, [2])].concat(),
+        [element(0x4282, "matroska"), element(0x4285, [5])].concat(),
+        [element(0x4282, "webm"), element(0x4282, "matroska")].concat(),
+    ] {
+        invalid(&[element(0x1a45dfa3, bad), segment.clone()].concat());
+    }
+}
+
+#[test]
+fn duration_uses_segment_ticks_in_either_field_order() {
+    let custom = info(
+        [
+            element(0x4489, 125.5f64.to_be_bytes()),
+            element(0x2ad7b1, 2_000_000u32.to_be_bytes()),
+        ]
+        .concat(),
+    );
+    let file = document([custom, audio()].concat());
+    assert_eq!(
+        parse(&file).unwrap().duration,
+        Some(Duration::from_millis(251))
+    );
+    let file = document([info(element(0x4489, 1.5f32.to_be_bytes())), audio()].concat());
+    assert_eq!(
+        parse(&file).unwrap().duration,
+        Some(Duration::from_micros(1500))
+    );
+}
+
+#[test]
+fn rejects_bad_timebases_and_nonpositive_or_overflowing_durations() {
+    for timing in [
+        element(0x2ad7b1, [0]),
+        element(0x4489, f64::NAN.to_be_bytes()),
+        element(0x4489, f64::MAX.to_be_bytes()),
+        element(0x4489, (-1f32).to_be_bytes()),
+        element(0x4489, 0f64.to_be_bytes()),
+        element(0x4489, [0; 7]),
+    ] {
+        invalid(&document([info(timing), audio()].concat()));
+    }
+}
+
+fn video(extra: Vec<u8>) -> Vec<u8> {
+    let tracks = element(0x1654ae6b, entry(1, 1, "V_MPEGH/ISO/HEVC", extra));
+    document([info(vec![]), tracks].concat())
+}
+
+#[test]
+fn reads_colour_and_dolby_vision_metadata_without_decoding() {
+    // Matroska Block Additional Mapping (dvvC), DASH-IF IOP v4.2 Annex C.2.
+    let mut record = [0; 24];
+    record[..5].copy_from_slice(&[1, 0, 0x10, 0x35, 0x10]);
+    let mapping = element(
+        0x41e4,
+        [element(0x41ed, record), element(0x41e7, b"dvvC")].concat(),
+    );
+    let colour = element(
+        0x55b0,
+        [
+            element(0x55b1, [9]),
+            element(0x55b2, [10]),
+            element(0x55b9, [1]),
+            element(0x55ba, [16]),
+            element(0x55bb, [9]),
+            element(0x55bc, 1000u16.to_be_bytes()),
+            element(0x55bd, 400u16.to_be_bytes()),
+            element(0x55d0, element(0x55d9, 1000f32.to_be_bytes())),
+        ]
+        .concat(),
+    );
+    let picture = element(
+        0xe0,
+        [
+            element(0xb0, 3840u16.to_be_bytes()),
+            element(0xba, 2160u16.to_be_bytes()),
+            colour,
+        ]
+        .concat(),
+    );
+    let result = parse(&video([mapping, picture].concat())).unwrap();
+    let track = &result.tracks[0];
+    assert_eq!(track.kind, Kind::Video);
+    assert_eq!(
+        track.video,
+        Some(Video {
+            width: Some(3840),
+            height: Some(2160),
+            matrix: Some(9),
+            primaries: Some(9),
+            transfer: Some(16),
+            bit_depth: Some(10),
+            full_range: Some(false),
+            max_cll: Some(1000),
+            max_fall: Some(400),
+            mastering_display: true,
+            dolby_vision_profile: Some(8),
+        })
+    );
+}
+
+#[test]
+fn rejects_invalid_dimensions_and_truncated_hdr_data() {
+    for field in [
+        element(0xb0, [0]),
+        element(0xba, u64::MAX.to_be_bytes()),
+        element(0x55b0, element(0x55d0, [0x55, 0xd9, 0x84, 0x00])),
+        element(0x55b0, element(0x55b2, [1, 0])),
+    ] {
+        invalid(&video(element(0xe0, field)));
+    }
+    invalid(&video(element(
+        0x41e4,
+        [element(0x41e7, b"dvcC"), element(0x41ed, [1, 0])].concat(),
+    )));
+}
+
+fn chapter(uid: u8, start: u64, content: Vec<u8>) -> Vec<u8> {
+    element(
+        0xb6,
+        [
+            element(0x73c4, [uid]),
+            element(0x91, start.to_be_bytes()),
+            content,
+        ]
+        .concat(),
+    )
+}
+
+#[test]
+fn selects_default_edition_and_reads_nested_chapter_times_in_nanoseconds() {
+    let title = element(0x80, element(0x85, "Abspann und Grüße"));
+    let chapters = element(
+        0x1043a770,
+        [
+            element(0x45b9, chapter(1, 0, vec![])),
+            element(
+                0x45b9,
+                [
+                    chapter(2, 10, [title, chapter(3, 500, vec![])].concat()),
+                    element(0x45db, [1]),
+                ]
+                .concat(),
+            ),
+        ]
+        .concat(),
+    );
+    let file = document([info(vec![]), audio(), chapters].concat());
+    assert_eq!(
+        parse(&file).unwrap().chapters,
+        [
+            Chapter {
+                start: Duration::from_nanos(10),
+                title: Some("Abspann und Grüße".into())
+            },
+            Chapter {
+                start: Duration::from_nanos(500),
+                title: None
+            },
+        ]
+    );
+}
+
+#[test]
+fn rejects_missing_chapter_timestamp_and_excessive_nesting() {
+    let deeply_nested = (1..=64).fold(vec![], |child, uid| chapter(uid, 0, child));
+    for malformed in [deeply_nested, element(0xb6, element(0x73c4, [1]))] {
+        let chapters = element(0x1043a770, element(0x45b9, malformed));
+        invalid(&document([info(vec![]), audio(), chapters].concat()));
+    }
+}
+
+fn cue(track: u8, time: u64, position: u64, relative: Option<u8>) -> Vec<u8> {
+    let location = element(
+        0xb7,
+        [
+            element(0xf7, [track]),
+            element(0xf1, position.to_be_bytes()),
+            relative.map(|pos| element(0xf0, [pos])).unwrap_or_default(),
+        ]
+        .concat(),
+    );
+    element(0xbb, [location, element(0xb3, time.to_be_bytes())].concat())
+}
+
+fn indexed(cues: Vec<u8>) -> Vec<u8> {
+    // Segment data starts at 44. Info is 37 and Tracks is 47 bytes.
+    // The cluster at 128 starts with an 8-byte header and a 6-byte Timestamp.
+    let timing = info(element(0x2ad7b1, 2_000_000u32.to_be_bytes()));
+    let cluster = element(
+        0x1f43b675,
+        [
+            element(0xe7, [1]),
+            element(0xa3, [0x81, 0, 0, 0x80, 0]),
+            element(0xa3, [0x81, 0, 1, 0x80, 1]),
+        ]
+        .concat(),
+    );
+    document([timing, audio(), cluster, element(0x1c53bb6b, cues)].concat())
+}
+
+#[test]
+fn resolves_segment_and_cluster_relative_cues_to_absolute_offsets() {
+    let file = indexed([cue(1, 1, 84, None), cue(1, 2, 84, Some(16))].concat());
+    assert_eq!(&file[128..132], [0x1f, 0x43, 0xb6, 0x75]);
+    assert_eq!(file[152], 0xa3);
+    assert_eq!(
+        parse(&file).unwrap().seek_points,
+        [
+            SeekPoint {
+                track: 1,
+                time: Duration::from_millis(2),
+                offset: 128
+            },
+            SeekPoint {
+                track: 1,
+                time: Duration::from_millis(4),
+                offset: 152
+            },
+        ]
+    );
+}
+
+#[test]
+fn rejects_cues_with_missing_fields_and_invalid_references() {
+    for point in [
+        cue(1, 1, 0, None),
+        cue(2, 1, 84, None),
+        cue(1, 1, u64::MAX, None),
+        cue(1, u64::MAX, 84, None),
+        cue(1, 1, 84, Some(26)),
+        element(0xbb, element(0xb3, [1])),
+        element(
+            0xbb,
+            element(0xb7, [element(0xf7, [1]), element(0xf1, [84])].concat()),
+        ),
+    ] {
+        invalid(&indexed(point));
+    }
+}
+
+#[test]
+fn reads_cues_after_unknown_size_segment_and_cluster() {
+    let mut file = indexed(cue(1, 2, 84, Some(16)));
+    // A four-byte all-ones VINT_DATA marks an unknown size.
+    file[40..44].copy_from_slice(&0x1fff_ffffu32.to_be_bytes());
+    file[132..136].copy_from_slice(&0x1fff_ffffu32.to_be_bytes());
+    assert_eq!(
+        parse(&file).unwrap().seek_points,
+        [SeekPoint {
+            track: 1,
+            time: Duration::from_millis(4),
+            offset: 152
+        },]
+    );
+}
+
+#[test]
+fn ebml_size_limit_applies_to_the_body_and_allows_compatible_newer_writers() {
+    // RFC 8794 §11.2.5. Only the body must use one-byte size VINTs here.
+    let header = element(
+        0x1a45dfa3,
+        [
+            element(0x42f3, [1]),
+            element(0x4282, "matroska"),
+            element(0x4287, [5]),
+            element(0x4285, [4]),
+        ]
+        .concat(),
+    );
+    let body = b"\x18\x53\x80\x67\xab\
+                 \x15\x49\xa9\x66\x8c\x4d\x80\x83GMS\x57\x41\x83GMS\
+                 \x16\x54\xae\x6b\x95\xae\x93\xd7\x81\x01\x73\xc5\x81\x01\
+                 \x83\x81\x02\x86\x85A_AC3\xe1\x80";
+    let result = parse(&[&header[..], body].concat()).unwrap();
+    assert_eq!(result.tracks[0].codec.as_deref(), Some("A_AC3"));
+}
