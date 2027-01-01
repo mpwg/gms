@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Independent black-box API reference, outside the GMS deployment.
+name: gms-reference
+services:
+  jellyfin:
+    image: jellyfin/jellyfin:12.4@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - configuration:/config
+      - cache:/cache
+      - type: bind
+        source: ../../target/reference/media
+        target: /fixtures
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [reference]
+
+networks:
+  reference:
+    internal: true
+
+volumes:
+  configuration:
+  cache:

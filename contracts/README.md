@@ -23,6 +23,9 @@ The reference test checks 364 operations on 294 paths, including 12 deprecated
 operations, across 23 issues. Every operation starts untested. The inventory
 tracks ownership. Compatibility requires observed behaviour on both servers.
 
+The [isolated reference](reference/README.md) includes setup instructions,
+generated test media and a sanitized recording of two accounts.
+
 ## Compare versions
 
 1. Check the [latest stable release](https://github.com/jellyfin/jellyfin/releases/latest).

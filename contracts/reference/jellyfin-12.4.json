@@ -1,0 +1,223 @@
+{
+  "source": "jellyfin",
+  "version": "12.4.0",
+  "steps": [
+    {
+      "name": "login-all",
+      "method": "POST",
+      "path": "/Users/AuthenticateByName",
+      "transport": "http",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "User": {
+          "Id": "admin",
+          "Name": "All"
+        }
+      },
+      "state": {},
+      "ids": {
+        "/body/User/Id": "user"
+      }
+    },
+    {
+      "name": "profile-all",
+      "method": "GET",
+      "path": "/Users/Me",
+      "transport": "http",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "Id": "admin",
+        "Name": "All"
+      },
+      "state": {},
+      "ids": {
+        "/body/Id": "user"
+      }
+    },
+    {
+      "name": "list-all",
+      "method": "GET",
+      "path": "/Items",
+      "transport": "http",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "TotalRecordCount": 2,
+        "Items": [
+          {
+            "Id": "movie",
+            "Type": "Movie",
+            "Name": "Amber (2025)"
+          },
+          {
+            "Id": "series",
+            "Type": "Series",
+            "Name": "Blue"
+          }
+        ]
+      },
+      "state": {},
+      "ids": {
+        "/body/Items/0/Id": "item",
+        "/body/Items/1/Id": "item"
+      }
+    },
+    {
+      "name": "movie",
+      "method": "GET",
+      "path": "/Items/{itemId}",
+      "transport": "http",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "Id": "movie",
+        "UserData": {
+          "IsFavorite": false,
+          "PlaybackPositionTicks": 0
+        }
+      },
+      "state": {},
+      "ids": {
+        "/body/Id": "item"
+      }
+    },
+    {
+      "name": "favorite",
+      "method": "POST",
+      "path": "/UserFavoriteItems/{itemId}",
+      "transport": "http",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "IsFavorite": true
+      },
+      "state": {
+        "Id": "movie",
+        "UserData": {
+          "IsFavorite": true,
+          "PlaybackPositionTicks": 0
+        }
+      },
+      "ids": {
+        "/state/Id": "item"
+      }
+    },
+    {
+      "name": "login-movies",
+      "method": "POST",
+      "path": "/Users/AuthenticateByName",
+      "transport": "http",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "User": {
+          "Id": "restricted",
+          "Name": "Movies"
+        }
+      },
+      "state": {},
+      "ids": {
+        "/body/User/Id": "user"
+      }
+    },
+    {
+      "name": "list-movies",
+      "method": "GET",
+      "path": "/Items",
+      "transport": "http",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "TotalRecordCount": 1,
+        "Items": [
+          {
+            "Id": "movie",
+            "Type": "Movie",
+            "Name": "Amber (2025)"
+          }
+        ]
+      },
+      "state": {},
+      "ids": {
+        "/body/Items/0/Id": "item"
+      }
+    },
+    {
+      "name": "unchanged-favorite",
+      "method": "GET",
+      "path": "/Items/{itemId}",
+      "transport": "http",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "Id": "movie",
+        "UserData": {
+          "IsFavorite": false,
+          "PlaybackPositionTicks": 0
+        }
+      },
+      "state": {},
+      "ids": {
+        "/body/Id": "item"
+      }
+    },
+    {
+      "name": "denied-series",
+      "method": "GET",
+      "path": "/Items/{itemId}",
+      "transport": "http",
+      "status": 404,
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "status": 404,
+        "title": "Not Found",
+        "type": "https://tools.ietf.org/html/rfc9110#section-15.5.5"
+      },
+      "state": {},
+      "ids": {}
+    },
+    {
+      "name": "unfavorite",
+      "method": "DELETE",
+      "path": "/UserFavoriteItems/{itemId}",
+      "transport": "http",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "IsFavorite": false
+      },
+      "state": {
+        "Id": "movie",
+        "UserData": {
+          "IsFavorite": false,
+          "PlaybackPositionTicks": 0
+        }
+      },
+      "ids": {
+        "/state/Id": "item"
+      }
+    }
+  ]
+}
