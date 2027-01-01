@@ -2,6 +2,8 @@
 
 //! Catalog reads scoped to the actor from the authenticated session.
 
+pub mod counts;
+
 use sqlx::{FromRow, PgPool, Row, postgres::PgRow};
 use uuid::Uuid;
 

@@ -17,6 +17,8 @@ returned 400 JSON with the named field under `errors`.
 | --- | --- | --- |
 | /Items | Recursive Movie and Series search for Amber returned one movie | limit=invalid |
 | /Items/{itemId} | The same movie ID and type | itemId=wrong |
+| /Items/{itemId}/Ancestors | Season, series, collection and root for an episode | itemId=wrong |
+| /Items/Counts | One movie, one series, one episode, six items | isFavorite=invalid |
 | /Library/MediaFolders | Two collection folders and a playlist folder | isHidden=wrong |
 | /Search/Hints | Amber returned one movie hint | Omitted searchTerm |
 | /Shows/{seriesId}/Episodes | One episode | seriesId=wrong |
@@ -41,6 +43,19 @@ account. GMS requires a session and a current library grant for every
 poster and stream. The access policy differs from the reference.
 Test denied requests against synthetic GMS data. Missing and forbidden
 items must reveal the same information.
+
+The [counts tests](../../apps/gms-server/tests/browse/counts.rs) include
+the season and two library folders in the total. The reference returned
+zero for all counts with `isFavorite=true` before any favorites were set.
+GMS also checks that a second file does not create a second film and
+that a revoked library contributes neither favorites nor folders.
+
+The [ancestor tests](../../apps/gms-server/tests/browse/ancestors.rs)
+check the bare array, nearest folder first. Movies and series start at
+the collection. A season starts at the series. A library returns just
+the user root. Folder media types are `Unknown`. An unknown ID returned
+404. GMS uses a smaller set of folder fields and calls the root `Root`
+where the English reference returned `Media Folders`.
 
 ## Combined filters
 

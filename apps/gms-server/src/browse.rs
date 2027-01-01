@@ -2,6 +2,7 @@
 
 //! Authenticated library views and catalog queries for movies and shows.
 
+mod ancestors;
 pub(super) mod inventory;
 mod selection;
 mod suggestions;
@@ -40,8 +41,10 @@ pub fn routes(pool: &PgPool) -> Router<PgPool> {
             get(media_folders).layer(from_fn_with_state(pool.clone(), application_folders)),
         )
         .route("/Items/Root", get(root))
+        .route("/Items/Counts", get(counts))
         .route("/Items/Latest", get(inventory::latest))
         .route("/Items/Suggestions", get(suggestions::get))
+        .route("/Items/{itemId}/Ancestors", get(ancestors::get))
         .route("/Items/{itemId}", get(details))
         .route(
             "/Items",
@@ -222,6 +225,9 @@ fn invalid_query(uri: &Uri) -> Response {
             "isHidden" | "IsHidden" if uri.path() == "/Library/MediaFolders" => {
                 ("isHidden", value.parse::<bool>().is_err())
             }
+            "isFavorite" | "IsFavorite" if uri.path() == "/Items/Counts" => {
+                ("isFavorite", value.parse::<bool>().is_err())
+            }
             _ => continue,
         };
         if invalid {
@@ -353,6 +359,17 @@ fn summary(entry: &Entry) -> Value {
 
 fn unavailable(_: sqlx::Error) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
+}
+
+async fn counts(catalog: Catalog) -> ApiResult<Json<Value>> {
+    let counts = browse::counts::load(&catalog.pool, catalog.actor, catalog.options.is_favorite)
+        .await
+        .map_err(unavailable)?;
+    Ok(Json(json!({
+        "MovieCount": counts.movies, "SeriesCount": counts.series, "EpisodeCount": counts.episodes,
+        "ArtistCount": 0, "ProgramCount": 0, "TrailerCount": 0, "SongCount": 0, "AlbumCount": 0,
+        "MusicVideoCount": 0, "BoxSetCount": 0, "BookCount": 0, "ItemCount": counts.total,
+    })))
 }
 
 async fn root(catalog: Catalog) -> Json<Value> {

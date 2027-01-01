@@ -21,6 +21,10 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "browse/ancestors.rs"]
+mod ancestors;
+#[path = "browse/counts.rs"]
+mod counts;
 #[path = "browse/selection.rs"]
 mod selection;
 #[path = "browse/suggestions.rs"]
