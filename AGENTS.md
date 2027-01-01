@@ -1,0 +1,50 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+
+# Géhri Media Server
+
+## Projektgrenzen
+
+- GMS ist eine eigenständige Cleanroom-Implementierung für Filme und Serien. Nutze veröffentlichte Schnittstellen, Dokumentation und beobachtbares Verhalten unveränderter Programme mit eigenen Testdaten. Übernimm keinen fremden Implementierungscode. Dokumentiere Quelle, Version und erwartetes Verhalten je Kompatibilitätstest.
+- Orientiere dich an der aktuellen stabilen Jellyfin-API. Ergänze ältere Aufrufe gezielt für nachgewiesene Clientanforderungen. Prüfe Infuse, Plezy, Sonarr, Radarr, Seerr und Bazarr ohne Änderungen an diesen Anwendungen.
+- Der Rust-Server, der separate FFmpeg-Dienst und PostgreSQL laufen in Docker. Die mit Bun und TypeScript gebaute Weboberfläche dient ausschliesslich der Administration. Halte Medien und Plex-Quellen beim Import schreibgeschützt.
+- GitHub Issues sind öffentlich. Verwende synthetische Beispiele. Halte private Infrastruktur, persönliche Daten, Tokens, Datenbankkopien und unbereinigte Protokolle aus Repository, Issues und Testdaten heraus.
+
+## Lizenz und Dateiköpfe
+
+- GMS steht unter der GNU Affero General Public License, Version 3 oder später. Verwende in eigenen Paketmanifesten und im Projekt den exakten SPDX-Ausdruck `AGPL-3.0-or-later`.
+- Jede eigene, von Hand gepflegte und kommentierbare Datei erhält direkt am Anfang `SPDX-License-Identifier: AGPL-3.0-or-later` in gültiger Kommentarsyntax. Das gilt auch für Tests, Migrationen, Dokumentation und Konfiguration. Technisch notwendige erste Zeilen wie Shebang oder Dockerfile-Parserdirektive bleiben davor.
+- Beispiele sind `// SPDX-License-Identifier: AGPL-3.0-or-later` für Rust und TypeScript sowie `-- SPDX-License-Identifier: AGPL-3.0-or-later` für SQL. In Markdown verwende den HTML-Kommentar am Anfang dieser Datei.
+- **Keine Begleitdateien** wie `*.license` anlegen. Formate ohne Kommentarsyntax, Binärdaten, generierte Dateien, Lockdateien und unveränderte Lizenztexte von der Headerprüfung ausnehmen. Dokumentiere die Ausnahmen zentral im Prüfwerkzeug. Bewahre Lizenzangaben Dritter unverändert.
+- Prüfe bei Releases auch die Lizenzen ausgelieferter Abhängigkeiten und des konkreten FFmpeg-Builds. Stelle den zur laufenden Version gehörenden Quellcode samt Bauanleitung für Netzwerknutzer zugänglich bereit.
+
+## Arbeitsweise und Skills
+
+Lies die einschlägigen Skills vor dem jeweiligen Arbeitspaket. Verwende die installierten Skills nach Namen. Die folgenden Regeln gelten auch in einer Umgebung ohne diese Skills.
+
+- `rust-skills-map` ordnet Rust-Entscheidungen den passenden Fachskills zu. Nutze etwa `type-driven-design` für IDs und Zustände, `rust-serde` an der API-Grenze, `async-rust` für asynchrone Abläufe, `rust-testing` für Testformen und `rust-code-review` zur Prüfung von Spezifikation und Codequalität.
+- `test-driven-development` gilt für Funktionen, Fehlerbehebungen und Verhaltensänderungen. Sichere vor Refactorings das betroffene Verhalten ab.
+- `delegate-work-efficiently` gilt für Planung, Recherche, Analyse und Dokumentation. Trenne unabhängige Fragen und prüfe Ergebnisse gegen die Originalquellen.
+- `delegate-coding-efficiently` gilt für Implementierung, technische Tests und Fehleranalyse. Vereinbare gemeinsame Schnittstellen vor paralleler Arbeit. Weise Pakete nach Verhalten und getrennten Schreibbereichen zu. Koordiniere Änderungen an gemeinsamen Dateien, Migrationen und Lockdateien nacheinander.
+
+### Delegation
+
+- Delegiere nur bei erkennbarem Nutzen. Bündle eng gekoppelte Änderungen. Nur der Hauptagent vergibt Arbeit. Starte neue Subagenten in Codex mit `fork_turns="none"`. Wenn Kontextisolation unmöglich ist, bearbeite das Paket selbst.
+- Gib Ziel, Abnahmekriterien, Zuständigkeit, Grenzen, nötige Eingaben und Prüfungen mit. Ergänze jeden Auftrag um den folgenden Hinweis.
+
+  > Du bearbeitest dieses Paket und berichtest an den Hauptagenten. Starte keine weiteren Agenten. Du darfst zusätzliche Delegation mit Teilaufgabe und Nutzenbegründung vorschlagen. Der Hauptagent entscheidet und beauftragt.
+
+- Der Hauptagent prüft Status, Ergebnis, Nachweise, Unsicherheiten und das Zusammenspiel der Änderungen. Er koordiniert Veröffentlichungen und bewahrt fremde Änderungen. Ein Teilauftrag erweitert keine Berechtigungen.
+
+### Testgetriebene Entwicklung
+
+1. Benenne die konkrete Regression und schreibe zuerst einen kleinen Test für beobachtbares Verhalten. Lies für neue oder geänderte Tests auch `writing-good-tests.md` aus dem TDD-Skill, sofern vorhanden.
+2. Führe ihn aus und prüfe, dass er wegen des fehlenden Verhaltens fehlschlägt. Ein kaputter Testaufbau zählt nicht. Schreibe erst danach den minimalen Produktionscode.
+3. Prüfe den einzelnen Test und die gesamte Projekttestsuite. Vereinfache den Code erst bei grünen Tests und prüfe erneut. Melde fehlgeschlagene oder ausgelassene Prüfungen konkret.
+4. Verwende reproduzierbare Testdaten und unabhängig ermittelte Erwartungen. Trenne lokale Tests von Integrationsprüfungen gegen echte Dienste, Apps und Hardware. Nenne beim Abschluss die geprüften Versionen und die verbleibenden Grenzen.
+
+## Abhängigkeiten und Abschluss
+
+- Prüfe vor Änderungen die neuesten stabilen Versionen einschliesslich neuer Hauptversionen. Halte Abhängigkeiten aktuell, passe Schnittstellen an und aktualisiere die zugehörigen Lockdateien. Begründe verbleibende ältere Versionen konkret.
+- Verwende immer die neueste stabile TypeScript-Version. Bevorzuge Bun, wo kompatibel. Prüfe TypeScript separat vom Bundling.
+- Führe nach Updates und vor Abschluss die relevanten Builds, Format-, Lint-, Typ- und Lizenzprüfungen sowie die vollständigen Tests aus. Nutze die im Projekt definierten Befehle und die konfigurierten Lintstufen. Dokumentiere fehlende Voraussetzungen.
+- Committe abgeschlossene, geprüfte Schritte regelmässig lokal. Ordne Änderungen dem jeweiligen GitHub Issue zu. Veröffentliche Code und ändere produktive Dienste nur im Rahmen eines entsprechenden Auftrags.
