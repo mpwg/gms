@@ -44,7 +44,8 @@ Lies die einschlägigen Skills vor dem jeweiligen Arbeitspaket. Verwende die ins
 
 ## Abhängigkeiten und Abschluss
 
-- Prüfe vor Änderungen die neuesten stabilen Versionen einschliesslich neuer Hauptversionen. Halte Abhängigkeiten aktuell, passe Schnittstellen an und aktualisiere die zugehörigen Lockdateien. Begründe verbleibende ältere Versionen konkret.
+- Verwende immer die neuesten stabilen Abhängigkeiten. Prüfe vor Änderungen alle betroffenen Ökosysteme einschliesslich Rust, Bun, TypeScript, Build- und Testwerkzeugen, Container-Basisimages und Laufzeitkomponenten auf Updates. Berücksichtige neue Hauptversionen, passe Schnittstellen und Migrationen an und aktualisiere die zugehörigen Lockdateien. Benenne jede unvermeidbare ältere Version samt aktuellem Ziel und konkretem Hindernis.
 - Verwende immer die neueste stabile TypeScript-Version. Bevorzuge Bun, wo kompatibel. Prüfe TypeScript separat vom Bundling.
 - Führe nach Updates und vor Abschluss die relevanten Builds, Format-, Lint-, Typ- und Lizenzprüfungen sowie die vollständigen Tests aus. Nutze die im Projekt definierten Befehle und die konfigurierten Lintstufen. Dokumentiere fehlende Voraussetzungen.
-- Committe abgeschlossene, geprüfte Schritte regelmässig lokal. Ordne Änderungen dem jeweiligen GitHub Issue zu. Veröffentliche Code und ändere produktive Dienste nur im Rahmen eines entsprechenden Auftrags.
+- **Während der Hauptentwicklung regelmässig committen und pushen.** Committe jeden abgeschlossenen, geprüften Schritt mit Bezug zum jeweiligen GitHub Issue. Pushe die geprüften Commits zeitnah auf den zugehörigen Arbeitsbranch und prüfe den Stand auf dem Remote. Halte fremde Änderungen aus den Commits heraus. Bei Konflikten den Verlauf erhalten und die Zusammenführung erneut testen.
+- Ein Push ist keine Freigabe für Änderungen an produktiven Diensten. Für deren Umstellung gilt der erteilte Betriebsauftrag.
