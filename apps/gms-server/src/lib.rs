@@ -10,6 +10,7 @@ mod artwork_admin;
 mod authorization;
 mod browse;
 mod direct;
+mod hls;
 mod identification;
 mod limits;
 mod manager_client;
@@ -17,6 +18,7 @@ mod managers;
 mod metadata;
 mod next_up;
 mod playback;
+mod playlist;
 mod policy;
 mod posters;
 mod progress;
@@ -33,6 +35,7 @@ mod validation;
 pub mod worker;
 
 pub use activation::PublicOrigin;
+pub use hls::Hls;
 pub use managers::Managers;
 
 use axum::{

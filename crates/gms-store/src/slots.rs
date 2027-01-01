@@ -210,11 +210,24 @@ async fn claim(
 /// Admit a GET without recording a play or changing its confirmed position.
 pub async fn admit(pool: &PgPool, request: Request) -> sqlx::Result<Option<Lease>> {
     let mut tx = pool.begin().await?;
-    let Some(cut) = authorize(&mut tx, request, request.play_session_id.is_some()).await? else {
+    let lease = admit_in(&mut tx, request).await?;
+    if lease.is_some() {
+        tx.commit().await?;
+    }
+    Ok(lease)
+}
+
+/// Keep the admission tentative until the server rechecks the current
+/// presentation. Roll back when a concurrent seek has superseded this GET.
+pub async fn admit_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    request: Request,
+) -> sqlx::Result<Option<Lease>> {
+    let Some(cut) = authorize(tx, request, request.play_session_id.is_some()).await? else {
         return Ok(None);
     };
     let admission = if let Some(id) = request.play_session_id {
-        let Some((state, _)) = crate::progress::binding(&mut tx, request, id, cut.id, true).await?
+        let Some((state, _)) = crate::progress::binding(tx, request, id, cut.id, true).await?
         else {
             return Ok(None);
         };
@@ -226,11 +239,7 @@ pub async fn admit(pool: &PgPool, request: Request) -> sqlx::Result<Option<Lease
     } else {
         Admission::Get
     };
-    let lease = claim(&mut tx, request, cut.id, admission).await?;
-    if lease.is_some() {
-        tx.commit().await?;
-    }
-    Ok(lease)
+    claim(tx, request, cut.id, admission).await
 }
 
 /// A stop with no position writer can acknowledge an already closed lease.

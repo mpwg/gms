@@ -629,3 +629,63 @@ These are resource bounds for this worker, separate from account limits.
 Run `cargo test --locked -p gms-transcoder` for lifecycle and socket
 checks. Run `cargo test --locked -p gms-server --test worker` for the
 server client talking to a separate worker with a synthetic MKV.
+
+## HLS playback
+
+To opt in, set the same `GMS_WORKER_SOCKET` and `GMS_MEDIA_ROOT` on
+the server and worker. Keep the environment of each process separate.
+The server needs `DATABASE_URL`. The worker rejects that variable.
+Use the same physical file paths, device IDs and inodes in both
+processes. Only configured libraries under this one root can use the
+worker. Leave both variables unset for Direct Play only. A worker
+outage does not prevent server startup or Direct Play.
+
+For the initial [supported profile](../contracts/media/README.md#selected-track-remux),
+POST to `/Items/{itemId}/PlaybackInfo` with the selected
+`MediaSourceId` and the following fields. This example selects the
+second AAC stream of the three-track test file by its zero-based index.
+
+```json
+{
+  "EnableDirectPlay": false,
+  "EnableDirectStream": true,
+  "AllowVideoStreamCopy": true,
+  "AllowAudioStreamCopy": true,
+  "AudioStreamIndex": 2,
+  "StartTimeTicks": 0,
+  "DeviceProfile": {
+    "TranscodingProfiles": [
+      {
+        "Type": "Video", "Context": "Streaming", "Protocol": "hls",
+        "Container": "mp4", "VideoCodec": "h264", "AudioCodec": "aac"
+      }
+    ]
+  }
+}
+```
+
+This path supports explicit stream copy. It requires a matching simple
+profile, no subtitle selection and a source within the applicable
+original bitrate limit. The worker checks the actual codec headers,
+timing and container layout on the first playlist GET. An unsupported
+file can fail there. There is no lower-rate encoder or subtitle burn-in.
+
+Resolve the returned `TranscodingUrl` against the server. Send the same
+authenticated MediaBrowser header on every GET, including relative
+initialization and segment URLs. No URL contains a user credential.
+The first playlist request acquires a playback slot. Repeated reads
+and seeks use that same slot. Submit another PlaybackInfo request with
+the original `PlaySessionId` query parameter and new `StartTimeTicks`
+to seek. The server returns a new URL at the preceding sync frame and
+invalidates the previous presentation. The other devices keep theirs.
+
+Report playback and stop through `/Sessions/Playing` and its normal
+progress, ping and stop routes. A stop also cancels a presentation
+before the first playlist GET. On restart or after 90 idle seconds,
+request fresh PlaybackInfo. The server retains at most 1024 current
+presentations and the worker regenerates fragments on demand.
+
+Run the PostgreSQL-backed service checks with
+`cargo test --locked -p gms-server --test playback hls:: -- --ignored`.
+The tests use a separate worker process and a synthetic MKV. Native
+client compatibility requires a separate run on each target device.

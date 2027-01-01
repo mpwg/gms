@@ -20,7 +20,6 @@ fn binaries() -> &'static (PathBuf, PathBuf) {
             .args([
                 "build",
                 "--locked",
-                "--offline",
                 "--message-format=json-render-diagnostics",
                 "-p",
                 "xtask",

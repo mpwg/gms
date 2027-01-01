@@ -122,6 +122,25 @@ pub(crate) async fn binding(
 /// Reject invalid reports. Repeats and late reports from the original playback
 /// are acknowledged without moving the saved position.
 pub async fn report(pool: &PgPool, play: Playback, event: Event) -> sqlx::Result<bool> {
+    apply_report(pool, play, event, false).await
+}
+
+/// A server-side presentation already binds the concrete source to the
+/// authenticated login. It can be cancelled even before its first GET.
+pub async fn stop_selected(
+    pool: &PgPool,
+    play: Playback,
+    ticks: Option<i64>,
+) -> sqlx::Result<bool> {
+    apply_report(pool, play, Event::Stop(ticks), true).await
+}
+
+async fn apply_report(
+    pool: &PgPool,
+    play: Playback,
+    event: Event,
+    selected: bool,
+) -> sqlx::Result<bool> {
     let position = match event {
         Event::Start(Some(0)) => None,
         Event::Start(ticks) | Event::Stop(ticks) => ticks,
@@ -148,8 +167,19 @@ pub async fn report(pool: &PgPool, play: Playback, event: Event) -> sqlx::Result
             // Direct Play can end before the first start report. A superseded
             // writer must only close its own slot, never update the position.
             let closed = slots::close(&mut tx, play).await?;
+            if selected && state == "reserved" {
+                sqlx::query(
+                    "UPDATE playback_sessions SET state='stopped',edition_id=$2,file_id=$3,
+                    last_seen_at=clock_timestamp() WHERE id=$1",
+                )
+                .bind(play.play_session_id)
+                .bind(edition)
+                .bind(play.file_id)
+                .execute(&mut *tx)
+                .await?;
+            }
             tx.commit().await?;
-            return Ok(closed || state == "superseded");
+            return Ok(closed || selected || state == "superseded");
         }
         ("reserved", false) => return Ok(false),
         ("reserved", true) => {

@@ -59,6 +59,7 @@ struct Options {
 }
 
 struct Viewer {
+    hls: Option<crate::Hls>,
     pool: PgPool,
     actor: Uuid,
     session_id: Uuid,
@@ -77,6 +78,7 @@ impl FromRequestParts<PgPool> for Viewer {
             return Err(StatusCode::FORBIDDEN);
         }
         Ok(Self {
+            hls: parts.extensions.get::<crate::Hls>().cloned(),
             pool: pool.clone(),
             actor: session.user_id,
             session_id: session.id,
@@ -114,7 +116,17 @@ impl Viewer {
     }
 
     async fn report(&self, play: Playback, event: Event) -> HttpResult<StatusCode> {
-        accepted(progress::report(&self.pool, play, event).await)
+        let result = accepted(progress::report(&self.pool, play, event).await)?;
+        if !matches!(event, Event::Stop(_)) {
+            self.heartbeat(play.play_session_id).await;
+        }
+        Ok(result)
+    }
+
+    async fn heartbeat(&self, play: Uuid) {
+        if let Some(hls) = &self.hls {
+            hls.heartbeat(self.actor, self.session_id, play).await;
+        }
     }
 }
 
@@ -139,6 +151,13 @@ async fn update(viewer: Viewer, request: Request) -> HttpResult<StatusCode> {
 
 async fn stop(viewer: Viewer, request: Request) -> HttpResult<StatusCode> {
     let (play, ticks) = viewer.playback(request, "playbackStopInfo").await?;
+    if let Some(hls) = &viewer.hls
+        && hls.owns(play).await
+    {
+        let result = accepted(progress::stop_selected(&viewer.pool, play, ticks).await)?;
+        hls.stop(play, None).await;
+        return Ok(result);
+    }
     viewer.report(play, Event::Stop(ticks)).await
 }
 
@@ -147,7 +166,10 @@ async fn ping(viewer: Viewer) -> HttpResult<StatusCode> {
         .options
         .play_session_id
         .ok_or_else(|| validation::missing("playSessionId", false))?;
-    accepted(progress::ping(&viewer.pool, viewer.actor, viewer.session_id, play).await)
+    let result =
+        accepted(progress::ping(&viewer.pool, viewer.actor, viewer.session_id, play).await)?;
+    viewer.heartbeat(play).await;
+    Ok(result)
 }
 
 #[derive(Serialize)]

@@ -17,7 +17,7 @@ Direct Play supports [external subtitles](docs/development.md#external-subtitles
 
 Administrators can [limit simultaneous playback and remote bitrate](docs/development.md#streaming-limits) per account. Seeking reuses the same slot.
 
-The optional [Rust worker](docs/development.md#media-worker) can remux selected AVC and AAC tracks from MKV into fragmented MP4 over a private Unix socket.
+The optional [Rust worker](docs/development.md#media-worker) can remux selected AVC and AAC tracks from MKV for [HLS playback](docs/development.md#hls-playback). It copies the compressed video and audio into fragmented MP4.
 
 ## Build and test
 

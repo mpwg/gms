@@ -28,6 +28,8 @@ mod clips;
 mod embedded_mkv;
 #[path = "playback/embedded_mp4.rs"]
 mod embedded_mp4;
+#[path = "playback/hls.rs"]
+mod hls;
 #[expect(
     clippy::duplicate_mod,
     reason = "The episode embeds the shared H.264 generator with a square picture"
@@ -42,6 +44,8 @@ mod long_episode;
 mod long_movie;
 #[path = "playback/slots.rs"]
 mod slots;
+#[path = "support/worker.rs"]
+mod worker;
 
 fn original(container: &str) -> Vec<u8> {
     if container == "mp4" {

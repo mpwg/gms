@@ -3,7 +3,15 @@
 use gms_store::api_keys::MasterKey;
 use gms_types::Component;
 use sqlx::postgres::PgPoolOptions;
-use std::{env, io::Read, net::SocketAddr, process::ExitCode, sync::Arc};
+use std::{
+    env,
+    io::Read,
+    net::SocketAddr,
+    os::unix::net::SocketAddr as UnixAddress,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
@@ -37,6 +45,37 @@ fn master_key() -> Result<Option<Arc<MasterKey>>, &'static str> {
     Ok(Some(Arc::new(MasterKey::new(*bytes))))
 }
 
+// Check the configured names without requiring live media mounts or a worker.
+// The worker verifies physical paths when it opens the root and socket.
+fn hls() -> Result<Option<gms_server::Hls>, &'static str> {
+    let (root, socket) = match (
+        env::var_os("GMS_MEDIA_ROOT"),
+        env::var_os("GMS_WORKER_SOCKET"),
+    ) {
+        (None, None) => return Ok(None),
+        (Some(root), Some(socket)) => (PathBuf::from(root), PathBuf::from(socket)),
+        _ => return Err("GMS_MEDIA_ROOT and GMS_WORKER_SOCKET must be set together"),
+    };
+    let absolute = |path: &Path| {
+        path.to_str()
+            .and_then(|s| s.strip_prefix('/'))
+            .is_some_and(|s| {
+                !s.contains(char::is_control)
+                    && s.split('/').all(|part| !matches!(part, "" | "." | ".."))
+            })
+    };
+    if !absolute(&root) {
+        return Err("GMS_MEDIA_ROOT must be an absolute, normalized media directory path");
+    }
+    if !absolute(&socket) || UnixAddress::from_pathname(&socket).is_err() {
+        return Err("GMS_WORKER_SOCKET must be a valid absolute Unix socket path");
+    }
+    if socket.starts_with(&root) || root.starts_with(&socket) {
+        return Err("GMS_WORKER_SOCKET must be separate from GMS_MEDIA_ROOT");
+    }
+    Ok(Some(gms_server::Hls::new(root, socket)))
+}
+
 async fn run() -> Result<(), &'static str> {
     let url = env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required")?;
     if !url.starts_with("postgresql://") && !url.starts_with("postgres://") {
@@ -58,6 +97,7 @@ async fn run() -> Result<(), &'static str> {
         Err(env::VarError::NotPresent) => Default::default(),
         Err(env::VarError::NotUnicode(_)) => return Err("GMS_HOME_NETWORKS must be valid UTF-8"),
     };
+    let hls = hls()?;
     let key = master_key()?;
     let pool = PgPoolOptions::new()
         .connect(&url)
@@ -70,12 +110,16 @@ async fn run() -> Result<(), &'static str> {
         Some(origin) => app.layer(axum::Extension(origin)),
         None => app,
     };
+    let app = match hls {
+        Some(hls) => app.layer(axum::Extension(hls)),
+        None => app,
+    };
     let app = match env::var_os("GMS_MANAGERS_FILE") {
         Some(path) => {
             if key.is_none() {
                 return Err("GMS_MANAGERS_FILE requires GMS_KEY_FILE");
             }
-            let managers = gms_server::Managers::start(&pool, std::path::Path::new(&path))?;
+            let managers = gms_server::Managers::start(&pool, Path::new(&path))?;
             app.layer(axum::Extension(managers))
         }
         None => app,

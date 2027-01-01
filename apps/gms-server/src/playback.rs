@@ -24,10 +24,13 @@ use std::{fs::File, os::unix::fs::MetadataExt, path::Path as FilePath, time::UNI
 use uuid::Uuid;
 
 mod admission;
+mod fragments;
+mod profile;
 mod subtitles;
 
 pub fn routes() -> Router<PgPool> {
     Router::new()
+        .merge(fragments::routes())
         .merge(subtitles::routes())
         .route("/Items/{itemId}/PlaybackInfo", get(info).post(posted))
         .route("/Videos/{itemId}/{stream}", get(video).head(video))
@@ -52,6 +55,20 @@ struct Options {
     enable_direct_play: Option<bool>,
     #[serde(alias = "EnableDirectStream")]
     enable_direct_stream: Option<bool>,
+    #[serde(alias = "DeviceProfile")]
+    device_profile: Option<profile::DeviceProfile>,
+    #[serde(alias = "AudioStreamIndex")]
+    audio_stream_index: Option<i32>,
+    #[serde(alias = "SubtitleStreamIndex")]
+    subtitle_stream_index: Option<i32>,
+    #[serde(alias = "MaxAudioChannels")]
+    max_audio_channels: Option<u32>,
+    #[serde(alias = "StartTimeTicks")]
+    start_time_ticks: Option<u64>,
+    #[serde(alias = "AllowVideoStreamCopy")]
+    allow_video_stream_copy: Option<bool>,
+    #[serde(alias = "AllowAudioStreamCopy")]
+    allow_audio_stream_copy: Option<bool>,
 }
 
 impl Options {
@@ -83,6 +100,7 @@ struct PlaybackPath {
 }
 
 struct Target {
+    hls: Option<crate::Hls>,
     access: Access,
     pool: PgPool,
     session: Session,
@@ -108,6 +126,7 @@ impl FromRequestParts<PgPool> for Target {
             .validate(&session)
             .map_err(IntoResponse::into_response)?;
         Ok(Self {
+            hls: parts.extensions.get::<crate::Hls>().cloned(),
             access: crate::access::classify(parts),
             pool: pool.clone(),
             session,
@@ -119,15 +138,7 @@ impl FromRequestParts<PgPool> for Target {
 }
 
 async fn info(target: Target) -> ApiResult<Json<Value>> {
-    negotiate(
-        &target.pool,
-        &target.session,
-        target.access,
-        target.item,
-        target.options,
-        Options::default(),
-    )
-    .await
+    negotiate(target, Options::default()).await
 }
 
 async fn posted(
@@ -138,15 +149,7 @@ async fn posted(
         .map_err(|_| StatusCode::BAD_REQUEST)?
         .map(|Json(value)| value)
         .unwrap_or_default();
-    negotiate(
-        &target.pool,
-        &target.session,
-        target.access,
-        target.item,
-        target.options,
-        request,
-    )
-    .await
+    negotiate(target, request).await
 }
 
 async fn ceiling(
@@ -195,14 +198,16 @@ fn no_compatible_stream() -> Json<Value> {
     Json(json!({"MediaSources":[],"ErrorCode":"NoCompatibleStream"}))
 }
 
-async fn negotiate(
-    pool: &PgPool,
-    session: &Session,
-    access: Access,
-    item: Uuid,
-    query: Options,
-    body: Options,
-) -> ApiResult<Json<Value>> {
+async fn negotiate(target: Target, body: Options) -> ApiResult<Json<Value>> {
+    let Target {
+        ref pool,
+        ref session,
+        access,
+        item,
+        options: query,
+        hls,
+        ..
+    } = target;
     body.validate(session)?;
     if let (Some(a), Some(b)) = (query.media_source_id, body.media_source_id)
         && a != b
@@ -239,6 +244,9 @@ async fn negotiate(
     let tracks = sources::streams(pool, session.user_id, &ids)
         .await
         .map_err(database)?;
+    let selection = fragments::Selection::from_request(&query, &body)?;
+    let remux = !play && selection.is_some();
+    let mut plan = None;
     let mut list = Vec::new();
     let mut over_limit = false;
     for file in sources {
@@ -249,6 +257,15 @@ async fn negotiate(
         if exceeds_limit(rate, limit) {
             over_limit = true;
             continue;
+        }
+        if remux {
+            let Some(job) = hls
+                .as_ref()
+                .and_then(|worker| selection.as_ref()?.plan(worker, &file, &tracks))
+            else {
+                continue;
+            };
+            plan = Some((file.id, job));
         }
         let streams = subtitles::available(pool, session.user_id, item, &file, &tracks).await?;
         list.push(json!({
@@ -262,16 +279,39 @@ async fn negotiate(
             "RunTimeTicks":file.duration_ns.map(|n|n/100),
             "MediaStreams":streams
         }));
+        if remux {
+            break;
+        }
     }
     if list.is_empty() {
-        if over_limit {
+        if over_limit || remux {
             return Ok(no_compatible_stream());
         }
         return Err(StatusCode::NOT_FOUND);
     }
-    let id = progress::reserve(pool, session.user_id, session.id, item)
-        .await
-        .map_err(database)?;
+    let requested = query
+        .play_session_id
+        .or(body.play_session_id)
+        .filter(|_| remux);
+    let id = match requested {
+        Some(play) => play,
+        None => progress::reserve(pool, session.user_id, session.id, item)
+            .await
+            .map_err(database)?,
+    };
+    if let (Some((file_id, job)), Some(hls)) = (plan, hls) {
+        let play = progress::Playback {
+            actor: session.user_id,
+            session_id: session.id,
+            play_session_id: id,
+            item_id: item,
+            file_id,
+        };
+        let url = hls.register(play, job, requested.is_some()).await?;
+        list[0]["TranscodingUrl"] = json!(url);
+        list[0]["TranscodingContainer"] = json!("mp4");
+        list[0]["TranscodingSubProtocol"] = json!("hls");
+    }
     Ok(Json(
         json!({"PlaySessionId":id.simple().to_string(),"MediaSources":list}),
     ))
@@ -332,6 +372,7 @@ async fn video(target: Target, headers: HeaderMap, method: Method) -> ApiResult<
         item,
         route,
         options,
+        ..
     } = target;
     let extension = match route.as_deref().ok_or(StatusCode::NOT_FOUND)? {
         "stream" => None,

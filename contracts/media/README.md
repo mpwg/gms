@@ -69,6 +69,43 @@ References include [Matroska](https://www.rfc-editor.org/rfc/rfc9559.html),
 [fragmented MP4](https://www.rfc-editor.org/rfc/rfc8216.html#section-3.3)
 and the [ISO BMFF byte stream format](https://www.w3.org/TR/mse-byte-stream-format-isobmff/).
 
+## HLS delivery and crash isolation
+
+The [server checks](../../apps/gms-server/tests/playback/hls.rs) exercise
+GMS 0.1.0, PostgreSQL 19 and a separate worker with the eight-second
+fixture above. They use the Jellyfin 12.4.0 playback fields and read
+the relative URLs from the returned media playlist. The initialization
+section declares AVC and AAC. Two four-second segments contain four
+original IDRs each, with 94 then 124 packets from the late audio track.
+Seeking on one device replaces only that device's URLs. The new first
+audio packet starts at 3.976 s. Another device retains its current
+fragment. The tests also check stop before the first GET, replacement
+during admission, permission boundaries, pings and expiry.
+
+An additional Linux arm64 run in OrbStack used separate server, worker
+and PostgreSQL 19.0 containers. The worker had no network interface
+outside loopback and no server credentials. Both services mounted the
+same synthetic series data read-only. Only the private socket directory
+was writable by the worker.
+
+- A 32-minute episode with one AVC and one AAC track returned a
+  1,068-byte initialization section and 480 four-second segments.
+  At 960 seconds the replacement playlist contained 240 segments. Its
+  first fragment matched the old fragment 240 except for the sequence
+  number. Both were 3,804 bytes. The old URL and a stopped initialization
+  request returned 404.
+- During HLS playback an administrator started downloading the original
+  MKV at 96 KiB/s. The worker was killed after 102,400 bytes. A new
+  password login returned 200 and the next HLS segment returned 503
+  with no bytes. The original download returned 200 and all 1,382,640
+  bytes matched the source.
+- After restart the previous initialization URL returned 404. A fresh
+  request produced 480 segments with a byte-identical first fragment.
+  The worker keeps no fragment files to recover or delete.
+
+These are HTTP and packet checks. They do not measure native player
+compatibility. See [configuration and requests](../../docs/development.md#hls-playback).
+
 ## Running the comparison
 
 `profiles` compares a Rust module's observations with independent reference
