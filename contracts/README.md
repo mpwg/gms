@@ -29,6 +29,8 @@ The [coverage report](coverage.md) distinguishes partial scenario evidence
 from differences and untested operations, including methods on the same path.
 The [Bazarr observations](bazarr.md) cover subtitle notifications through
 the built-in Jellyfin connection.
+The [client checks](clients.md) cover Quick Connect in Plezy and Seerr
+and document the older paths requested by Plezy.
 
 ## Compare versions
 

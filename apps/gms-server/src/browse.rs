@@ -39,6 +39,7 @@ const RESUME: &str = "/UserItems/Resume";
 pub fn routes(pool: &PgPool) -> Router<PgPool> {
     Router::new()
         .route("/UserViews", get(views))
+        .route("/Users/{userId}/Views", get(user_views))
         .route("/UserViews/GroupingOptions", get(grouping))
         .route(
             "/Library/MediaFolders",
@@ -408,6 +409,14 @@ async fn root(catalog: Catalog) -> Json<Value> {
 async fn views(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
     let libraries = catalog.libraries().await?;
     folders_page(libraries, catalog.server, &catalog.options)
+}
+
+async fn user_views(catalog: Catalog, requested: RequestedId) -> HttpResult<Json<ItemPage>> {
+    let Path(user_id) = requested.map_err(|_| StatusCode::BAD_REQUEST)?;
+    if validation::path_id("userId", &user_id)? != catalog.actor {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    Ok(views(catalog).await?)
 }
 
 fn folders_page(

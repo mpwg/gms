@@ -12,7 +12,7 @@ use axum::{
     response::Response,
 };
 use gms_store::{
-    accounts,
+    accounts, api_keys,
     catalog::{self, Item},
     sessions::{self, Device},
 };
@@ -266,6 +266,63 @@ async fn upcoming_uses_the_episode_schedule_grants_and_page_boundaries(pool: PgP
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
+async fn plezy_views_match_the_readers_granted_user_views(pool: PgPool) {
+    // Plezy 2.26.0 (Linux arm64) requests this path after Quick Connect (#47).
+    // Jellyfin 12.4.0 returned identical 200 bodies here and at /UserViews.
+    let c = Catalog::new(&pool).await;
+    c.library(&pool, "movies", "Cinema", true).await;
+    c.library(&pool, "movies", "Private", false).await;
+    let shows = c.library(&pool, "shows", "Television", true).await;
+    let path = format!("/Users/{}/Views", c.reader.simple());
+    let body = async |url: &str| {
+        let response = send(&c.app, url, Some(&c.token)).await;
+        assert_eq!(response.status(), StatusCode::OK, "GET {url}");
+        to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
+    };
+    let bytes = body(&path).await;
+    assert_eq!(bytes, body("/UserViews").await);
+    let page: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(page["TotalRecordCount"], 2);
+    assert_eq!(page["Items"][0]["CollectionType"], "movies");
+    assert_eq!(page["Items"][1]["CollectionType"], "tvshows");
+
+    let page = c
+        .read(&format!("{path}?UserId={}&startIndex=1&limit=1", c.reader))
+        .await;
+    assert_eq!(page["StartIndex"], 1);
+    assert_eq!(page["Items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["Items"][0]["Id"], shows.simple().to_string());
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn plezy_views_require_the_session_owner_in_path_and_query(pool: PgPool) {
+    let c = Catalog::new(&pool).await;
+    let path = format!("/Users/{}/Views", c.reader.simple());
+    for spoof in [
+        format!("/Users/{}/Views?userId={}", c.admin.simple(), c.reader),
+        format!("{path}?UserId={}", c.admin),
+    ] {
+        get(&c.app, &spoof, Some(&c.token), StatusCode::FORBIDDEN).await;
+    }
+    let admin = token(&pool, "Robin").await;
+    get(&c.app, &path, Some(&admin), StatusCode::FORBIDDEN).await;
+
+    let master = std::sync::Arc::new(api_keys::MasterKey::new([47; 32]));
+    api_keys::create(&pool, c.admin, &master, "Fixture")
+        .await
+        .unwrap();
+    let keys = api_keys::list(&pool, c.admin, &master).await.unwrap();
+    let library = c.library(&pool, "movies", "Cinema", true).await;
+    api_keys::set_catalog_libraries(&pool, c.admin, keys[0].id, &[library])
+        .await
+        .unwrap();
+    let app = c.app.layer(axum::Extension(master));
+    get(&app, &path, Some(&keys[0].token), StatusCode::UNAUTHORIZED).await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
 async fn views_search_and_totals_only_include_granted_movies(pool: PgPool) {
     let catalog = Catalog::new(&pool).await;
     let visible = catalog.library(&pool, "movies", "Cinema", true).await;
@@ -515,6 +572,7 @@ async fn catalog_validation_reports_the_rejected_field_only_after_login(pool: Pg
         ("/Library/MediaFolders?isHidden=wrong", "isHidden"),
         ("/Items/Root?userId=wrong", "userId"),
         ("/UserViews?userId=wrong", "userId"),
+        ("/Users/wrong/Views", "userId"),
         ("/UserViews/GroupingOptions?userId=wrong", "userId"),
     ] {
         get(&catalog.app, path, None, StatusCode::UNAUTHORIZED).await;
