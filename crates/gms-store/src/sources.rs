@@ -21,6 +21,8 @@ pub struct Source {
 #[derive(sqlx::FromRow)]
 pub struct Stream {
     pub file_id: Uuid,
+    /// Matroska TrackNumber or MP4 track ID, distinct from the stream index.
+    pub number: i64,
     pub kind: String,
     pub codec: Option<String>,
     pub profile: Option<String>,
@@ -62,7 +64,7 @@ pub async fn available(
 
 pub async fn streams(pool: &PgPool, actor: Uuid, files: &[Uuid]) -> sqlx::Result<Vec<Stream>> {
     sqlx::query_as(
-        "SELECT t.file_id,t.kind,t.codec,t.profile,t.language,t.name,t.width,t.height,
+        "SELECT t.file_id,t.number,t.kind,t.codec,t.profile,t.language,t.name,t.width,t.height,
                 t.channels,t.sample_rate,t.is_default,t.forced,t.original
          FROM gms_readable_libraries($1) l
          JOIN media_files f ON f.library_id=l.id

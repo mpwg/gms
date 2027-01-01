@@ -22,6 +22,10 @@ use uuid::Uuid;
 
 #[path = "../../../xtask/src/bin/fixtures/clips.rs"]
 mod clips;
+#[path = "playback/embedded_mkv.rs"]
+mod embedded_mkv;
+#[path = "playback/embedded_mp4.rs"]
+mod embedded_mp4;
 #[expect(
     clippy::duplicate_mod,
     reason = "The episode embeds the shared H.264 generator with a square picture"

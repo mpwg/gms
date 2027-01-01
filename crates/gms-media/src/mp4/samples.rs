@@ -7,7 +7,7 @@ use super::{Chapter, Inspection, Kind, Pending, Source, Span, duration, invalid}
 use crate::SeekPoint;
 use std::io::{self, Read, Seek};
 
-fn word(bytes: &mut &[u8]) -> io::Result<u32> {
+pub(super) fn word(bytes: &mut &[u8]) -> io::Result<u32> {
     let (value, rest) = bytes
         .split_first_chunk()
         .ok_or_else(|| invalid("Short MP4 sample table"))?;
@@ -17,7 +17,7 @@ fn word(bytes: &mut &[u8]) -> io::Result<u32> {
 
 // Keep stz2 entries packed so that even four-bit sizes use just the
 // declared number of bytes, independent of the number of chunks.
-enum SampleSizes {
+pub(super) enum SampleSizes {
     Fixed(u32),
     Nibbles(Vec<u8>),
     Bytes(Vec<u8>),
@@ -26,7 +26,7 @@ enum SampleSizes {
 }
 
 impl SampleSizes {
-    fn at(&self, index: usize) -> io::Result<u32> {
+    pub(super) fn at(&self, index: usize) -> io::Result<u32> {
         match self {
             Self::Fixed(size) => Some(*size),
             Self::Nibbles(bytes) => bytes.get(index / 2).map(|byte| {
@@ -58,15 +58,26 @@ impl SampleSizes {
 // stts stores runs of (sample count, delta). Advance one sample at a time
 // without expanding a potentially large run into an array of timestamps.
 #[derive(Default)]
-struct DecodeTimes<'a> {
+pub(super) struct DecodeTimes<'a> {
     rows: &'a [u8],
     remaining: u32,
     delta: u32,
     ticks: u64,
 }
 
-impl DecodeTimes<'_> {
-    fn advance(&mut self) -> io::Result<u64> {
+impl<'a> DecodeTimes<'a> {
+    pub(super) fn new(rows: &'a [u8]) -> Self {
+        Self {
+            rows,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn ticks(&self) -> u64 {
+        self.ticks
+    }
+
+    pub(super) fn advance(&mut self) -> io::Result<u64> {
         if self.remaining == 0 {
             self.remaining = word(&mut self.rows)?;
             self.delta = word(&mut self.rows)?;
@@ -81,13 +92,13 @@ impl DecodeTimes<'_> {
         Ok(time)
     }
 
-    fn exhausted(&self) -> bool {
+    pub(super) fn exhausted(&self) -> bool {
         self.remaining == 0 && self.rows.is_empty()
     }
 }
 
 impl<R: Read + Seek> Source<'_, R> {
-    fn sample_sizes(
+    pub(super) fn sample_sizes(
         &mut self,
         mut data: Span,
         compact: bool,
@@ -128,7 +139,7 @@ impl<R: Read + Seek> Source<'_, R> {
         Ok((count, sizes))
     }
 
-    fn table(&mut self, mut data: Span, stride: u64) -> io::Result<Vec<u8>> {
+    pub(super) fn table(&mut self, mut data: Span, stride: u64) -> io::Result<Vec<u8>> {
         data.take(4)?;
         let rows = self.word(&mut data)?;
         if data.len() != u64::from(rows) * stride {
@@ -142,7 +153,7 @@ impl<R: Read + Seek> Source<'_, R> {
         self.text(sample.take(u64::from(size))?)
     }
 
-    fn chunk_payload(&self, offsets: &mut &[u8], wide: bool) -> io::Result<Span> {
+    pub(super) fn chunk_payload(&self, offsets: &mut &[u8], wide: bool) -> io::Result<Span> {
         let mut offset = u64::from(word(offsets)?);
         if wide {
             offset = (offset << 32) | u64::from(word(offsets)?);
@@ -184,7 +195,7 @@ impl<R: Read + Seek> Source<'_, R> {
         }
         let chapters = Some(track.number) == chapter_id
             && matches!(track.codec.as_deref(), Some("text" | "tx3g"));
-        if !chapters && track.codec.as_deref() == Some("tx3g") {
+        if !chapters && matches!(track.codec.as_deref(), Some("tx3g" | "wvtt")) {
             track.kind = Kind::Subtitle;
         }
         if !chapters && !matches!(track.kind, Kind::Video | Kind::Audio) {
@@ -204,10 +215,8 @@ impl<R: Read + Seek> Source<'_, R> {
         if count == 0 {
             return Ok(());
         }
-        let mut times = DecodeTimes {
-            rows: &self.table(times, 8)?,
-            ..Default::default()
-        };
+        let rows = self.table(times, 8)?;
+        let mut times = DecodeTimes::new(&rows);
         let mut mapping = &self.table(mapping, 12)?[..];
         let stride = if wide { 8 } else { 4 };
         let mut offsets = &self.table(offsets, stride)?[..];

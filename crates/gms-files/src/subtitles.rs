@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Read-only external subtitle discovery within one media directory.
+//! Read-only subtitle access through a verified handle or a sibling file.
 
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
-    io::{self, Read},
+    io::{self, Read, Seek},
     path::Path,
 };
 
 use gms_media::subtitle::sidecar;
 pub use gms_media::subtitle::{Format, Sidecar};
+use gms_media::{mkv, mp4};
 use rustix::fs::{self, AtFlags, Dir, FileType};
 
 use crate::{descend, invalid_path, limit_exceeded, regular_file, root_directory};
@@ -20,6 +21,34 @@ const MAX_TRACKS: usize = 64;
 const MAX_TEXT: u64 = 8 * 1024 * 1024;
 const MAX_PGS: u64 = 64 * 1024 * 1024;
 const MAX_LIST_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub enum Container {
+    Matroska,
+    Mp4,
+}
+
+impl Container {
+    /// Check the container layout once, without reading sample payloads.
+    pub fn exportable(self, file: &mut (impl Read + Seek)) -> io::Result<Vec<(u64, Format)>> {
+        match self {
+            Self::Matroska => mkv::subtitles::exportable(file),
+            Self::Mp4 => mp4::subtitles::exportable(file),
+        }
+    }
+
+    pub fn extract(
+        self,
+        file: &mut (impl Read + Seek),
+        number: u64,
+        format: Format,
+    ) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Matroska => mkv::subtitles::extract(file, number, format),
+            Self::Mp4 => mp4::subtitles::extract(file, number, format),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct External {

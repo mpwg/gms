@@ -401,6 +401,13 @@ fn implicit_sync_tables_stay_sparse_for_long_audio() {
 }
 
 #[test]
+fn webvtt_with_a_text_handler_is_a_subtitle() {
+    let subtitle = track(5, b"text", atom(b"wvtt", &[0; 8]), vec![], vec![]);
+    let result = inspect(&mut Cursor::new(movie(&[subtitle], &[])), 512).unwrap();
+    assert_eq!(result.tracks[0].kind, Kind::Subtitle);
+}
+
+#[test]
 fn text_handler_can_carry_a_timed_text_subtitle() {
     let subtitles = track(5, b"text", atom(b"tx3g", &[0; 38]), vec![], vec![]);
     let result = inspect(&mut Cursor::new(movie(&[subtitles], &[])), 512).unwrap();

@@ -32,16 +32,20 @@ pub(super) struct Reader<'a, R> {
 
 impl<'a, R: Read + Seek> Reader<'a, R> {
     pub fn new(input: &'a mut R, budget: u64) -> Self {
+        Self::with_limits(input, budget.min(16 * 1024 * 1024), 262_144)
+    }
+
+    pub(super) fn with_limits(input: &'a mut R, remaining: u64, elements: usize) -> Self {
         Self {
             input,
             position: 0,
-            remaining: budget.min(16 * 1024 * 1024),
-            elements: 262_144,
+            remaining,
+            elements,
             max_size_width: 8,
         }
     }
 
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<()> {
+    pub(super) fn read(&mut self, bytes: &mut [u8]) -> io::Result<()> {
         self.remaining = self
             .remaining
             .checked_sub(bytes.len() as u64)
@@ -51,7 +55,7 @@ impl<'a, R: Read + Seek> Reader<'a, R> {
         Ok(())
     }
 
-    fn vint(&mut self, end: u64, max_width: u32) -> io::Result<(u64, u64)> {
+    pub(super) fn vint(&mut self, end: u64, max_width: u32) -> io::Result<(u64, u64)> {
         if self.position >= end {
             return Err(invalid("missing EBML VINT"));
         }

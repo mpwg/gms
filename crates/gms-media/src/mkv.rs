@@ -4,6 +4,7 @@
 
 mod ebml;
 mod index;
+pub mod subtitles;
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -29,21 +30,12 @@ fn set_once<T>(field: &mut Option<T>, value: T) -> io::Result<()> {
     Ok(())
 }
 
-/// Read Matroska metadata from the beginning of a seekable document.
-///
-/// Limit inspection to `budget` bytes, at most 16 MiB and 262,144 elements.
-/// Missing Language, FlagEnabled, FlagDefault and FlagForced use their Matroska
-/// defaults (eng, true, true and false). LanguageBCP47 takes precedence.
-/// Only an Audio element supplies audio metadata. Report the output
-/// sampling frequency when available, omitting fractional rates.
-/// Chapters use the default edition, flattened in file order. Cue offsets
-/// address the cluster header or, for CueRelativePosition, the block.
-pub fn inspect<R: Read + Seek>(reader: &mut R, budget: u64) -> io::Result<Inspection> {
-    let mut file = 0..reader.seek(SeekFrom::End(0))?;
-    reader.rewind()?;
-    let mut input = Reader::new(reader, budget);
+fn segment<R: Read + Seek>(
+    input: &mut Reader<'_, R>,
+    file: &mut Range<u64>,
+) -> io::Result<Element> {
     let mut header = input
-        .next(&mut file)?
+        .next(file)?
         .filter(|e| e.id == 0x1a45dfa3)
         .ok_or_else(|| invalid("missing EBML header"))?;
     let mut doc_type = None;
@@ -72,10 +64,26 @@ pub fn inspect<R: Read + Seek>(reader: &mut R, budget: u64) -> io::Result<Inspec
         return Err(invalid("expected Matroska DocType"));
     }
     input.max_size_width = size_width.unwrap_or(8);
-    let mut segment = input
-        .next_allow_unknown(&mut file, Some(SEGMENT))?
+    input
+        .next_allow_unknown(file, Some(SEGMENT))?
         .filter(|e| e.id == SEGMENT)
-        .ok_or_else(|| invalid("missing Matroska Segment"))?;
+        .ok_or_else(|| invalid("missing Matroska Segment"))
+}
+
+/// Read Matroska metadata from the beginning of a seekable document.
+///
+/// Limit inspection to `budget` bytes, at most 16 MiB and 262,144 elements.
+/// Missing Language, FlagEnabled, FlagDefault and FlagForced use their Matroska
+/// defaults (eng, true, true and false). LanguageBCP47 takes precedence.
+/// Only an Audio element supplies audio metadata. Report the output
+/// sampling frequency when available, omitting fractional rates.
+/// Chapters use the default edition, flattened in file order. Cue offsets
+/// address the cluster header or, for CueRelativePosition, the block.
+pub fn inspect<R: Read + Seek>(reader: &mut R, budget: u64) -> io::Result<Inspection> {
+    let mut file = 0..reader.seek(SeekFrom::End(0))?;
+    reader.rewind()?;
+    let mut input = Reader::new(reader, budget);
+    let mut segment = segment(&mut input, &mut file)?;
     let segment_base = segment.data.start;
     let mut result = Inspection::default();
     let mut scale = 1_000_000;

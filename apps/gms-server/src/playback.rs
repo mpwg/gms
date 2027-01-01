@@ -180,13 +180,7 @@ async fn negotiate(
         let Some(container) = container(&file.relative_path) else {
             continue;
         };
-        let mut streams = tracks
-            .iter()
-            .filter(|t| t.file_id == file.id)
-            .enumerate()
-            .map(|(index, track)| media_stream(track, index))
-            .collect::<Vec<_>>();
-        streams.extend(subtitles::available(pool, session.user_id, item, &file).await?);
+        let streams = subtitles::available(pool, session.user_id, item, &file, &tracks).await?;
         list.push(json!({
             "Id":file.id.simple().to_string(),
             "Name":file.name,
@@ -227,11 +221,10 @@ fn media_stream(track: &Stream, index: usize) -> Value {
         "ec-3" | "A_EAC3" => "eac3",
         "A_TRUEHD" => "truehd",
         "A_DTS" => "dts",
-        "S_TEXT/UTF8" => "subrip",
-        "S_TEXT/ASS" => "ass",
-        "S_TEXT/WEBVTT" | "wvtt" => "webvtt",
-        "S_HDMV/PGS" => "hdmv_pgs_subtitle",
-        other => other,
+        other => match subtitles::format(other) {
+            Some(format) => subtitles::codec(format),
+            None => other,
+        },
     });
     let mut dto = json!({"Index":index,"Type":kind,"Codec":codec,
         "Profile":track.profile,"Language":track.language,"Title":track.name,

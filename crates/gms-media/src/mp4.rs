@@ -13,6 +13,7 @@ mod aac;
 mod description;
 mod fragments;
 mod samples;
+pub mod subtitles;
 
 #[cfg(test)]
 mod tests;

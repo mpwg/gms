@@ -399,6 +399,30 @@ Listings allow up to 16,384 directory entries, 64 candidates and 128 MiB
 of subtitle data. If a listing fails, the video remains playable.
 There is no subtitle conversion, bitmap decoding or burn-in.
 
+## Embedded subtitles
+
+Use the track's `DeliveryUrl` from `PlaybackInfo` to download a supported
+subtitle with GET or check its length with HEAD. Embedded tracks keep
+`IsExternal=false` even when available for separate download. The stream
+index identifies one track in one source. The language and the forced
+and default flags come from the container when available.
+
+| Container | Embedded track | Download |
+| --- | --- | --- |
+| Matroska | `S_TEXT/UTF8` | SRT |
+| Matroska | `S_TEXT/ASS` | ASS |
+| Matroska | `S_TEXT/WEBVTT` | WebVTT |
+| Matroska | `S_HDMV/PGS` | SUP |
+| MP4 | `wvtt` | WebVTT |
+
+GMS checks the layout before offering a download. It reads the selected
+subtitle packets on demand and returns no partial subtitles on failure.
+Matroska requires known cluster sizes, uncompressed, unlaced subtitle
+packets and a unit track timestamp scale. MP4 requires local samples,
+an unfragmented file and a subtitle track without an edit list or
+composition offsets. Text output is limited to 8 MiB and SUP to 64 MiB.
+Direct Play still serves the original video with all its tracks.
+
 ## Direct Play
 
 The server lists approved files on `/Items/{itemId}/PlaybackInfo`. Use the
