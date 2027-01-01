@@ -2,13 +2,14 @@
 
 //! Local HTTP contracts for #41 against Jellyfin OpenAPI 12.4.0
 //! (https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json).
-//! The 404 problem details follow the Jellyfin 12.4.0 reference run.
+//! The 400 and 404 problem details follow the Jellyfin 12.4.0 reference run.
 //! These tests run against GMS only.
 
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
+    response::Response,
 };
 use gms_store::{
     accounts,
@@ -20,7 +21,7 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-async fn get(app: &Router, path: &str, token: Option<&str>, expected: StatusCode) -> Value {
+async fn send(app: &Router, path: &str, token: Option<&str>) -> Response {
     let mut request = Request::get(path);
     if let Some(token) = token {
         request = request.header(
@@ -28,11 +29,14 @@ async fn get(app: &Router, path: &str, token: Option<&str>, expected: StatusCode
             format!(r#"MediaBrowser Token="{token}""#),
         );
     }
-    let response = app
-        .clone()
+    app.clone()
         .oneshot(request.body(Body::empty()).unwrap())
         .await
-        .unwrap();
+        .unwrap()
+}
+
+async fn get(app: &Router, path: &str, token: Option<&str>, expected: StatusCode) -> Value {
+    let response = send(app, path, token).await;
     assert_eq!(response.status(), expected, "GET {path}");
     if matches!(expected, StatusCode::OK | StatusCode::NOT_FOUND) {
         let content_type = response.headers()[header::CONTENT_TYPE].to_str().unwrap();
@@ -113,6 +117,32 @@ impl Catalog {
     async fn read(&self, path: &str) -> Value {
         get(&self.app, path, Some(&self.token), StatusCode::OK).await
     }
+
+    async fn validation_error(&self, path: &str, field: &str, message: &str) {
+        let response = send(&self.app, path, Some(&self.token)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json; charset=utf-8"),
+            "{path}"
+        );
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let problem: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            problem["type"],
+            "https://tools.ietf.org/html/rfc9110#section-15.5.1"
+        );
+        assert_eq!(problem["title"], "One or more validation errors occurred.");
+        assert_eq!(problem["status"], 400);
+        assert_eq!(
+            problem["errors"],
+            serde_json::json!({ (field): [message] }),
+            "{path}"
+        );
+    }
 }
 
 async fn playable(pool: &PgPool, library: Uuid, item: Item, name: &str) -> Uuid {
@@ -141,15 +171,19 @@ async fn upcoming_uses_the_episode_schedule_grants_and_page_boundaries(pool: PgP
         c.read("/Shows/Upcoming?startIndex=5").await,
         serde_json::json!({"Items":[],"StartIndex":5,"TotalRecordCount":0})
     );
-    for query in ["limit=invalid", "parentId=invalid"] {
-        get(
-            &c.app,
-            &format!("/Shows/Upcoming?{query}"),
-            Some(&c.token),
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
-    }
+    c.validation_error(
+        "/Shows/Upcoming?limit=invalid",
+        "limit",
+        "The value 'invalid' is not valid.",
+    )
+    .await;
+    get(
+        &c.app,
+        "/Shows/Upcoming?parentId=invalid",
+        Some(&c.token),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
 
     let library = c.library(&pool, "shows", "Public", true).await;
     let hidden = c.library(&pool, "shows", "Restricted", false).await;
@@ -439,19 +473,47 @@ async fn root_and_grouping_options_expose_granted_views_but_media_folders_requir
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
+async fn catalog_validation_reports_the_rejected_field_only_after_login(pool: PgPool) {
+    let catalog = Catalog::new(&pool).await;
+    for (path, field) in [
+        ("/Items?limit=wrong", "limit"),
+        ("/Shows/NextUp?limit=wrong", "limit"),
+        ("/Shows/Upcoming?limit=wrong", "limit"),
+        ("/Items/wrong", "itemId"),
+        ("/Shows/wrong/Episodes", "seriesId"),
+        ("/Shows/wrong/Seasons", "seriesId"),
+        ("/Library/MediaFolders?isHidden=wrong", "isHidden"),
+        ("/Items/Root?userId=wrong", "userId"),
+        ("/UserViews?userId=wrong", "userId"),
+        ("/UserViews/GroupingOptions?userId=wrong", "userId"),
+    ] {
+        get(&catalog.app, path, None, StatusCode::UNAUTHORIZED).await;
+        catalog
+            .validation_error(path, field, "The value 'wrong' is not valid.")
+            .await;
+    }
+    let path = "/Search/Hints";
+    get(&catalog.app, path, None, StatusCode::UNAUTHORIZED).await;
+    catalog
+        .validation_error(path, "searchTerm", "The searchTerm field is required.")
+        .await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
 async fn every_route_requires_a_session_and_rejects_malformed_input(pool: PgPool) {
     let catalog = Catalog::new(&pool).await;
     let unknown = Uuid::nil();
-    for (path, invalid) in [
-        ("/UserViews".into(), "userId=invalid"),
-        ("/UserViews/GroupingOptions".into(), "UserId=invalid"),
-        ("/Library/MediaFolders".into(), "isHidden=invalid"),
-        ("/Items/Root".into(), "userId=invalid"),
-        ("/Items".into(), "limit=-1"),
-        (format!("/Items/{unknown}"), "UserId=invalid"),
-        ("/Search/Hints".into(), "searchTerm=%20"),
-        (format!("/Shows/{unknown}/Seasons"), "userId=invalid"),
-        (format!("/Shows/{unknown}/Episodes"), "SeasonId=invalid"),
+    for path in [
+        "/UserViews".into(),
+        "/UserViews/GroupingOptions".into(),
+        "/Library/MediaFolders".into(),
+        "/Items/Root".into(),
+        "/Items".into(),
+        format!("/Items/{unknown}"),
+        "/Search/Hints".into(),
+        format!("/Shows/{unknown}/Seasons"),
+        format!("/Shows/{unknown}/Episodes"),
     ] {
         let normal = if path == "/Search/Hints" {
             "/Search/Hints?searchTerm=River"
@@ -459,13 +521,6 @@ async fn every_route_requires_a_session_and_rejects_malformed_input(pool: PgPool
             &path
         };
         get(&catalog.app, normal, None, StatusCode::UNAUTHORIZED).await;
-        get(
-            &catalog.app,
-            &format!("{path}?{invalid}"),
-            Some(&catalog.token),
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
         let spoof = format!("{path}?userId={}", catalog.admin);
         get(
             &catalog.app,
@@ -475,14 +530,51 @@ async fn every_route_requires_a_session_and_rejects_malformed_input(pool: PgPool
         )
         .await;
     }
+    for (path, field, value) in [
+        ("/UserViews?userId=invalid", "userId", "invalid"),
+        (
+            "/UserViews/GroupingOptions?UserId=invalid",
+            "userId",
+            "invalid",
+        ),
+        (
+            "/Library/MediaFolders?isHidden=invalid",
+            "isHidden",
+            "invalid",
+        ),
+        ("/Items/Root?userId=invalid", "userId", "invalid"),
+        (
+            &format!("/Items/{unknown}?UserId=invalid"),
+            "userId",
+            "invalid",
+        ),
+        (
+            &format!("/Shows/{unknown}/Seasons?userId=invalid"),
+            "userId",
+            "invalid",
+        ),
+        ("/Items?StartIndex=2147483648", "startIndex", "2147483648"),
+        ("/Items/not-a-uuid", "itemId", "not-a-uuid"),
+        ("/Items/a%20b", "itemId", "a b"),
+        ("/Shows/bad/Seasons", "seriesId", "bad"),
+        ("/Shows/bad/Episodes", "seriesId", "bad"),
+    ] {
+        catalog
+            .validation_error(path, field, &format!("The value '{value}' is not valid."))
+            .await;
+    }
+    catalog
+        .validation_error(
+            "/Search/Hints?searchTerm=%20",
+            "searchTerm",
+            "The searchTerm field is required.",
+        )
+        .await;
     for path in [
-        "/Search/Hints",
+        "/Items?limit=-1",
+        &format!("/Shows/{unknown}/Episodes?SeasonId=invalid"),
         "/Items?parentId=not-a-uuid",
-        "/Items?StartIndex=2147483648",
         "/Items?IncludeItemTypes=Invalid",
-        "/Items/not-a-uuid",
-        "/Shows/bad/Seasons",
-        "/Shows/bad/Episodes",
         "/Items?SearchTerm=%00",
         "/Items?Recursive=no",
         "/Items?IsFavorite=invalid",

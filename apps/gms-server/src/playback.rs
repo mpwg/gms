@@ -2,12 +2,12 @@
 
 //! Jellyfin playback negotiation and delivery of the original stream.
 
-use crate::{ApiResult, direct, sessions};
+use crate::{ApiResult, direct, sessions, validation};
 use axum::{
     Json, Router,
-    extract::{Path, Query, State, rejection::JsonRejection},
-    http::{HeaderMap, Method, StatusCode},
-    response::Response,
+    extract::{FromRequestParts, Path, Query, rejection::JsonRejection},
+    http::{HeaderMap, Method, StatusCode, request::Parts},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use gms_store::{
@@ -65,39 +65,84 @@ fn database(error: sqlx::Error) -> StatusCode {
     }
 }
 
-async fn info(
-    State(pool): State<PgPool>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-    Query(options): Query<Options>,
-) -> ApiResult<Json<Value>> {
-    negotiate(&pool, &headers, id, options, Options::default()).await
+#[derive(Deserialize)]
+struct PlaybackPath {
+    #[serde(rename = "itemId")]
+    item_id: String,
+    stream: Option<String>,
+}
+
+struct Target {
+    pool: PgPool,
+    session: Session,
+    item: Uuid,
+    route: Option<String>,
+    options: Options,
+}
+
+impl FromRequestParts<PgPool> for Target {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> Result<Self, Response> {
+        let session = sessions::current(pool, &parts.headers)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let Path(path) = Path::<PlaybackPath>::from_request_parts(parts, pool)
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
+        let item = validation::path_id("itemId", &path.item_id)?;
+        let Query(options) = Query::<Options>::try_from_uri(&parts.uri)
+            .map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
+        options
+            .validate(&session)
+            .map_err(IntoResponse::into_response)?;
+        Ok(Self {
+            pool: pool.clone(),
+            session,
+            item,
+            route: path.stream,
+            options,
+        })
+    }
+}
+
+async fn info(target: Target) -> ApiResult<Json<Value>> {
+    negotiate(
+        &target.pool,
+        &target.session,
+        target.item,
+        target.options,
+        Options::default(),
+    )
+    .await
 }
 
 async fn posted(
-    State(pool): State<PgPool>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-    Query(options): Query<Options>,
+    target: Target,
     input: Result<Option<Json<Options>>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     let request = input
         .map_err(|_| StatusCode::BAD_REQUEST)?
         .map(|Json(value)| value)
         .unwrap_or_default();
-    negotiate(&pool, &headers, id, options, request).await
+    negotiate(
+        &target.pool,
+        &target.session,
+        target.item,
+        target.options,
+        request,
+    )
+    .await
 }
 
 async fn negotiate(
     pool: &PgPool,
-    headers: &HeaderMap,
+    session: &Session,
     item: Uuid,
     query: Options,
     body: Options,
 ) -> ApiResult<Json<Value>> {
-    let session = sessions::current(pool, headers).await?;
-    query.validate(&session)?;
-    body.validate(&session)?;
+    body.validate(session)?;
     if let (Some(a), Some(b)) = (query.media_source_id, body.media_source_id)
         && a != b
     {
@@ -208,16 +253,15 @@ fn container(path: &str) -> Option<&'static str> {
     }
 }
 
-async fn video(
-    State(pool): State<PgPool>,
-    headers: HeaderMap,
-    method: Method,
-    Path((item, route)): Path<(Uuid, String)>,
-    Query(options): Query<Options>,
-) -> ApiResult<Response> {
-    let session = sessions::current(&pool, &headers).await?;
-    options.validate(&session)?;
-    let extension = match route.as_str() {
+async fn video(target: Target, headers: HeaderMap, method: Method) -> ApiResult<Response> {
+    let Target {
+        pool,
+        session,
+        item,
+        route,
+        options,
+    } = target;
+    let extension = match route.as_deref().ok_or(StatusCode::NOT_FOUND)? {
         "stream" => None,
         "stream.mp4" => Some("mp4"),
         "stream.mkv" => Some("mkv"),

@@ -107,12 +107,7 @@ fn response(result: sqlx::Result<Option<UserData>>) -> HttpResult<Json<Value>> {
 
 impl Target {
     fn id(&self) -> HttpResult<Uuid> {
-        Uuid::parse_str(&self.item_id).map_err(|_| {
-            validation::invalid(json!({
-                "itemId": [format!("The value '{}' is not valid.", self.item_id)]
-            }))
-            .into()
-        })
+        Ok(validation::path_id("itemId", &self.item_id)?)
     }
 
     async fn save(&self, changes: Changes) -> HttpResult<Json<Value>> {

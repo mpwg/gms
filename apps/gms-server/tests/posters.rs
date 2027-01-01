@@ -167,6 +167,40 @@ impl Catalog {
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
+async fn catalog_validation_checks_poster_ids_after_login_and_omits_the_head_body(pool: PgPool) {
+    let catalog = Catalog::new(&pool).await;
+    let path = "/Items/wrong/Images/Primary";
+    for method in ["GET", "HEAD"] {
+        let (_, anonymous) =
+            request(&catalog.app, None, method, path, StatusCode::UNAUTHORIZED).await;
+        assert!(anonymous.is_empty());
+        let (headers, body) = catalog.read(method, path, StatusCode::BAD_REQUEST).await;
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json; charset=utf-8"),
+            "{method}"
+        );
+        if method == "GET" {
+            // Unmodified Jellyfin 12.4.0 reports the decoded path value.
+            let problem: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                problem["type"],
+                "https://tools.ietf.org/html/rfc9110#section-15.5.1"
+            );
+            assert_eq!(problem["title"], "One or more validation errors occurred.");
+            assert_eq!(problem["status"], 400);
+            assert_eq!(
+                problem["errors"],
+                json!({"itemId":["The value 'wrong' is not valid."]})
+            );
+        }
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
 async fn poster_tag_tracks_content(pool: PgPool) {
     let c = Catalog::new(&pool).await;
     let detail = format!("/Items/{}", c.movie.simple());

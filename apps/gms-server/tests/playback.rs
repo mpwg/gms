@@ -259,7 +259,10 @@ async fn check_source(pool: &PgPool, container: &str) {
         assert!(body.is_empty());
         let (status, _, body) = fixture.read("GET", &url, None, None).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, original);
+        assert!(
+            body == original,
+            "GET payload differs from the original {container}"
+        );
         for (start, end) in [(512, 1023), (100, 199)] {
             let (status, headers, body) = fixture
                 .read("GET", &url, Some(&format!("bytes={start}-{end}")), None)
@@ -271,21 +274,82 @@ async fn check_source(pool: &PgPool, container: &str) {
             );
             assert_eq!(body, &original[start..=end]);
         }
-        let (status, headers, body) = fixture
-            .read(
-                "GET",
-                &url,
-                Some(&format!("bytes={}-", original.len())),
-                None,
-            )
-            .await;
-        assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
-        assert_eq!(
-            headers[header::CONTENT_RANGE],
-            format!("bytes */{}", original.len())
-        );
-        assert!(body.is_empty());
+        for start in [original.len(), original.len() + 1] {
+            let (status, headers, body) = fixture
+                .read("GET", &url, Some(&format!("bytes={start}-")), None)
+                .await;
+            assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+            assert_eq!(
+                headers[header::CONTENT_RANGE],
+                format!("bytes */{}", original.len())
+            );
+            let mime = if container == "mp4" {
+                "video/mp4"
+            } else {
+                "video/x-matroska"
+            };
+            assert_eq!(
+                headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some(mime)
+            );
+            assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+            assert_eq!(headers[header::CONTENT_LENGTH], "0");
+            assert!(body.is_empty());
+        }
     }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn malformed_playback_ids_follow_session_validation_and_do_not_start_a_play(pool: PgPool) {
+    let fixture = Library::new(&pool, "mp4").await;
+    for (url, methods) in [
+        ("/Items/wrong/PlaybackInfo", ["GET", "POST"]),
+        ("/Videos/wrong/stream?static=true", ["GET", "HEAD"]),
+        ("/Videos/wrong/stream.mp4?static=true", ["GET", "HEAD"]),
+    ] {
+        for method in methods {
+            let (status, headers, body) = fixture
+                .read(method, url, None, (method == "POST").then(|| json!({})))
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                headers[header::CONTENT_TYPE],
+                "application/json; charset=utf-8"
+            );
+            if method == "HEAD" {
+                assert!(body.is_empty());
+            } else {
+                let problem: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(problem["status"], 400);
+                assert_eq!(
+                    problem["errors"],
+                    json!({"itemId":["The value 'wrong' is not valid."]})
+                );
+            }
+            let denied = fixture
+                .app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(url)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+            assert!(to_bytes(denied.into_body(), 1024).await.unwrap().is_empty());
+        }
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM playback_sessions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
 }
 
 #[sqlx::test(migrations = false)]

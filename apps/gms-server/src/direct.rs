@@ -41,7 +41,9 @@ pub async fn stream(
         Method::HEAD => Selection::Full,
         _ => return Err(StatusCode::METHOD_NOT_ALLOWED),
     };
-    let mut response = Response::builder().header(header::ACCEPT_RANGES, "bytes");
+    let mut response = Response::builder()
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_TYPE, media_type);
     let window = match selection {
         Selection::Full => 0..length,
         Selection::Partial(range) => {
@@ -71,7 +73,6 @@ pub async fn stream(
         Body::from_stream(ReaderStream::with_capacity(file.take(count), 64 * 1024))
     };
     response
-        .header(header::CONTENT_TYPE, media_type)
         .header(header::CONTENT_LENGTH, count)
         .body(body)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)

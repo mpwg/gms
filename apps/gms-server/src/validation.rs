@@ -8,6 +8,15 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
+use uuid::Uuid;
+
+pub(crate) fn invalid_value(value: &str) -> Value {
+    json!([format!("The value '{value}' is not valid.")])
+}
+
+pub(crate) fn path_id(field: &str, value: &str) -> Result<Uuid, Response> {
+    Uuid::parse_str(value).map_err(|_| invalid(json!({ (field): invalid_value(value) })))
+}
 
 pub(crate) fn missing(field: &str, body: bool) -> Response {
     let mut errors = json!({ (field): [format!("The {field} field is required.")] });

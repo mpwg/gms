@@ -9,7 +9,7 @@ use axum::{
     extract::{FromRequestParts, Path, Query, rejection::PathRejection},
     http::{StatusCode, Uri, request::Parts},
     middleware::map_response,
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Response, Result as HttpResult},
     routing::get,
 };
 use gms_store::{
@@ -125,31 +125,35 @@ struct SearchResult {
     total_record_count: i64,
 }
 
-// Only re-read rejected Resume queries. The typed extractor discards the
-// original strings that Jellyfin 12.4.0 reports for invalid Int32 parameters.
+// Only re-read rejected queries. The typed extractor discards the original
+// values needed for Jellyfin 12.4.0 validation messages.
 fn invalid_query(uri: &Uri) -> Response {
-    if uri.path() == RESUME {
-        let mut errors = serde_json::Map::new();
-        let query = uri.query().unwrap_or_default();
-        for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
-            let field = match name.as_ref() {
-                "startIndex" | "StartIndex" => "startIndex",
-                "limit" | "Limit" => "limit",
-                "imageTypeLimit" | "ImageTypeLimit" => "imageTypeLimit",
-                _ => continue,
-            };
-            if value.parse::<i32>().is_err() {
-                errors.insert(
-                    field.to_owned(),
-                    json!([format!("The value '{value}' is not valid.")]),
-                );
+    let mut errors = serde_json::Map::new();
+    let query = uri.query().unwrap_or_default();
+    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        let (field, invalid) = match name.as_ref() {
+            "startIndex" | "StartIndex" => ("startIndex", value.parse::<i32>().is_err()),
+            "limit" | "Limit" => ("limit", value.parse::<i32>().is_err()),
+            "imageTypeLimit" | "ImageTypeLimit" => {
+                ("imageTypeLimit", value.parse::<i32>().is_err())
             }
-        }
-        if !errors.is_empty() {
-            return validation::invalid(Value::Object(errors));
+            "userId" | "UserId" if uri.path() != RESUME => {
+                ("userId", Uuid::parse_str(&value).is_err())
+            }
+            "isHidden" | "IsHidden" if uri.path() == "/Library/MediaFolders" => {
+                ("isHidden", value.parse::<bool>().is_err())
+            }
+            _ => continue,
+        };
+        if invalid {
+            errors.insert(field.to_owned(), validation::invalid_value(&value));
         }
     }
-    StatusCode::BAD_REQUEST.into_response()
+    if errors.is_empty() {
+        StatusCode::BAD_REQUEST.into_response()
+    } else {
+        validation::invalid(Value::Object(errors))
+    }
 }
 
 // A requested user ID can confirm the current account, never select another.
@@ -305,10 +309,11 @@ async fn media_folders(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
     views(catalog).await
 }
 
-type RequestedId = Result<Path<Uuid>, PathRejection>;
+type RequestedId = Result<Path<String>, PathRejection>;
 
-async fn details(catalog: Catalog, requested: RequestedId) -> ApiResult<Json<Value>> {
+async fn details(catalog: Catalog, requested: RequestedId) -> HttpResult<Json<Value>> {
     let Path(requested) = requested.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let requested = validation::path_id("itemId", &requested)?;
     if requested == catalog.server {
         return Ok(root(catalog).await);
     }
@@ -332,7 +337,7 @@ async fn details(catalog: Catalog, requested: RequestedId) -> ApiResult<Json<Val
         .into_iter()
         .find(|l| l.id == requested)
         .map(|l| Json(collection(l, catalog.server)))
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or_else(|| StatusCode::NOT_FOUND.into())
 }
 
 impl Catalog {
@@ -457,11 +462,11 @@ async fn upcoming(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
     catalog.page(page).await
 }
 
-async fn seasons(catalog: Catalog, series: RequestedId) -> ApiResult<Json<ItemPage>> {
+async fn seasons(catalog: Catalog, series: RequestedId) -> HttpResult<Json<ItemPage>> {
     show_items(catalog, series, "season").await
 }
 
-async fn episodes(catalog: Catalog, series: RequestedId) -> ApiResult<Json<ItemPage>> {
+async fn episodes(catalog: Catalog, series: RequestedId) -> HttpResult<Json<ItemPage>> {
     show_items(catalog, series, "episode").await
 }
 
@@ -469,8 +474,9 @@ async fn show_items(
     catalog: Catalog,
     series: RequestedId,
     kind: &str,
-) -> ApiResult<Json<ItemPage>> {
+) -> HttpResult<Json<ItemPage>> {
     let Path(series) = series.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let series = validation::path_id("seriesId", &series)?;
     browse::detail(&catalog.pool, catalog.actor, series)
         .await
         .map_err(unavailable)?
@@ -490,16 +496,16 @@ async fn show_items(
     let page = browse::items(&catalog.pool, catalog.actor, &filter)
         .await
         .map_err(unavailable)?;
-    catalog.page(page).await
+    Ok(catalog.page(page).await?)
 }
 
-async fn hints(catalog: Catalog) -> ApiResult<Json<SearchResult>> {
+async fn hints(catalog: Catalog) -> HttpResult<Json<SearchResult>> {
     let term = catalog
         .options
         .search_term
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .ok_or(StatusCode::BAD_REQUEST)?;
+        .ok_or_else(|| validation::missing("searchTerm", false))?;
     let page = catalog.search(true).await?;
     let search_hints = page
         .items
