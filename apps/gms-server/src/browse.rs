@@ -2,6 +2,8 @@
 
 //! Authenticated library views and catalog queries for movies and shows.
 
+pub(super) mod inventory;
+
 use std::{collections::HashMap, sync::Arc};
 
 use axum::{
@@ -14,7 +16,7 @@ use axum::{
 };
 use gms_store::{
     accounts::Role,
-    api_keys::{self, MasterKey},
+    api_keys::MasterKey,
     browse::{self, Entry, Filter, Library},
     startup, user_data,
 };
@@ -36,6 +38,7 @@ pub fn routes(pool: &PgPool) -> Router<PgPool> {
             get(media_folders).layer(from_fn_with_state(pool.clone(), application_folders)),
         )
         .route("/Items/Root", get(root))
+        .route("/Items/Latest", get(inventory::latest))
         .route("/Items/{itemId}", get(details))
         .route(
             "/Items",
@@ -380,9 +383,7 @@ async fn application_folders(
     else {
         return Ok(next.run(request).await);
     };
-    let mut libraries = api_keys::catalog_libraries(&pool, key)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut libraries = inventory::grants(&pool, key).await?;
     if libraries.is_empty() {
         return Err(StatusCode::FORBIDDEN);
     }

@@ -146,3 +146,138 @@ async fn sync_returns_only_the_explicitly_granted_media_folders(pool: PgPool) {
         .unwrap();
     reader.get(FOLDERS, StatusCode::UNAUTHORIZED).await;
 }
+
+const SCAN: &str = "/Items?SortBy=SortName&SortOrder=Ascending&IncludeItemTypes=Series,Movie,Others&Recursive=true&StartIndex=0&collapseBoxSetItems=false";
+
+async fn movie(pool: &PgPool, reader: &Reader) -> Uuid {
+    use gms_store::catalog::{self, ExternalId, Item, ItemKind};
+    let mut db = pool.acquire().await.unwrap();
+    let library = reader.movies;
+    let id = catalog::create_item(&mut db, library, Item::Movie, "River")
+        .await
+        .unwrap();
+    let root = catalog::register_root(&mut db, library, "/film")
+        .await
+        .unwrap();
+    let cut = catalog::edition(&mut db, id, "Standard").await.unwrap();
+    let file = Uuid::new_v4();
+    catalog::save_file(&mut db, library, root, file, "sample.mkv")
+        .await
+        .unwrap();
+    catalog::link_file(&mut db, cut, file).await.unwrap();
+    catalog::save_external_id(
+        &mut db,
+        id,
+        ExternalId {
+            source: "tmdb",
+            instance: "tmdb",
+            kind: ItemKind::Movie,
+            value: "341",
+        },
+    )
+    .await
+    .unwrap();
+    id
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn full_and_recent_scans_agree_without_inheriting_any_user_identity(pool: PgPool) {
+    let reader = Reader::new(&pool).await;
+    let id = movie(&pool, &reader).await;
+    let scan = format!("{SCAN}&ParentId={}", reader.movies.simple());
+    let latest = format!(
+        "/Items/Latest?Limit=12&ParentId={}&userId={}",
+        reader.movies.simple(),
+        reader.actor.simple()
+    );
+    api_keys::set_catalog_libraries(&pool, reader.actor, reader.id, &[reader.movies])
+        .await
+        .unwrap();
+    let full = reader.get(&scan, StatusCode::OK).await;
+    assert_eq!(full["TotalRecordCount"], 1);
+    assert_eq!(full["StartIndex"], 0);
+    let recent = reader.get(&latest, StatusCode::OK).await;
+    assert_eq!(recent, full["Items"]);
+    let entry = &recent[0];
+    assert_eq!(entry["Name"], "River");
+    assert_eq!(entry["Type"], "Movie");
+    assert_eq!(entry["Id"], id.simple().to_string());
+    assert_eq!(entry["ProviderIds"], json!({"Tmdb":"341"}));
+    for name in ["Path", "UserData", "MediaSources", "Location", "UserId"] {
+        assert!(entry.get(name).is_none());
+    }
+    reader
+        .get(
+            &format!("/Items/{id}/PlaybackInfo"),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    reader
+        .get(
+            &format!("{SCAN}&ParentId={}", reader.shows),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    reader
+        .get(
+            &format!("{scan}&UserId={}", reader.actor),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    reader
+        .get(
+            &format!("{latest}&EnableUserData=true"),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    api_keys::set_catalog_libraries(&pool, reader.actor, reader.id, &[])
+        .await
+        .unwrap();
+    reader.get(&scan, StatusCode::FORBIDDEN).await;
+    reader.get(&latest, StatusCode::FORBIDDEN).await;
+    api_keys::revoke(&pool, reader.actor, &reader.token)
+        .await
+        .unwrap();
+    reader.get(&latest, StatusCode::UNAUTHORIZED).await;
+    reader.get(&scan, StatusCode::UNAUTHORIZED).await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn inventory_detail_queries_recheck_library_access_by_item_id(pool: PgPool) {
+    let reader = Reader::new(&pool).await;
+    let item = movie(&pool, &reader).await;
+    let query = format!(
+        "/Items?ids={},{}&fields=ProviderIds,MediaSources,Width,Height,IsHD,DateCreated",
+        item.simple(),
+        Uuid::nil().simple()
+    );
+    api_keys::set_catalog_libraries(&pool, reader.actor, reader.id, &[reader.movies])
+        .await
+        .unwrap();
+    let page = reader.get(&query, StatusCode::OK).await;
+    assert_eq!(page["TotalRecordCount"], 1);
+    let movie = &page["Items"][0];
+    assert_eq!(movie["ProviderIds"], json!({"Tmdb":"341"}));
+    assert!(movie["DateCreated"].as_str().unwrap().ends_with('Z'));
+    assert!(movie.get("Path").is_none());
+    assert!(movie.get("MediaSources").is_none());
+    assert!(movie.get("UserData").is_none());
+    reader.get("/Items?ids=", StatusCode::BAD_REQUEST).await;
+    reader.get("/Items?ids=bad", StatusCode::BAD_REQUEST).await;
+    reader
+        .get(
+            &format!("{query}&ParentId={}", reader.shows),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    api_keys::set_catalog_libraries(&pool, reader.actor, reader.id, &[reader.shows])
+        .await
+        .unwrap();
+    let hidden = reader.get(&query, StatusCode::OK).await;
+    assert_eq!(
+        hidden,
+        json!({"Items":[],"StartIndex":0,"TotalRecordCount":0})
+    );
+}

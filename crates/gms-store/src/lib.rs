@@ -12,6 +12,7 @@ mod candidates;
 pub mod catalog;
 mod episode_slot;
 pub mod identification;
+pub mod inventory;
 pub mod library_scan;
 pub mod managed;
 pub mod managed_lookup;
@@ -28,6 +29,7 @@ pub mod sidecars;
 pub mod sources;
 pub mod startup;
 pub mod user_data;
+pub mod user_images;
 
 /// Apply pending migrations and return the identity shared by every server restart.
 pub async fn initialize(pool: &PgPool) -> Result<Uuid, sqlx::Error> {

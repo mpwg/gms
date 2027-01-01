@@ -369,6 +369,17 @@ pub(super) async fn lookup(
     let Some(id) = authorization::application_id(&pool, master, request.headers()).await? else {
         return Ok(next.run(request).await);
     };
+    let libraries = crate::browse::inventory::grants(&pool, id).await?;
+    if !libraries.is_empty() {
+        return crate::browse::inventory::list(
+            &pool,
+            id,
+            &libraries,
+            request.uri(),
+            gms_store::inventory::Order::Name,
+        )
+        .await;
+    }
     let registry = request
         .extensions()
         .get::<Managers>()

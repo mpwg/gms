@@ -91,8 +91,25 @@ It grants no user session or key management rights.
    Users sign in with their own GMS credentials. Set request permissions
    and quotas in Seerr separately.
 
-See the [integration checks](../contracts/seerr.md) for tested behaviour
-and current scan limitations.
+The inventory uses available files and unambiguous TMDB and TVDB IDs.
+Existing files share the timestamp of migration 0031. Their original
+import order is unknown. A rescan of the same file preserves this time.
+See the [integration checks](../contracts/seerr.md) for current scan
+limitations.
+
+## Account images
+
+Only upload images intended for public display. Anyone who knows the
+account UUID can fetch the **original file**, including any metadata,
+without signing in. Seerr can serve a cached copy. GMS hides the image
+when the account is disabled.
+
+Use an authenticated `POST /UserImage` with `Content-Type: image/png` or
+`image/jpeg` and the Base64 text of the image as the request body. The
+decoded limit is 8 MiB. GMS checks framing and type without decoding
+pixels. Use `DELETE /UserImage` to remove it. Administrators can select
+another enabled account with `?userId=<uuid>`. GET and HEAD require this
+parameter and support the original format only.
 
 ## Radarr and Sonarr
 

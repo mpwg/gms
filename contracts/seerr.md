@@ -45,3 +45,28 @@ metadata fetch reached `GET /Items` for the full scan and
 `GET /Items/Latest` for recent additions. The initial responses were 403
 and 401 respectively. A successful job launch alone does not demonstrate
 a successful scan.
+
+After adding inventory queries, both list calls returned 200. Seerr sent
+a further `GET /Items` for each ID, asking for provider IDs, media sources,
+dimensions, the HD flag and creation time. These requests first returned
+403. GMS now checks the grants and active source links afresh on each
+lookup. It omits ungranted, withdrawn and unknown IDs from both the page
+and count. Seerr reached the seasons request, which still returned 401.
+No direct Radarr or Sonarr connection was present in Seerr. The media
+list was still empty after this run.
+
+## Account image
+
+In Jellyfin 12.4.0 an anonymous read by explicit ID returned 404 before
+upload. An authenticated POST of a Base64-encoded 70-byte PNG returned
+204. Anonymous GET and HEAD then returned 200 with the PNG type and
+length, and the GET bytes matched. DELETE returned 204. A raw binary
+upload failed with 500 in this reference. GMS rejects malformed Base64
+with 400.
+
+With no external address in Seerr, the second account initially had no
+image. After an explicit upload and repeat sign-in, Seerr reused user 2,
+issued anonymous HEAD and GET requests to `/UserImage` with the account
+ID and recorded a version tag. The avatar proxy returned the original
+70 bytes with HTTP 200. The account list contained just the owner and
+this user.

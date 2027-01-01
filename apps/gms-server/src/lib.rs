@@ -26,6 +26,7 @@ mod sessions;
 mod startup;
 mod tvdb_art;
 mod user_data;
+mod user_images;
 mod validation;
 
 pub use activation::PublicOrigin;
@@ -79,6 +80,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .merge(progress::routes())
         .merge(quick_connect::routes())
         .merge(user_data::routes())
+        .merge(user_images::routes())
         .layer(map_response(jellyfin_content_type))
         .with_state(pool))
 }

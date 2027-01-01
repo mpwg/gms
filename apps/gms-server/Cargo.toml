@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
+base64ct = { version = "1.8.3", features = ["alloc"] }
 gms-files = { path = "../../crates/gms-files" }
 gms-store = { path = "../../crates/gms-store" }
 gms-types.workspace = true
