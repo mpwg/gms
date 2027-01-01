@@ -145,7 +145,7 @@ fn summary(entry: &Entry) -> Value {
     })
 }
 
-fn item(entry: Entry, server: Uuid) -> Value {
+pub(crate) fn item(entry: Entry, server: Uuid) -> Value {
     let mut result = summary(&entry);
     result["ServerId"] = json!(id(server));
     result["ParentId"] = json!(id(entry.parent_id.unwrap_or(entry.library_id)));

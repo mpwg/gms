@@ -29,6 +29,8 @@ pub struct Entry {
 
 #[derive(Debug, Default)]
 pub struct Filter<'a> {
+    /// Restrict results to these items. An empty slice includes all item IDs.
+    pub ids: &'a [Uuid],
     /// A library, series or season. Without a parent all levels are eligible.
     pub parent_id: Option<Uuid>,
     pub series_id: Option<Uuid>,
@@ -57,21 +59,16 @@ pub async fn libraries(pool: &PgPool, actor: Uuid) -> sqlx::Result<Vec<Library>>
         .await
 }
 
-pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Result<Page> {
-    select(pool, actor, None, filter).await
-}
-
 pub async fn detail(pool: &PgPool, actor: Uuid, item_id: Uuid) -> sqlx::Result<Option<Entry>> {
-    let page = select(pool, actor, Some(item_id), &Filter::default()).await?;
+    let filter = Filter {
+        ids: &[item_id],
+        ..Default::default()
+    };
+    let page = items(pool, actor, &filter).await?;
     Ok(page.items.into_iter().next())
 }
 
-async fn select(
-    pool: &PgPool,
-    actor: Uuid,
-    item_id: Option<Uuid>,
-    filter: &Filter<'_>,
-) -> sqlx::Result<Page> {
+pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Result<Page> {
     // EXISTS checks files for the candidate, its episodes or its seasons' episodes
     // without counting editions twice. The final left join preserves the total
     // in the same snapshot even for an offset past the last row.
@@ -86,7 +83,7 @@ async fn select(
              LEFT JOIN items season ON i.kind = 'episode' AND season.id = i.parent_id
              LEFT JOIN items series ON series.id = CASE i.kind
                  WHEN 'season' THEN i.parent_id WHEN 'episode' THEN season.parent_id END
-             WHERE ($2::uuid IS NULL OR i.id = $2)
+             WHERE (cardinality($2::uuid[]) = 0 OR i.id = ANY($2))
                AND ($3::uuid IS NULL OR series.id = $3)
                AND ($4::uuid IS NULL OR season.id = $4)
                AND (cardinality($5::text[]) = 0 OR i.kind = ANY($5))
@@ -119,7 +116,7 @@ async fn select(
          LEFT JOIN page ON true ORDER BY page.position"#,
     )
     .bind(actor)
-    .bind(item_id)
+    .bind(filter.ids)
     .bind(filter.series_id)
     .bind(filter.season_id)
     .bind(filter.kinds)

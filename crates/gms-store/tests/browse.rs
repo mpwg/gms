@@ -264,6 +264,29 @@ async fn parents_select_direct_children_or_descendants(pool: PgPool) -> sqlx::Re
 
 #[sqlx::test]
 #[ignore = "requires a disposable PostgreSQL cluster"]
+async fn requested_ids_still_require_read_access_and_only_count_once(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let mut db = pool.acquire().await?;
+    let actor = user(&mut db, "user").await?;
+    let shows = library(&mut db, "shows", Some(actor)).await?;
+    let (_, _, episode) = show(&mut db, shows, 1).await?;
+    let other = library(&mut db, "shows", None).await?;
+    let (_, _, hidden) = show(&mut db, other, 2).await?;
+    drop(db);
+
+    let filter = Filter {
+        ids: &[episode, hidden, episode],
+        ..Default::default()
+    };
+    let page = items(&pool, actor, &filter).await?;
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].id, episode);
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
 async fn losing_the_last_file_hides_the_episode_and_empty_ancestors(
     pool: PgPool,
 ) -> sqlx::Result<()> {
