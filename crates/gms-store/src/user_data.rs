@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Personal state scoped to the signed-in account and its visible catalog.
+
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct UserData {
+    pub item_id: Uuid,
+    pub is_favorite: bool,
+    pub played: bool,
+    pub play_count: i32,
+    pub position_ticks: i64,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Update {
+    pub is_favorite: Option<bool>,
+    pub played: Option<bool>,
+}
+
+pub async fn get(pool: &PgPool, actor: Uuid, item_id: Uuid) -> sqlx::Result<Option<UserData>> {
+    Ok(for_items(pool, actor, &[item_id]).await?.pop())
+}
+
+pub async fn for_items(pool: &PgPool, actor: Uuid, ids: &[Uuid]) -> sqlx::Result<Vec<UserData>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    read(&mut *pool.acquire().await?, actor, ids).await
+}
+
+async fn read(db: &mut PgConnection, actor: Uuid, ids: &[Uuid]) -> sqlx::Result<Vec<UserData>> {
+    sqlx::query_as(
+        "WITH latest AS (
+             SELECT DISTINCT ON (item_id) item_id, position_ticks
+             FROM gms_current_positions($1, $2) ORDER BY item_id, confirmation DESC
+         )
+         SELECT i.id AS item_id, coalesce(d.is_favorite, false) AS is_favorite,
+                coalesce(d.play_count, 0) AS play_count, coalesce(d.play_count, 0) > 0 AS played,
+                coalesce(p.position_ticks, 0) AS position_ticks
+         FROM gms_available_items($1) i
+         LEFT JOIN user_item_data d ON d.user_id = $1 AND d.item_id = i.id
+         LEFT JOIN latest p ON p.item_id = i.id
+         WHERE i.id = ANY($2)",
+    )
+    .bind(actor)
+    .bind(ids)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn update(
+    pool: &PgPool,
+    actor: Uuid,
+    item_id: Uuid,
+    patch: Update,
+) -> sqlx::Result<Option<UserData>> {
+    let mut tx = pool.begin().await?;
+    // Both watched actions reset older resume points. Changing only a favorite
+    // must not change a position or a play count.
+    let saved = sqlx::query(
+        "INSERT INTO user_item_data AS d(user_id, item_id, is_favorite, play_count, reset_confirmation)
+         SELECT $1, i.id, coalesce($3, false), CASE WHEN $4 THEN 1 ELSE 0 END,
+                CASE WHEN $4 IS NOT NULL THEN nextval('playback_confirmation') END
+         FROM gms_available_items($1) i WHERE i.id = $2
+         ON CONFLICT (user_id, item_id) DO UPDATE SET
+           is_favorite = coalesce($3, d.is_favorite),
+           reset_confirmation = coalesce(excluded.reset_confirmation, d.reset_confirmation),
+           play_count = CASE WHEN $4 IS NULL THEN d.play_count
+                             WHEN $4 THEN greatest(d.play_count, 1) ELSE 0 END",
+    )
+    .bind(actor).bind(item_id).bind(patch.is_favorite).bind(patch.played)
+    .execute(&mut *tx).await?;
+    if saved.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let result = read(&mut tx, actor, &[item_id]).await?.pop();
+    tx.commit().await?;
+    Ok(result)
+}
+
+pub async fn favorites(pool: &PgPool, actor: Uuid) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT i.id FROM gms_available_items($1) i
+         JOIN user_item_data d ON d.item_id = i.id AND d.user_id = $1
+         WHERE d.is_favorite ORDER BY i.name, i.id",
+    )
+    .bind(actor)
+    .fetch_all(pool)
+    .await
+}

@@ -2,16 +2,20 @@
 
 //! Authenticated library views and catalog queries for movies and shows.
 
+use std::collections::HashMap;
+
 use axum::{
     Json, Router,
     extract::{FromRequestParts, Path, Query, rejection::PathRejection},
     http::{StatusCode, request::Parts},
+    middleware::map_response,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use gms_store::{
     accounts::Role,
     browse::{self, Entry, Filter, Library},
-    startup,
+    startup, user_data,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,6 +35,23 @@ pub fn routes() -> Router<PgPool> {
         .route("/Search/Hints", get(hints))
         .route("/Shows/{seriesId}/Seasons", get(seasons))
         .route("/Shows/{seriesId}/Episodes", get(episodes))
+        .route_layer(map_response(catalog_error))
+}
+
+// Jellyfin 12.4.0 returns the same problem details for absent and denied items.
+async fn catalog_error(response: Response) -> Response {
+    if response.status() == StatusCode::NOT_FOUND {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "type": "https://tools.ietf.org/html/rfc9110#section-15.5.5",
+                "title": "Not Found",
+                "status": 404,
+            })),
+        )
+            .into_response();
+    }
+    response
 }
 
 #[derive(Deserialize)]
@@ -56,6 +77,12 @@ struct Options {
     season: Option<i32>,
     #[serde(alias = "IsHidden")]
     is_hidden: Option<bool>,
+    #[serde(alias = "EnableUserData")]
+    enable_user_data: Option<bool>,
+    #[serde(alias = "IsFavorite")]
+    is_favorite: Option<bool>,
+    #[serde(alias = "Filters")]
+    filters: Option<String>,
 }
 
 struct Catalog {
@@ -87,11 +114,21 @@ impl FromRequestParts<PgPool> for Catalog {
 
     async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> ApiResult<Self> {
         let session = sessions::current(pool, &parts.headers).await?;
-        let Query(options) = Query::<Options>::from_request_parts(parts, pool)
+        let Query(mut options) = Query::<Options>::from_request_parts(parts, pool)
             .await
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         if options.user_id.is_some_and(|id| id != session.user_id) {
             return Err(StatusCode::FORBIDDEN);
+        }
+        if options
+            .filters
+            .as_deref()
+            .is_some_and(|filters| filters.split(',').any(|value| value.trim() == "IsFavorite"))
+        {
+            if options.is_favorite == Some(false) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            options.is_favorite = Some(true);
         }
         if options.start_index > i32::MAX as u32
             || options.limit.is_some_and(|n| n > i32::MAX as u32)
@@ -222,7 +259,15 @@ async fn details(catalog: Catalog, requested: RequestedId) -> ApiResult<Json<Val
         .await
         .map_err(unavailable)?
     {
-        return Ok(Json(item(entry, catalog.server)));
+        let mut result = item(entry, catalog.server);
+        if catalog.options.enable_user_data != Some(false) {
+            let data = user_data::get(&catalog.pool, catalog.actor, requested)
+                .await
+                .map_err(unavailable)?
+                .ok_or(StatusCode::NOT_FOUND)?;
+            result["UserData"] = crate::user_data::dto(data);
+        }
+        return Ok(Json(result));
     }
     catalog
         .libraries()
@@ -240,17 +285,32 @@ impl Catalog {
             .map_err(unavailable)
     }
 
-    fn page(&self, page: browse::Page) -> Json<ItemPage> {
-        let items: Vec<_> = page
+    async fn page(&self, page: browse::Page) -> ApiResult<Json<ItemPage>> {
+        let mut personal = HashMap::new();
+        if self.options.enable_user_data != Some(false) && !page.items.is_empty() {
+            let ids: Vec<_> = page.items.iter().map(|entry| entry.id).collect();
+            let data = user_data::for_items(&self.pool, self.actor, &ids)
+                .await
+                .map_err(unavailable)?;
+            personal.extend(data.into_iter().map(|data| (data.item_id, data)));
+        }
+        let items = page
             .items
             .into_iter()
-            .map(|entry| item(entry, self.server))
+            .map(|entry| {
+                let data = personal.remove(&entry.id);
+                let mut result = item(entry, self.server);
+                if let Some(data) = data {
+                    result["UserData"] = crate::user_data::dto(data);
+                }
+                result
+            })
             .collect();
-        Json(ItemPage {
+        Ok(Json(ItemPage {
             items,
             total_record_count: page.total,
             start_index: self.options.start_index,
-        })
+        }))
     }
 
     async fn search(&self, recursive: bool) -> ApiResult<browse::Page> {
@@ -269,6 +329,7 @@ impl Catalog {
         }
         let filter = Filter {
             parent_id: options.parent_id.filter(|&parent| parent != self.server),
+            is_favorite: options.is_favorite,
             search_term: options.search_term.as_deref(),
             kinds: &kinds,
             recursive,
@@ -288,10 +349,11 @@ async fn items(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
         && !recursive
         && catalog.options.search_term.is_none()
         && catalog.options.include_item_types.is_none()
+        && catalog.options.is_favorite.is_none()
     {
         return views(catalog).await;
     }
-    Ok(catalog.page(catalog.search(recursive).await?))
+    catalog.page(catalog.search(recursive).await?).await
 }
 
 async fn seasons(catalog: Catalog, series: RequestedId) -> ApiResult<Json<ItemPage>> {
@@ -327,7 +389,7 @@ async fn show_items(
     let page = browse::items(&catalog.pool, catalog.actor, &filter)
         .await
         .map_err(unavailable)?;
-    Ok(catalog.page(page))
+    catalog.page(page).await
 }
 
 async fn hints(catalog: Catalog) -> ApiResult<Json<SearchResult>> {

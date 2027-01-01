@@ -2,7 +2,8 @@
 
 //! Local HTTP contracts for #41 against Jellyfin OpenAPI 12.4.0
 //! (https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json).
-//! The assertions specify GMS behaviour. No reference server is involved.
+//! The 404 problem details follow the Jellyfin 12.4.0 reference run.
+//! These tests run against GMS only.
 
 use axum::{
     Router,
@@ -33,11 +34,21 @@ async fn get(app: &Router, path: &str, token: Option<&str>, expected: StatusCode
         .await
         .unwrap();
     assert_eq!(response.status(), expected, "GET {path}");
-    if expected == StatusCode::OK {
-        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    if matches!(expected, StatusCode::OK | StatusCode::NOT_FOUND) {
+        let content_type = response.headers()[header::CONTENT_TYPE].to_str().unwrap();
+        assert_eq!(content_type.split(';').next(), Some("application/json"));
     }
     let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-    if expected.is_success() {
+    if expected == StatusCode::NOT_FOUND {
+        let problem: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            problem,
+            serde_json::json!({
+                "status":404, "title":"Not Found", "type":"https://tools.ietf.org/html/rfc9110#section-15.5.5"
+            })
+        );
+        problem
+    } else if expected.is_success() {
         serde_json::from_slice(&bytes).unwrap()
     } else {
         assert!(bytes.is_empty(), "unexpected error content for GET {path}");
@@ -245,6 +256,22 @@ async fn first_episodes_of_two_seasons_keep_distinct_ids_and_parents(pool: PgPoo
             assert_eq!(result["Items"][0], details);
         }
     }
+    accounts::set_grant(&pool, catalog.admin, catalog.reader, shows, false)
+        .await
+        .unwrap();
+    for path in [
+        format!("/Items/{series_id}"),
+        format!("/Shows/{series_id}/Episodes"),
+        format!("/Shows/{series_id}/Seasons"),
+    ] {
+        get(
+            &catalog.app,
+            &path,
+            Some(&catalog.token),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
 }
 
 #[sqlx::test(migrations = false)]
@@ -379,6 +406,8 @@ async fn every_route_requires_a_session_and_rejects_malformed_input(pool: PgPool
         "/Shows/bad/Episodes",
         "/Items?SearchTerm=%00",
         "/Items?Recursive=no",
+        "/Items?IsFavorite=invalid",
+        "/Items?Filters=IsFavorite&isFavorite=false",
     ] {
         get(
             &catalog.app,

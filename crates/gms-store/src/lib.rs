@@ -11,6 +11,7 @@ pub mod scan;
 pub mod sessions;
 pub mod sources;
 pub mod startup;
+pub mod user_data;
 
 /// Apply pending migrations and return the identity shared by every server restart.
 pub async fn initialize(pool: &PgPool) -> Result<Uuid, sqlx::Error> {

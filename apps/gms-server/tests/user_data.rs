@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Local HTTP contracts for #44, based on the Jellyfin OpenAPI 12.4.0
+//! UserItemDataDto and UpdateUserItemDataDto schemas at
+//! https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json.
+//! The repeat and undo expectations use the Jellyfin 12.4.0 reference run.
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode, header},
+};
+use gms_store::{
+    accounts,
+    catalog::{self, Item},
+    sessions::{self, Device, Login},
+};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+async fn request(
+    app: &Router,
+    login: Option<&Login>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    expected: StatusCode,
+) -> Value {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(login) = login {
+        request = request.header(
+            header::AUTHORIZATION,
+            format!(r#"MediaBrowser Token="{}""#, login.token),
+        );
+    }
+    let body = if let Some(body) = body {
+        request = request.header(header::CONTENT_TYPE, "application/json");
+        Body::from(body.to_string())
+    } else {
+        Body::empty()
+    };
+    let response = app
+        .clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), expected, "{method} {path}");
+    if expected == StatusCode::OK {
+        let content_type = response.headers()[header::CONTENT_TYPE].to_str().unwrap();
+        assert_eq!(content_type.split(';').next(), Some("application/json"));
+    }
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    if expected == StatusCode::OK {
+        serde_json::from_slice(&bytes).unwrap()
+    } else {
+        assert!(bytes.is_empty(), "unexpected body for {method} {path}");
+        Value::Null
+    }
+}
+
+async fn login(pool: &PgPool, name: &str) -> Login {
+    sessions::authenticate(
+        pool,
+        name,
+        "fixture".into(),
+        Device {
+            id: "tablet",
+            name: "Screen",
+        },
+    )
+    .await
+    .unwrap()
+}
+
+struct Fixture {
+    app: Router,
+    a: Login,
+    b: Login,
+    library: Uuid,
+    item: Uuid,
+    file: Uuid,
+}
+
+impl Fixture {
+    async fn new(pool: &PgPool, kind: &str) -> Self {
+        let app = gms_server::router(pool.clone()).await.unwrap();
+        let admin = accounts::setup_admin(pool, "Robin", "fixture".into())
+            .await
+            .unwrap();
+        let reader = accounts::create_user(pool, admin, "Alex", "fixture".into())
+            .await
+            .unwrap();
+        let a = login(pool, "Alex").await;
+        let b = login(pool, "Robin").await;
+        let library = sqlx::query_scalar(
+            "INSERT INTO libraries(kind,name) VALUES ($1,'Library') RETURNING id",
+        )
+        .bind(kind)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        accounts::set_grant(pool, admin, reader, library, true)
+            .await
+            .unwrap();
+        let mut db = pool.acquire().await.unwrap();
+        let root = catalog::register_root(&mut db, library, "/fixture")
+            .await
+            .unwrap();
+        let title = match kind {
+            "movies" => Item::Movie,
+            "shows" => {
+                let series_id = catalog::create_item(&mut db, library, Item::Series, "Harbor")
+                    .await
+                    .unwrap();
+                let season_id = catalog::create_item(
+                    &mut db,
+                    library,
+                    Item::Season {
+                        series_id,
+                        number: 1,
+                    },
+                    "Season 1",
+                )
+                .await
+                .unwrap();
+                Item::Episode {
+                    season_id,
+                    number: 3,
+                }
+            }
+            _ => panic!("invalid fixture library"),
+        };
+        let item = catalog::create_item(&mut db, library, title, "Dock")
+            .await
+            .unwrap();
+        let edition = catalog::edition(&mut db, item, "Theatrical").await.unwrap();
+        let file = Uuid::new_v4();
+        catalog::save_file(&mut db, library, root, file, "Dock.mkv")
+            .await
+            .unwrap();
+        catalog::link_file(&mut db, edition, file).await.unwrap();
+        Self {
+            app,
+            a,
+            b,
+            library,
+            item,
+            file,
+        }
+    }
+
+    async fn call(&self, actor: &Login, method: &str, path: &str) -> Value {
+        request(&self.app, Some(actor), method, path, None, StatusCode::OK).await
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn two_favorite_marks_add_one_movie_only_to_the_acting_account(pool: PgPool) {
+    let f = Fixture::new(&pool, "movies").await;
+    let before = f.call(&f.a, "GET", "/Items?isFavorite=true").await;
+    assert_eq!(before["TotalRecordCount"], 0);
+    let path = format!("/UserFavoriteItems/{}", f.item.simple());
+    for _ in 0..2 {
+        let result = f.call(&f.a, "POST", &path).await;
+        assert_eq!(result["ItemId"], f.item.simple().to_string());
+        assert_eq!(result["IsFavorite"], true);
+        assert_eq!(result["Played"], false);
+        assert_eq!(result["PlaybackPositionTicks"], 0);
+        assert_eq!(result["PlayCount"], 0);
+        assert!(result["Key"].is_string());
+    }
+    for query in ["IsFavorite=true", "filters=IsFavorite"] {
+        let path = format!("/Items?{query}");
+        let ours = f.call(&f.a, "GET", &path).await;
+        assert_eq!(ours["TotalRecordCount"], 1);
+        assert_eq!(ours["Items"].as_array().unwrap().len(), 1);
+        assert_eq!(ours["Items"][0]["Id"], f.item.simple().to_string());
+        assert_eq!(ours["Items"][0]["UserData"]["IsFavorite"], true);
+        let theirs = f.call(&f.b, "GET", &path).await;
+        assert_eq!(theirs["TotalRecordCount"], 0);
+        assert!(theirs["Items"].as_array().unwrap().is_empty());
+    }
+    let non_favorites = f.call(&f.a, "GET", "/Items?isFavorite=false").await;
+    assert_eq!(non_favorites["TotalRecordCount"], 0);
+    let hidden = f.call(&f.a, "GET", "/Items?enableUserData=false").await;
+    assert!(hidden["Items"][0].get("UserData").is_none());
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn unmarking_an_episode_preserves_the_other_accounts_played_status(pool: PgPool) {
+    let f = Fixture::new(&pool, "shows").await;
+    let path = format!("/UserPlayedItems/{}", f.item);
+    let read = format!("/UserItems/{}/UserData", f.item);
+    let details = format!("/Items/{}", f.item);
+    for actor in [&f.a, &f.b] {
+        for _ in 0..2 {
+            let marked = f.call(actor, "POST", &path).await;
+            assert_eq!(marked["Played"], true);
+            assert_eq!(marked["PlayCount"], 1);
+        }
+    }
+    let unmarked = f.call(&f.a, "DELETE", &path).await;
+    assert_eq!(unmarked["Played"], false);
+    assert_eq!(unmarked["PlayCount"], 0);
+    for (actor, seen) in [(&f.a, false), (&f.b, true)] {
+        let data = f.call(actor, "GET", &read).await;
+        assert_eq!(data["Played"], seen);
+        assert_eq!(f.call(actor, "GET", &details).await["UserData"], data);
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn partial_updates_and_unfavoriting_preserve_unrelated_state_across_restart(pool: PgPool) {
+    let f = Fixture::new(&pool, "movies").await;
+    let data = format!(
+        "/UserItems/{}/UserData?userId={}",
+        f.item, f.a.session.user_id
+    );
+    for body in [
+        json!({"isFavorite":true}),
+        json!({"Played":true,"ItemId":f.item}),
+    ] {
+        request(
+            &f.app,
+            Some(&f.a),
+            "POST",
+            &data,
+            Some(body),
+            StatusCode::OK,
+        )
+        .await;
+    }
+    let saved = f.call(&f.a, "GET", &data).await;
+    assert_eq!(saved["Played"], true);
+    assert_eq!(saved["IsFavorite"], true);
+    let favorites = format!("/UserFavoriteItems/{}", f.item);
+    let removed = f.call(&f.a, "DELETE", &favorites).await;
+    assert_eq!(removed["IsFavorite"], false);
+    assert_eq!(removed["Played"], true);
+    let restarted = gms_server::router(pool).await.unwrap();
+    let result = request(&restarted, Some(&f.a), "GET", &data, None, StatusCode::OK).await;
+    assert_eq!(result, removed);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn every_user_data_route_is_session_bound_and_checks_access_and_identifiers(pool: PgPool) {
+    let f = Fixture::new(&pool, "movies").await;
+    accounts::set_grant(
+        &pool,
+        f.b.session.user_id,
+        f.a.session.user_id,
+        f.library,
+        false,
+    )
+    .await
+    .unwrap();
+    for (method, template, body) in [
+        ("POST", "/UserPlayedItems/{id}", None),
+        ("DELETE", "/UserPlayedItems/{id}", None),
+        ("POST", "/UserFavoriteItems/{id}", None),
+        ("DELETE", "/UserFavoriteItems/{id}", None),
+        ("GET", "/UserItems/{id}/UserData", None),
+        (
+            "POST",
+            "/UserItems/{id}/UserData",
+            Some(json!({"Played":true})),
+        ),
+    ] {
+        let path = template.replace("{id}", &f.item.to_string());
+        request(
+            &f.app,
+            None,
+            method,
+            &path,
+            body.clone(),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+        let spoof = format!("{path}?UserId={}", f.b.session.user_id);
+        request(
+            &f.app,
+            Some(&f.a),
+            method,
+            &spoof,
+            body.clone(),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        let invalid = template.replace("{id}", "invalid");
+        request(
+            &f.app,
+            Some(&f.a),
+            method,
+            &invalid,
+            body.clone(),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        request(
+            &f.app,
+            Some(&f.a),
+            method,
+            &path,
+            body,
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+    let path = format!("/UserItems/{}/UserData", f.item);
+    let owner = Some(&f.b);
+    for body in [
+        None,
+        Some(json!({})),
+        Some(json!({"Played":"false"})),
+        Some(json!({"Played":true, "itemId":Uuid::nil()})),
+    ] {
+        request(&f.app, owner, "POST", &path, body, StatusCode::BAD_REQUEST).await;
+    }
+    let body = json!({"userId":f.a.session.user_id,"Played":true});
+    request(
+        &f.app,
+        owner,
+        "POST",
+        &path,
+        Some(body),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let saved = f.call(&f.b, "GET", &path).await;
+    assert_eq!(saved["Played"], false);
+    assert_eq!(saved["IsFavorite"], false);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn replaying_the_short_movie_preserves_favorite_and_the_other_viewers_position(pool: PgPool) {
+    let f = Fixture::new(&pool, "movies").await;
+    // The reference clip runs for two seconds. Stop it halfway through.
+    sqlx::query("UPDATE media_files SET duration_ns=2000000000 WHERE id=$1")
+        .bind(f.file)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let data = format!("/UserItems/{}/UserData", f.item);
+    f.call(&f.a, "POST", &format!("/UserPlayedItems/{}", f.item))
+        .await;
+    f.call(&f.a, "POST", &format!("/UserFavoriteItems/{}", f.item))
+        .await;
+    for (actor, event, ticks) in [(&f.b, "Progress", 5_000_000), (&f.a, "Stopped", 10_000_000)] {
+        let session = &actor.session;
+        let play = gms_store::progress::reserve(&pool, session.user_id, session.id, f.item)
+            .await
+            .unwrap();
+        let body = json!({"ItemId":f.item,"PlaySessionId":play,"MediaSourceId":f.file});
+        request(
+            &f.app,
+            Some(actor),
+            "POST",
+            "/Sessions/Playing",
+            Some(body.clone()),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+        let mut report = body;
+        report["PositionTicks"] = json!(ticks);
+        request(
+            &f.app,
+            Some(actor),
+            "POST",
+            &format!("/Sessions/Playing/{event}"),
+            Some(report),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+    }
+    let ours = f.call(&f.a, "GET", &data).await;
+    assert_eq!(ours["IsFavorite"], true);
+    assert_eq!(ours["Played"], true);
+    assert_eq!(ours["PlayCount"], 2);
+    assert_eq!(ours["PlaybackPositionTicks"], 0);
+    let theirs = f.call(&f.b, "GET", &data).await;
+    assert_eq!(theirs["IsFavorite"], false);
+    assert_eq!(theirs["PlaybackPositionTicks"], 5_000_000);
+}

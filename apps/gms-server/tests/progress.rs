@@ -58,7 +58,10 @@ async fn request(
         .unwrap();
     assert_eq!(response.status(), expected, "{path}");
     if expected == StatusCode::OK {
-        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/json; charset=utf-8"
+        );
     }
     let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     if expected == StatusCode::OK {

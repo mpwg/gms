@@ -31,6 +31,7 @@ pub struct Entry {
 pub struct Filter<'a> {
     /// Restrict results to these items. An empty slice includes all item IDs.
     pub ids: &'a [Uuid],
+    pub is_favorite: Option<bool>,
     /// A library, series or season. Without a parent all levels are eligible.
     pub parent_id: Option<Uuid>,
     pub series_id: Option<Uuid>,
@@ -69,17 +70,15 @@ pub async fn detail(pool: &PgPool, actor: Uuid, item_id: Uuid) -> sqlx::Result<O
 }
 
 pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Result<Page> {
-    // EXISTS checks files for the candidate, its episodes or its seasons' episodes
-    // without counting editions twice. The final left join preserves the total
-    // in the same snapshot even for an offset past the last row.
+    // The final left join preserves the total in the same snapshot even
+    // for an offset past the last row.
     let rows = sqlx::query(
         r#"WITH matches AS (
              SELECT i.id, i.library_id, i.name, i.kind, i.parent_id, i.index_number,
                     series.id AS series_id, series.name AS series_name,
                     season.id AS season_id, season.name AS season_name,
                     season.index_number AS parent_index_number
-             FROM gms_readable_libraries($1) l
-             JOIN items i ON i.library_id = l.id
+             FROM gms_available_items($1) i
              LEFT JOIN items season ON i.kind = 'episode' AND season.id = i.parent_id
              LEFT JOIN items series ON series.id = CASE i.kind
                  WHEN 'season' THEN i.parent_id WHEN 'episode' THEN season.parent_id END
@@ -92,19 +91,10 @@ pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Res
                     OR ($8 AND $7 IN (i.library_id, series.id)))
                AND ($9::text IS NULL OR strpos(casefold(i.name COLLATE "pg_unicode_fast"),
                                               casefold($9 COLLATE "pg_unicode_fast")) > 0)
-               AND EXISTS (
-                   SELECT FROM (
-                       SELECT i.id
-                       UNION ALL
-                       SELECT id FROM items WHERE parent_id = i.id AND i.kind = 'season'
-                       UNION ALL
-                       SELECT ep.id FROM items s JOIN items ep ON ep.parent_id = s.id
-                       WHERE s.parent_id = i.id AND i.kind = 'series'
-                   ) leaf
-                   JOIN editions e ON e.item_id = leaf.id
-                   JOIN edition_files ef ON ef.edition_id = e.id
-                   JOIN media_files f ON f.id = ef.file_id AND f.available
-               )
+               AND ($12::boolean IS NULL OR $12 = EXISTS (
+                   SELECT FROM user_item_data d
+                   WHERE d.user_id = $1 AND d.item_id = i.id AND d.is_favorite
+               ))
          ), page AS (
              SELECT *, row_number() OVER (
                  ORDER BY parent_index_number, index_number, name, id
@@ -126,6 +116,7 @@ pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Res
     .bind(filter.search_term)
     .bind(filter.limit.map(i64::from))
     .bind(i64::from(filter.start_index))
+    .bind(filter.is_favorite)
     .fetch_all(pool)
     .await?;
     let mut page = Page {

@@ -291,3 +291,17 @@ async fn profile_rejects_expired_and_revoked_sessions(pool: PgPool) {
         );
     }
 }
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn json_responses_include_the_reference_charset(pool: PgPool) {
+    let app = gms_server::router(pool).await.unwrap();
+    let request = Request::get("/System/Info/Public")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/json; charset=utf-8"
+    );
+}

@@ -9,10 +9,13 @@ mod playback;
 mod progress;
 mod sessions;
 mod startup;
+mod user_data;
 
 use axum::{
     Router,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header::CONTENT_TYPE},
+    middleware::map_response,
+    response::Response,
     routing::{get, post},
 };
 use gms_store::accounts::AccountError;
@@ -41,7 +44,23 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .merge(browse::routes())
         .merge(playback::routes())
         .merge(progress::routes())
+        .merge(user_data::routes())
+        .layer(map_response(jellyfin_content_type))
         .with_state(pool))
+}
+
+async fn jellyfin_content_type(mut response: Response) -> Response {
+    if response
+        .headers()
+        .get(CONTENT_TYPE)
+        .is_some_and(|value| value == "application/json")
+    {
+        response.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+    }
+    response
 }
 
 fn account_status(error: AccountError) -> StatusCode {
