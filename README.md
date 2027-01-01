@@ -10,7 +10,7 @@ sind noch leer. Es laufen weder ein Netzwerkdienst noch eine Medienverarbeitung.
 | [gms-server](apps/gms-server) | Einstiegspunkt des Servers |
 | [gms-transcoder](apps/gms-transcoder) | Einstiegspunkt des eigenständigen Transcoders |
 | [gms-types](crates/gms-types) | Gemeinsame Schnittstellentypen, derzeit `Component` mit dem Namen des Binärziels |
-| [xtask](xtask) | Rust-Integrationstests für Einzelbuilds und gesperrte Auflösung |
+| [xtask](xtask) | Prüfwerkzeuge für Workspace, Lizenz, Abhängigkeiten und Build |
 
 ## Bauen
 
@@ -28,6 +28,35 @@ Die Programme liegen standardmässig in `target/debug/`. Beide verwenden
 bauen und benötigen keine externen Crates.
 
 ## Prüfen
+
+Lokal und in [GitHub Actions](.github/workflows/rust.yml) startet derselbe
+Befehl die Prüfungen im Projektstamm. Dafür werden Git und Rust sowie unter
+Linux `readelf` und auf macOS `otool` benötigt.
+
+```sh
+cargo run --locked -p xtask --bin verify
+```
+
+Der Lauf prüft Format, Dateiköpfe, Cargo-Pakete, Clippy, Tests und Dokumentation.
+Er baut die beiden Release-Programme und prüft Linkangaben von Build-Skripten
+sowie die direkt geladenen Systembibliotheken. Native Ergänzungen müssen
+einzeln begründet und geprüft werden. Der Bericht erfasst weder beliebig zur
+Laufzeit geladene Bibliotheken noch Inhalte eines späteren Container-Images.
+
+Für eine einzelne Prüfung eignen sich diese Aufrufe.
+
+```sh
+cargo run --locked -p xtask --bin license
+cargo run --locked -p xtask --bin dependencies > target/dependencies.json
+```
+
+Der Lizenzlauf berücksichtigt auch neue, noch nicht ignorierte Dateien.
+GMS steht unter [AGPL-3.0-or-later](LICENSE). Eigene kommentierbare Dateien
+tragen den SPDX-Kopf in der jeweiligen Syntax. Der Abhängigkeitsbericht
+enthält die von Cargo gewählten Pakete und Features für alle Zielsysteme,
+ihre Lizenzen und Build-Skripte sowie die Pfade zu verbotenen Komponenten.
+
+### Einzelne Cargo-Befehle
 
 ```sh
 cargo fmt --all -- --check
