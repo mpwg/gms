@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Square-pixel, planar 4:2:0 frames with chroma centered in each 2×2 cell.
+
+use std::io;
+
+pub mod hdr;
+pub mod scale;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Color {
+    /// Narrow-range BT.2020 non-constant luminance with PQ transfer.
+    Hdr10,
+    UnknownTransfer,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Frame10 {
+    pub width: usize,
+    pub height: usize,
+    /// Presentation timestamp in 100 ns ticks.
+    pub pts: i64,
+    pub color: Color,
+    pub y: Vec<u16>,
+    pub cb: Vec<u16>,
+    pub cr: Vec<u16>,
+}
+
+impl Frame10 {
+    pub fn validate(&self) -> io::Result<()> {
+        if !(2..=3840).contains(&self.width)
+            || !(2..=2160).contains(&self.height)
+            || !self.width.is_multiple_of(2)
+            || !self.height.is_multiple_of(2)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid 4:2:0 dimensions",
+            ));
+        }
+        let pixels = self.width * self.height;
+        if self.y.len() != pixels
+            || self.cb.len() != pixels / 4
+            || self.cr.len() != pixels / 4
+            || self
+                .y
+                .iter()
+                .chain(&self.cb)
+                .chain(&self.cr)
+                .any(|&v| v > 1023)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid 10-bit plane",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_invalid_plane_lengths_geometry_and_high_bits() {
+        let frame = Frame10 {
+            width: 2,
+            height: 2,
+            pts: 5,
+            color: Color::UnknownTransfer,
+            y: vec![0, 64, 940, 1023],
+            cb: vec![512],
+            cr: vec![960],
+        };
+        frame.validate().unwrap();
+        for bad in [
+            Frame10 {
+                width: 0,
+                ..frame.clone()
+            },
+            Frame10 {
+                height: usize::MAX,
+                ..frame.clone()
+            },
+            Frame10 {
+                width: 1,
+                height: 4,
+                ..frame.clone()
+            },
+            Frame10 {
+                height: 1,
+                width: 4,
+                ..frame.clone()
+            },
+            Frame10 {
+                y: vec![0; 5],
+                ..frame.clone()
+            },
+            Frame10 {
+                cb: vec![],
+                ..frame.clone()
+            },
+            Frame10 {
+                cr: vec![0, 0],
+                ..frame.clone()
+            },
+            Frame10 {
+                y: vec![0, 0, 0, 1024],
+                ..frame.clone()
+            },
+            Frame10 {
+                cb: vec![2048],
+                ..frame.clone()
+            },
+            Frame10 {
+                cr: vec![u16::MAX],
+                ..frame
+            },
+        ] {
+            assert_eq!(
+                bad.validate().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+}

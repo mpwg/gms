@@ -2,8 +2,9 @@
 
 # Media profile comparisons
 
-For channel mapping and sample rate conversion see the
-[PCM reference cases](audio.md).
+The isolated processing tests cover [PCM and AAC-LC](audio.md),
+[4K to 1080p scaling](scale.md) and [HDR10 to SDR conversion](hdr.md).
+The worker currently exposes only the remux path described below.
 
 ## Container inspection
 
