@@ -131,6 +131,10 @@ the same read-only GMS mount.
    Sonarr and run `RenameFiles`. GMS retained both episode IDs and their
    separate states at the new S01E02-E03 path. Both still served the same
    original bytes and byte ranges.
+7. Interrupt delivery during a later import of episode 5. Sonarr reported
+   success. GMS still listed episodes 2, 3 and 4 after reconnecting.
+   Two full refreshes each returned 204. Episode 5 appeared once with
+   matching full and ranged bytes. The earlier IDs and positions survived.
 
 In a separate observation with a disposable listener the applications
 queried `GET /Items` with `Years`, `Fields=Path,ProviderIds`, `Recursive`
@@ -145,8 +149,39 @@ exercise unknown and revoked keys, invalid updates, duplicate requests
 and delayed or incomplete responses. The [store tests](../crates/gms-store/tests/managed_lookup.rs)
 cover shared roots and rollback. `POST /Library/Refresh` and
 `POST /Library/Media/Updated` currently require a configured application
-key. Interactive session support is still outstanding. The small media
-used here do not establish resolution or cut changes.
+key. Interactive session support is still outstanding.
+
+## Resolution and cut changes
+
+Generate three original MP4 files in a new directory. The [generator](../xtask/src/bin/editions.rs)
+uses H.264 at one frame per second and mono AAC LC silence at 32 kHz.
+The [tests](../xtask/tests/editions.rs) reconstruct the picture sequence
+and check sample sizes, offsets and timing. These are identity and
+playback tests. They do not measure real-time transcoding capacity.
+
+```sh
+cargo run --locked -p xtask --bin editions -- target/editions
+```
+
+In the same isolated Radarr and GMS setup, the first preview rejected
+video-only material for missing audio. With digital silence, Radarr
+accepted each file. The deliberately incorrect title and year of the
+1080p file required explicit movie selection in Radarr. GMS retained
+the managed movie's original ID and name throughout.
+
+| Action | Observed video and duration | First account | Second account |
+| --- | --- | --- | --- |
+| Import `same-1080p.mp4` under the wrong name and stop each session | 1920×1080, 12:00 | 03:00 | 06:00 |
+| Replace it with `same-2160p.mp4` | 3840×2160, 12:00 | No resume | No resume |
+| Run Radarr's `RenameFiles` and confirm the same cut with `managed::confirm_cut` | 3840×2160, 12:00 | 03:00 | 06:00 |
+| Replace it with `other-2160p.mp4`, which omits minutes 2 through 5 | 3840×2160, 08:00 | No resume | No resume |
+
+Each import completed through Radarr's built-in connection. GMS served
+the corresponding original file and range 1024–1535. The renamed file
+kept its source ID. Previous source URLs returned 404 after replacement.
+The [HTTP regression](../apps/gms-server/tests/managed_playback.rs)
+also keeps the previous files on disk and verifies both positions
+on return to the confirmed cut.
 
 ## Files outside the managed catalog
 
