@@ -6,7 +6,7 @@
 
 - GMS ist eine eigenständige Cleanroom-Implementierung für Filme und Serien. Nutze veröffentlichte Schnittstellen, Dokumentation und beobachtbares Verhalten unveränderter Programme mit eigenen Testdaten. Übernimm keinen fremden Implementierungscode. Dokumentiere Quelle, Version und erwartetes Verhalten je Kompatibilitätstest.
 - Orientiere dich an der aktuellen stabilen Jellyfin-API. Ergänze ältere Aufrufe gezielt für nachgewiesene Clientanforderungen. Prüfe Infuse, Plezy, Sonarr, Radarr, Seerr und Bazarr ohne Änderungen an diesen Anwendungen.
-- Der Rust-Server, der separate Rust-Dienst für FFmpeg und PostgreSQL laufen in Docker. Die Weboberfläche dient ausschliesslich der Administration. Halte Medien und Plex-Quellen beim Import schreibgeschützt.
+- Der Rust-Server, der eigenständige Rust-Transcoder und PostgreSQL laufen in Docker. Die Weboberfläche dient ausschliesslich der Administration. Halte Medien und Plex-Quellen beim Import schreibgeschützt.
 - GitHub Issues sind öffentlich. Verwende synthetische Beispiele. Halte private Infrastruktur, persönliche Daten, Tokens, Datenbankkopien und unbereinigte Protokolle aus Repository, Issues und Testdaten heraus.
 
 ## Sprachen
@@ -15,13 +15,20 @@
 - Kein handgeschriebenes JavaScript, auch nicht inline, in Konfigurationen, Skripten oder Tests. TypeScript nur für tatsächlich notwendige Browserinteraktionen. Begründe den Bedarf im jeweiligen Issue oder Review. Verwende dafür Bun und die neueste stabile TypeScript-Version. Erzeugte Browserdateien sind ausschliesslich Build-Ausgaben.
 - Verwende für Schemata und deklarative Dateien die jeweils nötige Syntax, etwa SQL, TOML oder YAML. Halte Geschäftslogik und Berechtigungsprüfungen in Rust.
 
+## Medienverarbeitung und Abhängigkeiten
+
+- Implementiere die für GMS benötigte Medienverarbeitung in Rust. Kein FFmpeg oder ffprobe als Prozess, keine libav-Bibliotheken, keine FFmpeg-Wrapper und kein versteckter Rückfall darauf. Das gilt auch für Analyse, Vorschaubilder, Remux, Transcoding, Segmentierung und die Erzeugung von Testdaten.
+- Bevorzuge durchgängig reine Rust-Abhängigkeiten. Prüfe direkte und transitive Abhängigkeiten, aktivierte Features, Build-Skripte, native Verknüpfungen und ausgelieferte Images. Beurteile den tatsächlichen Codepfad einer Bibliothek. Ein Rust-Wrapper um einen C-Codec erfüllt das Ziel nicht.
+- Nutze geeignete Rust-Bausteine nach Prüfung oder implementiere fehlende Funktionen als abgegrenzte Rust-Module anhand öffentlicher Spezifikationen. Erhalte bei Direct Play die Originaldatei. Prüfe Erkennung, unveränderte Weitergabe, Dekodierung und Kodierung getrennt je Format und Profil.
+- Trenne externe Infrastruktur und unvermeidbare Betriebssystem- oder GPU-Treiberschnittstellen vom Rust-Anwendungscode. Isoliere solche Grenzen, begründe jede native Abhängigkeit und dokumentiere die getesteten Fähigkeiten. Melde fehlende Codec-Unterstützung offen.
+
 ## Lizenz und Dateiköpfe
 
 - GMS steht unter der GNU Affero General Public License, Version 3 oder später. Verwende in eigenen Paketmanifesten und im Projekt den exakten SPDX-Ausdruck `AGPL-3.0-or-later`.
 - Jede eigene, von Hand gepflegte und kommentierbare Datei erhält direkt am Anfang `SPDX-License-Identifier: AGPL-3.0-or-later` in gültiger Kommentarsyntax. Das gilt auch für Tests, Migrationen, Dokumentation und Konfiguration. Technisch notwendige erste Zeilen wie Shebang oder Dockerfile-Parserdirektive bleiben davor.
 - Beispiele sind `// SPDX-License-Identifier: AGPL-3.0-or-later` für Rust und TypeScript sowie `-- SPDX-License-Identifier: AGPL-3.0-or-later` für SQL. In Markdown verwende den HTML-Kommentar am Anfang dieser Datei.
 - **Keine Begleitdateien** wie `*.license` anlegen. Formate ohne Kommentarsyntax, Binärdaten, generierte Dateien, Lockdateien und unveränderte Lizenztexte von der Headerprüfung ausnehmen. Dokumentiere die Ausnahmen zentral im Prüfwerkzeug. Bewahre Lizenzangaben Dritter unverändert.
-- Prüfe bei Releases auch die Lizenzen ausgelieferter Abhängigkeiten und des konkreten FFmpeg-Builds. Stelle den zur laufenden Version gehörenden Quellcode samt Bauanleitung für Netzwerknutzer zugänglich bereit.
+- Prüfe bei Releases auch die Lizenzen ausgelieferter Abhängigkeiten, Medienmodule und Treiberkomponenten. Stelle den zur laufenden Version gehörenden Quellcode samt Bauanleitung für Netzwerknutzer zugänglich bereit.
 
 ## Arbeitsweise und Skills
 
