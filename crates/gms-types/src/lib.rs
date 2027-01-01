@@ -3,6 +3,7 @@
 //! Interface types shared by the server and transcoder.
 
 pub mod bitrate;
+pub mod playback;
 
 /// Independently built media server programs.
 pub enum Component {
