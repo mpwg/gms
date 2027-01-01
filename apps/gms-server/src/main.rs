@@ -51,6 +51,13 @@ async fn run() -> Result<(), &'static str> {
         Err(env::VarError::NotPresent) => None,
         Err(env::VarError::NotUnicode(_)) => return Err("GMS_PUBLIC_ORIGIN must be valid UTF-8"),
     };
+    let home = match env::var("GMS_HOME_NETWORKS") {
+        Ok(value) => value
+            .parse::<gms_server::access::HomeNetworks>()
+            .map_err(|_| "GMS_HOME_NETWORKS must list valid home network prefixes")?,
+        Err(env::VarError::NotPresent) => Default::default(),
+        Err(env::VarError::NotUnicode(_)) => return Err("GMS_HOME_NETWORKS must be valid UTF-8"),
+    };
     let key = master_key()?;
     let pool = PgPoolOptions::new()
         .connect(&url)
@@ -84,10 +91,16 @@ async fn run() -> Result<(), &'static str> {
         .local_addr()
         .map_err(|_| "could not read local address")?;
     eprintln!("{} listening on {address}", COMPONENT.binary_name());
-    axum::serve(listener, app.layer(axum::Extension(address)))
-        .with_graceful_shutdown(shutdown())
-        .await
-        .map_err(|_| "HTTP server failed")
+    let app = app
+        .layer(axum::Extension(address))
+        .layer(axum::Extension(home));
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown())
+    .await
+    .map_err(|_| "HTTP server failed")
 }
 
 async fn shutdown() {

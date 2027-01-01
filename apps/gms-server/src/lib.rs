@@ -2,6 +2,7 @@
 
 //! Jellyfin-compatible HTTP endpoints backed by PostgreSQL.
 
+pub mod access;
 mod activation;
 mod admin;
 mod api_keys;

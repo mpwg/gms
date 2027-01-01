@@ -11,13 +11,15 @@ use axum::{
     routing::get,
 };
 use gms_store::{
-    progress,
+    limits, progress,
     sessions::Session,
     sources::{self, Source, Stream},
 };
+use gms_types::bitrate::{Access, Limits};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use std::num::NonZeroU64;
 use std::{fs::File, os::unix::fs::MetadataExt, path::Path as FilePath, time::UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -34,6 +36,8 @@ pub fn routes() -> Router<PgPool> {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Options {
+    #[serde(alias = "MaxStreamingBitrate")]
+    max_streaming_bitrate: Option<u32>,
     #[serde(alias = "PlaySessionId")]
     play_session_id: Option<Uuid>,
     #[serde(alias = "MediaSourceId")]
@@ -79,6 +83,7 @@ struct PlaybackPath {
 }
 
 struct Target {
+    access: Access,
     pool: PgPool,
     session: Session,
     item: Uuid,
@@ -103,6 +108,7 @@ impl FromRequestParts<PgPool> for Target {
             .validate(&session)
             .map_err(IntoResponse::into_response)?;
         Ok(Self {
+            access: crate::access::classify(parts),
             pool: pool.clone(),
             session,
             item,
@@ -116,6 +122,7 @@ async fn info(target: Target) -> ApiResult<Json<Value>> {
     negotiate(
         &target.pool,
         &target.session,
+        target.access,
         target.item,
         target.options,
         Options::default(),
@@ -134,6 +141,7 @@ async fn posted(
     negotiate(
         &target.pool,
         &target.session,
+        target.access,
         target.item,
         target.options,
         request,
@@ -141,9 +149,56 @@ async fn posted(
     .await
 }
 
+async fn ceiling(
+    pool: &PgPool,
+    actor: Uuid,
+    access: Access,
+    query: Option<u32>,
+    body: Option<u32>,
+) -> ApiResult<Option<NonZeroU64>> {
+    let app = query
+        .into_iter()
+        .chain(body)
+        .filter_map(|n| NonZeroU64::new(u64::from(n)))
+        .min();
+    let account_remote = if access == Access::Remote {
+        limits::get(pool, actor)
+            .await
+            .map_err(database)?
+            .ok_or(StatusCode::UNAUTHORIZED)?
+            .remote_bitrate
+            .and_then(|n| u64::try_from(n).ok())
+            .and_then(NonZeroU64::new)
+    } else {
+        None
+    };
+    Ok(Limits {
+        app,
+        account_remote,
+    }
+    .for_stream(access))
+}
+
+// Average original file rate in bits/s, rounded up. Unknown duration or
+// an unrepresentable result never satisfies an explicit maximum.
+fn source_rate(file: &Source) -> Option<NonZeroU64> {
+    let nanos = u128::try_from(file.duration_ns?).ok().filter(|n| *n != 0)?;
+    let bits = u128::try_from(file.byte_length).ok()? * 8_000_000_000;
+    NonZeroU64::new(bits.div_ceil(nanos).try_into().ok()?)
+}
+
+fn exceeds_limit(rate: Option<NonZeroU64>, limit: Option<NonZeroU64>) -> bool {
+    limit.is_some_and(|max| rate.is_none_or(|value| value > max))
+}
+
+fn no_compatible_stream() -> Json<Value> {
+    Json(json!({"MediaSources":[],"ErrorCode":"NoCompatibleStream"}))
+}
+
 async fn negotiate(
     pool: &PgPool,
     session: &Session,
+    access: Access,
     item: Uuid,
     query: Options,
     body: Options,
@@ -170,19 +225,31 @@ async fn negotiate(
         .or(body.enable_direct_stream)
         .unwrap_or(true);
     if !play && !stream {
-        return Ok(Json(
-            json!({"MediaSources":[],"ErrorCode":"NoCompatibleStream"}),
-        ));
+        return Ok(no_compatible_stream());
     }
+    let limit = ceiling(
+        pool,
+        session.user_id,
+        access,
+        query.max_streaming_bitrate,
+        body.max_streaming_bitrate,
+    )
+    .await?;
     let ids = sources.iter().map(|s| s.id).collect::<Vec<_>>();
     let tracks = sources::streams(pool, session.user_id, &ids)
         .await
         .map_err(database)?;
     let mut list = Vec::new();
+    let mut over_limit = false;
     for file in sources {
         let Some(container) = container(&file.relative_path) else {
             continue;
         };
+        let rate = source_rate(&file);
+        if exceeds_limit(rate, limit) {
+            over_limit = true;
+            continue;
+        }
         let streams = subtitles::available(pool, session.user_id, item, &file, &tracks).await?;
         list.push(json!({
             "Id":file.id.simple().to_string(),
@@ -191,11 +258,15 @@ async fn negotiate(
             "Protocol":"File","Type":"Default","VideoType":"VideoFile",
             "SupportsDirectPlay":play,"SupportsDirectStream":stream,"SupportsTranscoding":false,
             "IsRemote":false,"Size":file.byte_length,
+            "Bitrate":rate.map(NonZeroU64::get),
             "RunTimeTicks":file.duration_ns.map(|n|n/100),
             "MediaStreams":streams
         }));
     }
     if list.is_empty() {
+        if over_limit {
+            return Ok(no_compatible_stream());
+        }
         return Err(StatusCode::NOT_FOUND);
     }
     let id = progress::reserve(pool, session.user_id, session.id, item)
@@ -255,6 +326,7 @@ fn container(path: &str) -> Option<&'static str> {
 
 async fn video(target: Target, headers: HeaderMap, method: Method) -> ApiResult<Response> {
     let Target {
+        access,
         pool,
         session,
         item,
@@ -280,6 +352,17 @@ async fn video(target: Target, headers: HeaderMap, method: Method) -> ApiResult<
         .any(|name| !name.eq_ignore_ascii_case(format))
     {
         return Err(StatusCode::NOT_FOUND);
+    }
+    let limit = ceiling(
+        &pool,
+        session.user_id,
+        access,
+        options.max_streaming_bitrate,
+        None,
+    )
+    .await?;
+    if exceeds_limit(source_rate(&file), limit) {
+        return Err(StatusCode::FORBIDDEN);
     }
     let length = file.byte_length as u64;
     let request = gms_store::slots::Request {

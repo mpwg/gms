@@ -15,7 +15,7 @@ Direct Play supports [external subtitles](docs/development.md#external-subtitles
 
 [Seerr](docs/development.md#seerr) can sign in and scan explicitly shared libraries. Its Jellyfin web links return 404 because GMS has no web player.
 
-Administrators can [limit simultaneous playback](docs/development.md#streaming-limits) per account. Seeking reuses the same slot.
+Administrators can [limit simultaneous playback and remote bitrate](docs/development.md#streaming-limits) per account. Seeking reuses the same slot.
 
 ## Build and test
 

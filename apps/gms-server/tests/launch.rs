@@ -61,3 +61,16 @@ fn bad_database_url_is_not_printed() {
         assert!(!String::from_utf8_lossy(bytes).contains("private-marker"));
     }
 }
+
+#[test]
+fn invalid_home_networks_stop_startup_before_contacting_the_database() {
+    let output = Command::new(env!("CARGO_BIN_EXE_gms-server"))
+        .env("DATABASE_URL", "postgresql://localhost:invalid/postgres")
+        .env("GMS_HOME_NETWORKS", "0.0.0.0/0,private-marker")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("GMS_HOME_NETWORKS"));
+    assert!(!stderr.contains("private-marker"));
+}

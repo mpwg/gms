@@ -20,6 +20,8 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "playback/bitrate.rs"]
+mod bitrate;
 #[path = "../../../xtask/src/bin/fixtures/clips.rs"]
 mod clips;
 #[path = "playback/embedded_mkv.rs"]

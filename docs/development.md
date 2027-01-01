@@ -522,8 +522,24 @@ PUT. Use a positive integer or `null` to remove that particular limit.
 ```
 
 `MaxStreams` counts active playbacks across all devices and access routes.
-`RemoteBitrate` stores a per-stream ceiling in bits per second. Rate
-enforcement for a running server is still in development.
+`RemoteBitrate` limits each remote stream in bits per second. GMS treats
+all connections as remote by default, including loopback. Set
+`GMS_HOME_NETWORKS` to a comma-separated list of directly connected
+private or loopback CIDRs, for example `192.168.10.0/24,10.1.2.0/24`.
+Use network addresses with no host bits set. The server rejects ranges
+that overlap Tailscale addresses. It uses the TCP peer and ignores
+forwarding headers. Keep proxies and gateways that also forward remote
+requests outside these ranges.
+
+PlaybackInfo applies the lowest positive limit from the account, query
+and request body (`MaxStreamingBitrate`). Client limits also apply at
+home. GMS rounds each file's average bitrate up to the next whole bit
+per second. With a limit, an unknown duration or excessive rate rules
+out that file. If no file qualifies, PlaybackInfo reports
+`NoCompatibleStream`. Direct file requests recheck the account limit
+even with a known source ID. This is a selection rule for original
+files. It does not cap short traffic bursts or generate a lower-rate
+version.
 
 Login, PlaybackInfo, HEAD and unsatisfiable ranges consume no slots.
 The first successful media GET or start notification claims a slot.
