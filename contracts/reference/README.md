@@ -42,6 +42,8 @@ The [setup and sign-in matrix](accounts.md) covers the wizard, two roles,
 disabled accounts and logout. It lists remaining differences by operation.
 The [long movie test](resume.md) uses a separate library for playback
 position checks after a restart.
+The [collections and playlists comparison](lists.md) covers ordering,
+permissions, repeated changes and membership reads.
 
 The [reference trace](jellyfin-12.4.json) combines selected JSON fields and
 headers from repeated HTTP observations of the unmodified Linux arm64

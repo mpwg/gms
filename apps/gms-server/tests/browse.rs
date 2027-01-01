@@ -23,12 +23,16 @@ use uuid::Uuid;
 
 #[path = "browse/ancestors.rs"]
 mod ancestors;
+#[path = "browse/collections.rs"]
+mod collections;
 #[path = "browse/counts.rs"]
 mod counts;
 #[path = "browse/facets.rs"]
 mod facets;
 #[path = "browse/latest.rs"]
 mod latest;
+#[path = "browse/playlists.rs"]
+mod playlists;
 #[path = "browse/selection.rs"]
 mod selection;
 #[path = "browse/suggestions.rs"]
@@ -621,4 +625,50 @@ async fn every_route_requires_a_session_and_rejects_malformed_input(pool: PgPool
         )
         .await;
     }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn collection_parent_excludes_unavailable_members_before_paging_and_count(pool: PgPool) {
+    use gms_store::collections::{self as sets, Change};
+    let c = Catalog::new(&pool).await;
+    let visible = c.library(&pool, "movies", "Films", true).await;
+    let private = c.library(&pool, "movies", "Unshared", false).await;
+    let first = playable(&pool, visible, Item::Movie, "Indigo").await;
+    let second = playable(&pool, visible, Item::Movie, "Azure").await;
+    let hidden = playable(&pool, private, Item::Movie, "Amber").await;
+    playable(&pool, visible, Item::Movie, "Not a member").await;
+    let set = sets::create(
+        &pool,
+        c.admin,
+        "Practice films",
+        &[hidden, first, second],
+        false,
+    )
+    .await
+    .unwrap();
+    let path = format!("/Items?parentId={set}&limit=1");
+    let page = c.read(&path).await;
+    assert_eq!(page["TotalRecordCount"], 2);
+    assert_eq!(page["Items"][0]["Name"], "Indigo");
+    assert_eq!(
+        c.read(&format!("{path}&startIndex=1")).await["Items"][0]["Name"],
+        "Azure"
+    );
+    let sorted = c
+        .read(&format!("{path}&recursive=true&sortBy=SortName"))
+        .await;
+    assert_eq!(sorted["Items"][0]["Name"], "Azure");
+    assert_eq!(sorted["TotalRecordCount"], 2);
+    sets::change(&pool, c.admin, set, &[first], Change::Remove)
+        .await
+        .unwrap();
+    let page = c.read(&path).await;
+    assert_eq!(page["TotalRecordCount"], 1);
+    assert_eq!(page["Items"][0]["Name"], "Azure");
+    assert_eq!(c.read(&format!("/Items/{first}")).await["Name"], "Indigo");
+    accounts::set_grant(&pool, c.admin, c.reader, visible, false)
+        .await
+        .unwrap();
+    assert_eq!(c.read(&path).await["TotalRecordCount"], 0);
 }

@@ -3,9 +3,11 @@
 //! Authenticated library views and catalog queries for movies and shows.
 
 mod ancestors;
+mod collections;
 mod facets;
 pub(super) mod inventory;
 mod latest;
+mod playlists;
 mod selection;
 mod suggestions;
 
@@ -45,6 +47,7 @@ pub fn routes(pool: &PgPool) -> Router<PgPool> {
         .route("/Items/Root", get(root))
         .route("/Items/Counts", get(counts))
         .merge(facets::routes())
+        .merge(collections::routes())
         .route(
             "/Items/Latest",
             get(latest::get).layer(from_fn_with_state(pool.clone(), inventory::latest)),
@@ -75,6 +78,7 @@ pub fn routes(pool: &PgPool) -> Router<PgPool> {
         .merge(crate::posters::routes())
         .merge(crate::next_up::routes())
         .route_layer(map_response(catalog_error))
+        .merge(playlists::routes())
 }
 
 // Jellyfin 12.4.0 returns the same problem details for absent and denied items.
@@ -581,7 +585,8 @@ impl Catalog {
             .items
             .into_iter()
             .map(|entry| {
-                let data = personal.remove(&entry.id);
+                // A playlist can include the same title more than once.
+                let data = personal.get(&entry.id).cloned();
                 let mut result = self.present(&entry);
                 if let Some(data) = data {
                     result["UserData"] = crate::user_data::dto(data);

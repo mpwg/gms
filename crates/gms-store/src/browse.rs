@@ -61,7 +61,7 @@ pub struct Filter<'a> {
     pub is_favorite: Option<bool>,
     /// Require a scheduled episode and order releases chronologically.
     pub upcoming: bool,
-    /// A library, series or season. Without a parent all levels are eligible.
+    /// A library, series, season or collection. Without a parent all levels are eligible.
     pub parent_id: Option<Uuid>,
     pub series_id: Option<Uuid>,
     pub season_id: Option<Uuid>,
@@ -124,7 +124,7 @@ pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Res
     // predicate, especially the different UUIDs that constrain an episode.
     let mut query = QueryBuilder::<Postgres>::new(
         "WITH visible AS (
-             SELECT i.*,
+             SELECT i.*, membership.position AS collection_position,
                     gms_item_sort_name(i.kind,i.index_number,i.parent_index_number,i.name,m.sort_title) AS sort_name,
                     coalesce(m.genres,'{}'::text[]) AS genres,
                     coalesce(m.year,extract(year FROM i.premiere_at AT TIME ZONE 'UTC')::integer)
@@ -133,8 +133,11 @@ pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Res
     );
     query.push_bind(actor).push(
         ") i LEFT JOIN LATERAL gms_item_categories(i.id,i.library_id,i.kind) m
-           ON i.kind IN ('movie','series') WHERE true",
+           ON i.kind IN ('movie','series')
+           LEFT JOIN collection_members membership ON membership.item_id=i.id
+                AND membership.collection_id=",
     );
+    query.push_bind(filter.parent_id).push(" WHERE true");
     restrict_items(&mut query, actor, filter);
     query.push("), matches AS (SELECT * FROM visible WHERE true");
     restrict_categories(&mut query, filter);
@@ -147,6 +150,9 @@ pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Res
     }
     if filter.upcoming {
         query.push("premiere_at, ");
+    }
+    if filter.parent_id.is_some() {
+        query.push("collection_position, ");
     }
     query
         .push(
@@ -190,16 +196,17 @@ fn restrict_items(query: &mut QueryBuilder<Postgres>, actor: Uuid, filter: &Filt
             .push_bind(number);
     }
     if let Some(parent) = filter.parent_id {
+        query.push(" AND (membership.item_id IS NOT NULL OR ");
         if filter.recursive {
             query
-                .push(" AND ")
                 .push_bind(parent)
                 .push(" IN (i.parent_id,i.library_id,i.series_id)");
         } else {
             query
-                .push(" AND coalesce(i.parent_id,i.library_id) = ")
+                .push("coalesce(i.parent_id,i.library_id) = ")
                 .push_bind(parent);
         }
+        query.push(")");
     }
     if let Some(term) = filter.search_term {
         query

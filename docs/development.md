@@ -433,6 +433,20 @@ genre name or year filter.
 The [comparison notes](../contracts/reference/catalog.md#filter-choices-and-virtual-folders)
 list the supported fields and known differences.
 
+## Collections and playlists
+
+Administrators can create collections of movies and series through
+`POST /Collections`. Use the new ID as `parentId` in `GET /Items`.
+Adding a title twice keeps one membership. Removing a member leaves
+its catalog record and media files untouched.
+
+Users can create playlists with `POST /Playlists`, read their contents
+through `GET /Playlists/{playlistId}/Items` and grant read or edit access.
+Playlists allow duplicates. Only the owner can change a playlist's name,
+public visibility or shares. An editor can rearrange the titles they
+can see. A share does not give access to a library. See the
+[API checks](../contracts/reference/lists.md) for examples and differences.
+
 ## Library administration
 
 Open **Libraries** and select an existing library. **Review assignments**
