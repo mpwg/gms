@@ -2,7 +2,7 @@
 
 //! Local HTTP contracts for #43, based on the Jellyfin OpenAPI 12.4.0
 //! PlaybackStartInfo, PlaybackProgressInfo, PlaybackStopInfo and UserItemDataDto
-//! schemas at https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json.
+//! schemas and GetResumeItems at https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json.
 //! The ordering guarantees are GMS requirements, not reference observations.
 
 use axum::{
@@ -328,12 +328,14 @@ async fn progress_endpoints_reject_missing_auth_invalid_input_and_spoofed_identi
     )
     .await;
     let ping = format!("/Sessions/Playing/Ping?PlaySessionId={play}");
-    for path in [RESUME, &ping] {
+    for path in [RESUME, &ping, "/UserItems/Resume?imageTypeLimit=-1"] {
         request(app, None, path, None, StatusCode::UNAUTHORIZED).await;
     }
     for path in [
         "/UserItems/Resume?StartIndex=-1",
         "/UserItems/Resume?userId=bad",
+        "/UserItems/Resume?enableImages=bad",
+        "/UserItems/Resume?EnableUserData=bad",
         "/Sessions/Playing/Ping",
         "/Sessions/Playing/Ping?playSessionId=bad",
     ] {
@@ -341,6 +343,10 @@ async fn progress_endpoints_reject_missing_auth_invalid_input_and_spoofed_identi
     }
     for path in [
         format!("{RESUME}?UserId={}", fixture.admin),
+        format!(
+            "{RESUME}?userId={}&enableUserData=false&enableImages=false",
+            fixture.admin
+        ),
         format!("{ping}&userId={}", fixture.admin),
     ] {
         request(app, viewer, &path, None, StatusCode::FORBIDDEN).await;
@@ -412,6 +418,7 @@ async fn resume_filters_and_pages_the_distinct_editions_of_one_item(pool: PgPool
     fixture.report(START, broadcast, None).await;
     fixture.report(STOP, broadcast, Some(MINUTE)).await;
     let first = fixture.edition;
+    let first_file = fixture.file;
     let mut db = pool.acquire().await.unwrap();
     let root = catalog::register_root(&mut db, fixture.library, "/fixture")
         .await
@@ -459,6 +466,34 @@ async fn resume_filters_and_pages_the_distinct_editions_of_one_item(pool: PgPool
         latest["Items"][0]["UserData"]["PlaybackPositionTicks"],
         2 * MINUTE
     );
+    assert_eq!(
+        latest["Items"][1]["UserData"]["PlaybackPositionTicks"],
+        MINUTE
+    );
+    let hidden = request(
+        &fixture.app,
+        viewer,
+        &format!("{RESUME}?enableUserData=false"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(hidden["TotalRecordCount"], 2);
+    assert_eq!(hidden["Items"].as_array().unwrap().len(), 2);
+    for (index, file) in [fixture.file, first_file].into_iter().enumerate() {
+        let item = &hidden["Items"][index];
+        assert!(item.get("UserData").is_none());
+        assert_eq!(item["MediaSources"][0]["Id"], file.simple().to_string());
+    }
+    let restored = request(
+        &fixture.app,
+        viewer,
+        &format!("{RESUME}?EnableUserData=true"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(restored, latest);
     for query in [
         "SearchTerm=Unrelated",
         "ParentId=00000000000000000000000000000000",

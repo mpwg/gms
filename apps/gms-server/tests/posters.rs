@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! #41 T3. Local tests of GetItems, GetNextUp, GetItemImage and HeadItemImage from Jellyfin
+//! #41 T3, #43. Local tests of GetItems, GetNextUp, GetResumeItems,
+//! GetItemImage and HeadItemImage from Jellyfin
 //! OpenAPI 12.4.0 (https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json).
 //! GMS requires a session for both methods to enforce library grants.
 //! RFC 9110 §9.3.2 requires HEAD to omit the image body.
@@ -14,7 +15,8 @@ use gms_store::{
     accounts,
     catalog::{self, Item},
     posters::{self, SaveError},
-    sessions::{self, Device},
+    progress::{self, Event, Playback},
+    sessions::{self, Device, Login},
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -99,7 +101,7 @@ struct Catalog {
     library: Uuid,
     movie: Uuid,
     file: Uuid,
-    token: String,
+    login: Login,
 }
 
 impl Catalog {
@@ -112,7 +114,7 @@ impl Catalog {
         let reader = accounts::create_user(pool, admin, "Reader", password.clone())
             .await
             .unwrap();
-        let token = sessions::authenticate(
+        let login = sessions::authenticate(
             pool,
             "Reader",
             password,
@@ -122,8 +124,7 @@ impl Catalog {
             },
         )
         .await
-        .unwrap()
-        .token;
+        .unwrap();
         let library = sqlx::query_scalar(
             "INSERT INTO libraries(kind,name) VALUES ('movies','Cinema') RETURNING id",
         )
@@ -155,12 +156,12 @@ impl Catalog {
             library,
             movie,
             file,
-            token,
+            login,
         }
     }
 
     async fn read(&self, method: &str, path: &str, status: StatusCode) -> (HeaderMap, Vec<u8>) {
-        request(&self.app, Some(&self.token), method, path, status).await
+        request(&self.app, Some(&self.login.token), method, path, status).await
     }
 }
 
@@ -189,7 +190,7 @@ async fn poster_tag_tracks_content(pool: PgPool) {
     assert_ne!(tag, updated);
 }
 
-// GetItems limits the number of images per type and selects output types
+// GetItems and GetResumeItems limit images per type and select output types
 // independently of the items returned. GMS also applies this to item details.
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
@@ -198,6 +199,21 @@ async fn image_filters_control_primary_tags_without_hiding_the_item(pool: PgPool
     posters::save(&mut pool.acquire().await.unwrap(), c.movie, &png())
         .await
         .unwrap();
+    let session_id = c.login.session.id;
+    let playback = Playback {
+        actor: c.reader,
+        session_id,
+        play_session_id: progress::reserve(&pool, c.reader, session_id, c.movie)
+            .await
+            .unwrap(),
+        item_id: c.movie,
+        file_id: c.file,
+    };
+    assert!(
+        progress::report(&pool, playback, Event::Start(Some(600_000_000)))
+            .await
+            .unwrap()
+    );
     for (params, expect_primary) in [
         ("enableImageTypes=Primary", true),
         ("EnableImageTypes=Backdrop%2CPrimary&ImageTypeLimit=1", true),
@@ -208,7 +224,8 @@ async fn image_filters_control_primary_tags_without_hiding_the_item(pool: PgPool
     ] {
         let detail = format!("/Items/{}?{params}", c.movie);
         let list = format!("/Items?recursive=true&{params}");
-        for path in [list, detail] {
+        let resume = format!("/UserItems/Resume?{params}");
+        for path in [list, detail, resume] {
             let (_, body) = c.read("GET", &path, StatusCode::OK).await;
             let result: Value = serde_json::from_slice(&body).unwrap();
             let item = result.get("Items").map_or(&result, |items| &items[0]);
@@ -220,13 +237,26 @@ async fn image_filters_control_primary_tags_without_hiding_the_item(pool: PgPool
             }
         }
     }
+    accounts::set_grant(&pool, c.admin, c.reader, c.library, false)
+        .await
+        .unwrap();
+    let (_, bytes) = c
+        .read(
+            "GET",
+            "/UserItems/Resume?enableUserData=false&enableImageTypes=Primary",
+            StatusCode::OK,
+        )
+        .await;
+    let denied: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(denied["TotalRecordCount"], 0);
+    assert!(denied["Items"].as_array().unwrap().is_empty());
 }
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
 async fn image_type_limits_must_fit_a_nonnegative_int32(pool: PgPool) {
     let c = Catalog::new(&pool).await;
-    for path in ["/Items", "/Shows/NextUp"] {
+    for path in ["/Items", "/Shows/NextUp", "/UserItems/Resume"] {
         for params in ["imageTypeLimit=-1", "ImageTypeLimit=2147483648"] {
             c.read("GET", &format!("{path}?{params}"), StatusCode::BAD_REQUEST)
                 .await;

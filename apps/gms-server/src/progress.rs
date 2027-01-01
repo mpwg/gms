@@ -13,14 +13,13 @@ use axum::{
 use gms_store::{
     browse,
     progress::{self, Event, Playback},
-    startup,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{ApiResult, account_status, sessions};
+use crate::{ApiResult, browse::Catalog, sessions};
 
 pub fn routes() -> Router<PgPool> {
     Router::new()
@@ -55,14 +54,6 @@ struct Options {
     user_id: Option<Uuid>,
     #[serde(alias = "PlaySessionId")]
     play_session_id: Option<Uuid>,
-    #[serde(alias = "StartIndex", default)]
-    start_index: u32,
-    #[serde(alias = "Limit")]
-    limit: Option<u32>,
-    #[serde(alias = "SearchTerm")]
-    search_term: Option<String>,
-    #[serde(alias = "ParentId")]
-    parent_id: Option<Uuid>,
 }
 
 struct Viewer {
@@ -82,15 +73,6 @@ impl FromRequestParts<PgPool> for Viewer {
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         if options.user_id.is_some_and(|id| id != session.user_id) {
             return Err(StatusCode::FORBIDDEN);
-        }
-        if options.start_index > i32::MAX as u32
-            || options.limit.is_some_and(|n| n > i32::MAX as u32)
-            || options
-                .search_term
-                .as_deref()
-                .is_some_and(|term| term.contains('\0'))
-        {
-            return Err(StatusCode::BAD_REQUEST);
         }
         Ok(Self {
             pool: pool.clone(),
@@ -171,11 +153,11 @@ struct ResumePage {
     start_index: u32,
 }
 
-async fn resume(viewer: Viewer) -> ApiResult<Json<ResumePage>> {
-    let positions = progress::resume(&viewer.pool, viewer.actor)
+async fn resume(catalog: Catalog) -> ApiResult<Json<ResumePage>> {
+    let positions = progress::resume(&catalog.pool, catalog.actor)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let start_index = viewer.options.start_index;
+    let start_index = catalog.options.start_index;
     if positions.is_empty() {
         return Ok(Json(ResumePage {
             items: Vec::new(),
@@ -183,42 +165,44 @@ async fn resume(viewer: Viewer) -> ApiResult<Json<ResumePage>> {
             start_index,
         }));
     }
-    let server = startup::settings(&viewer.pool)
-        .await
-        .map_err(account_status)?
-        .id;
     let ids: Vec<_> = positions.iter().map(|position| position.item_id).collect();
     let filter = browse::Filter {
         ids: &ids,
-        parent_id: viewer.options.parent_id.filter(|id| *id != server),
-        search_term: viewer.options.search_term.as_deref(),
+        parent_id: catalog.parent_id(),
+        search_term: catalog.options.search_term.as_deref(),
         recursive: true,
         ..browse::Filter::default()
     };
     // Load titles once, then retain confirmation order and one row per cut.
-    let entries: HashMap<_, _> = browse::items(&viewer.pool, viewer.actor, &filter)
+    let entries: HashMap<_, _> = browse::items(&catalog.pool, catalog.actor, &filter)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .items
         .into_iter()
-        .map(|entry| (entry.id, crate::browse::item(entry, server)))
+        .map(|entry| (entry.id, entry))
         .collect();
     let matches: Vec<_> = positions
         .into_iter()
-        .filter_map(|position| entries.get(&position.item_id).map(|item| (position, item)))
+        .filter_map(|position| {
+            entries
+                .get(&position.item_id)
+                .map(|entry| (position, entry))
+        })
         .collect();
     let total_record_count = matches.len();
     let items = matches
         .into_iter()
         .skip(start_index as usize)
-        .take(viewer.options.limit.unwrap_or(u32::MAX) as usize)
-        .map(|(position, item)| {
-            let mut item = item.clone();
-            item["UserData"] = json!({
-                "Key":position.edition_id.simple().to_string(),
-                "ItemId":position.item_id.simple().to_string(),
-                "PlaybackPositionTicks":position.position_ticks,
-            });
+        .take(catalog.options.limit.unwrap_or(u32::MAX) as usize)
+        .map(|(position, entry)| {
+            let mut item = catalog.present(entry);
+            if catalog.include_user_data() {
+                item["UserData"] = json!({
+                    "Key":position.edition_id.simple().to_string(),
+                    "ItemId":position.item_id.simple().to_string(),
+                    "PlaybackPositionTicks":position.position_ticks,
+                });
+            }
             item["MediaSources"] = json!([{"Id":position.file_id.simple().to_string()}]);
             item
         })

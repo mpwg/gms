@@ -63,7 +63,7 @@ pub(super) struct Options {
     #[serde(alias = "UserId")]
     user_id: Option<Uuid>,
     #[serde(alias = "SearchTerm")]
-    search_term: Option<String>,
+    pub(super) search_term: Option<String>,
     #[serde(alias = "IncludeItemTypes")]
     include_item_types: Option<String>,
     #[serde(alias = "ParentId")]
@@ -203,23 +203,6 @@ fn summary(entry: &Entry) -> Value {
     })
 }
 
-pub(crate) fn item(entry: Entry, server: Uuid) -> Value {
-    let mut result = summary(&entry);
-    result["ServerId"] = json!(id(server));
-    result["ParentId"] = json!(id(entry.parent_id.unwrap_or(entry.library_id)));
-    result["SeriesId"] = json!(entry.series_id.map(id));
-    result["SeasonId"] = json!(entry.season_id.map(id));
-    result["SeriesName"] = json!(entry.series_name);
-    result["SeasonName"] = json!(entry.season_name);
-    if let Some(date) = entry.premiere_date {
-        result["PremiereDate"] = json!(date);
-    }
-    if let Some(tag) = entry.primary_tag {
-        result["ImageTags"] = json!({"Primary":id(tag)});
-    }
-    result
-}
-
 fn unavailable(_: sqlx::Error) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
@@ -286,8 +269,8 @@ async fn details(catalog: Catalog, requested: RequestedId) -> ApiResult<Json<Val
         .await
         .map_err(unavailable)?
     {
-        let mut result = catalog.present(entry);
-        if catalog.options.enable_user_data != Some(false) {
+        let mut result = catalog.present(&entry);
+        if catalog.include_user_data() {
             let data = user_data::get(&catalog.pool, catalog.actor, requested)
                 .await
                 .map_err(unavailable)?
@@ -312,11 +295,27 @@ impl Catalog {
             .filter(|&parent| parent != self.server)
     }
 
-    fn present(&self, mut entry: Entry) -> Value {
-        if !self.include_primary {
-            entry.primary_tag = None;
+    pub(super) fn include_user_data(&self) -> bool {
+        self.options.enable_user_data != Some(false)
+    }
+
+    pub(super) fn present(&self, entry: &Entry) -> Value {
+        let mut result = summary(entry);
+        result["ServerId"] = json!(id(self.server));
+        result["ParentId"] = json!(id(entry.parent_id.unwrap_or(entry.library_id)));
+        result["SeriesId"] = json!(entry.series_id.map(id));
+        result["SeasonId"] = json!(entry.season_id.map(id));
+        result["SeriesName"] = json!(entry.series_name);
+        result["SeasonName"] = json!(entry.season_name);
+        if let Some(date) = &entry.premiere_date {
+            result["PremiereDate"] = json!(date);
         }
-        item(entry, self.server)
+        if self.include_primary
+            && let Some(tag) = entry.primary_tag
+        {
+            result["ImageTags"] = json!({"Primary":id(tag)});
+        }
+        result
     }
 
     async fn libraries(&self) -> ApiResult<Vec<Library>> {
@@ -327,7 +326,7 @@ impl Catalog {
 
     pub(super) async fn page(&self, page: browse::Page) -> ApiResult<Json<ItemPage>> {
         let mut personal = HashMap::new();
-        if self.options.enable_user_data != Some(false) && !page.items.is_empty() {
+        if self.include_user_data() && !page.items.is_empty() {
             let ids: Vec<_> = page.items.iter().map(|entry| entry.id).collect();
             let data = user_data::for_items(&self.pool, self.actor, &ids)
                 .await
@@ -339,7 +338,7 @@ impl Catalog {
             .into_iter()
             .map(|entry| {
                 let data = personal.remove(&entry.id);
-                let mut result = self.present(entry);
+                let mut result = self.present(&entry);
                 if let Some(data) = data {
                     result["UserData"] = crate::user_data::dto(data);
                 }
