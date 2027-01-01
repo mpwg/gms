@@ -38,8 +38,20 @@ Run the [Radarr](../crates/gms-store/tests/managed.rs) and
 [Sonarr](../crates/gms-store/tests/managed_shows.rs) tests against a
 disposable PostgreSQL 19 cluster with `cargo test --locked -p gms-store
 --test managed --test managed_shows -- --ignored`. They exercise imports
-from synthetic response bodies. Automatic refresh, replacement and
-withdrawal of an earlier assignment need separate verification.
+from synthetic response bodies. [HTTP tests](../apps/gms-server/tests/managed_playback.rs)
+check the original bytes and ranges for two instances with identical
+remote IDs and paths. A missing mapping leaves the catalog entry hidden.
+
+A confirmed absence withdraws the link, even when another scan finds
+the old file on disk. Existing playback history stays attached to its
+original source. A new scanned identity starts a separate cut. An
+administrator can call `managed::confirm_cut` to establish that the current
+replacement has the same cut as an earlier file of the same item. A
+replacement with its own playback history cannot be merged this way.
+The [replacement tests](../crates/gms-store/tests/managed_replacement.rs)
+check two different users' positions. The [withdrawal tests](../crates/gms-store/tests/managed_retirement.rs)
+also cover an upgrade from schema 22 and late playback reports when two
+episodes share a file.
 
 ## Built-in Jellyfin connection
 
@@ -107,5 +119,8 @@ Only the air date supplies an [episode's year](https://kodi.wiki/view/NFO_files/
 IDs inside actor details do not describe the item. Conflicting provider
 IDs remain visible. Inconsistent titles or dates require review. The
 reader rejects DTDs, external entities and multi-episode documents.
-Automatic sidecar discovery and storing review decisions are separate
-from parsing.
+The [sidecar reader](../crates/gms-store/src/sidecars.rs) uses the media
+root's no-follow file operations for the matching `.nfo`, optional
+`movie.nfo` in a film folder and explicit `tvshow.nfo` in a series folder.
+It limits bytes while reading. An unavailable directory is distinct
+from an absent sidecar. Storing review decisions is a separate step.

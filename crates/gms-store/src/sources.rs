@@ -46,7 +46,7 @@ pub async fn available(
                 f.byte_length,f.modified_ns,f.duration_ns
          FROM gms_readable_libraries($1) l
          JOIN editions e ON e.library_id=l.id
-         JOIN edition_files m ON m.edition_id=e.id
+         JOIN gms_active_files m ON m.edition_id=e.id
          JOIN media_files f ON f.id=m.file_id
          JOIN media_roots r ON r.id=f.root_id
          WHERE e.item_id=$2 AND ($3::uuid IS NULL OR f.id=$3)
@@ -68,6 +68,7 @@ pub async fn streams(pool: &PgPool, actor: Uuid, files: &[Uuid]) -> sqlx::Result
          JOIN media_files f ON f.library_id=l.id
          JOIN tracks t ON t.file_id=f.id
          WHERE f.id=ANY($2) AND f.available AND NOT f.needs_review
+           AND EXISTS(SELECT FROM gms_active_files a WHERE a.file_id=f.id)
          ORDER BY t.file_id,t.number",
     )
     .bind(actor)

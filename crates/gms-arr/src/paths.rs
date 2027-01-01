@@ -2,7 +2,8 @@
 
 use crate::SnapshotError;
 
-pub(crate) fn relative_path(path: &str) -> Result<(), SnapshotError> {
+/// Validate a relative path from a Unix media root without normalizing it.
+pub fn relative_path(path: &str) -> Result<(), SnapshotError> {
     // Validate before passing these strings to Path, which normalizes
     // repeated separators and some dot components.
     if path.chars().any(|c| c.is_control() || c == '\\')

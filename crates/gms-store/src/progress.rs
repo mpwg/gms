@@ -66,7 +66,7 @@ pub async fn reserve(
          JOIN items i ON i.library_id = l.id
          WHERE s.user_id = $1 AND s.id = $2 AND s.revoked_at IS NULL AND s.expires_at > now()
            AND i.id = $3 AND EXISTS (
-               SELECT FROM editions e JOIN edition_files ef ON ef.edition_id = e.id
+               SELECT FROM editions e JOIN gms_active_files ef ON ef.edition_id = e.id
                JOIN media_files f ON f.id = ef.file_id
                WHERE e.item_id = i.id AND f.available AND NOT f.needs_review
            )
@@ -98,11 +98,11 @@ pub async fn report(pool: &PgPool, play: Playback, event: Event) -> sqlx::Result
         "SELECT e.id, f.duration_ns FROM sessions s
          JOIN gms_readable_libraries($1) l ON true
          JOIN editions e ON e.library_id = l.id
-         JOIN edition_files ef ON ef.edition_id = e.id
+         JOIN gms_active_files ef ON ef.edition_id = e.id
          JOIN media_files f ON f.id = ef.file_id
          WHERE s.user_id = $1 AND s.id = $2 AND s.revoked_at IS NULL AND s.expires_at > now()
            AND e.item_id = $3 AND f.id = $4 AND f.available AND NOT f.needs_review
-         ORDER BY e.id FOR NO KEY UPDATE OF e FOR SHARE OF s",
+         ORDER BY e.id FOR NO KEY UPDATE OF e FOR SHARE OF s, ef",
     )
     .bind(play.actor)
     .bind(play.session_id)
@@ -225,8 +225,10 @@ pub async fn ping(
         "UPDATE playback_sessions p SET last_seen_at = clock_timestamp()
          FROM sessions s JOIN gms_readable_libraries($1) l ON true
          JOIN media_files f ON f.library_id = l.id
+         JOIN gms_active_files a ON a.file_id = f.id
          WHERE s.user_id = $1 AND s.id = $2 AND s.revoked_at IS NULL AND s.expires_at > now()
            AND p.id = $3 AND p.session_id = s.id AND p.file_id = f.id AND p.state = 'active'
+           AND p.edition_id = a.edition_id
            AND f.available AND NOT f.needs_review",
     )
     .bind(actor)

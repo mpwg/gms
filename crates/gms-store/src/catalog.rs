@@ -135,7 +135,7 @@ pub async fn choices(
     sqlx::query_as(
         "SELECT e.id AS edition_id, e.name AS edition_name, f.id AS file_id,
                 f.root_id, f.relative_path
-         FROM editions e JOIN edition_files ef ON e.id=ef.edition_id
+         FROM editions e JOIN gms_active_files ef ON e.id=ef.edition_id
          JOIN media_files f ON f.id=ef.file_id
          WHERE e.library_id=$1 AND e.item_id=$2 AND f.available
          ORDER BY e.name, f.id",

@@ -118,10 +118,16 @@ async fn locked_roots(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(Error::Invalid)?;
-    let roots = sqlx::query_as("SELECT root_id,remote FROM managed_roots WHERE instance_id=$1")
-        .bind(instance)
-        .fetch_all(&mut **tx)
-        .await?;
+    // Scans publish under the root lock. Always lock roots in the same
+    // order before either operation takes individual file locks.
+    let roots = sqlx::query_as(
+        "SELECT m.root_id,m.remote FROM managed_roots m
+            JOIN media_roots r ON r.id=m.root_id WHERE m.instance_id=$1
+            ORDER BY r.id FOR NO KEY UPDATE OF r",
+    )
+    .bind(instance)
+    .fetch_all(&mut **tx)
+    .await?;
     Ok((library, roots))
 }
 
@@ -261,8 +267,26 @@ impl<'a> Import<'a> {
         .await?)
     }
 
+    async fn withdraw(&mut self, item: Uuid, replacement: Option<Uuid>) -> Result<(), Error> {
+        sqlx::query(
+            "WITH old AS (
+            DELETE FROM managed_sources WHERE instance_id=$1 AND item_id=$2
+                AND file_id IS DISTINCT FROM $3 RETURNING edition_id,file_id
+        )
+        UPDATE edition_files f SET retired=true FROM old
+          WHERE f.edition_id=old.edition_id AND f.file_id=old.file_id",
+        )
+        .bind(self.instance)
+        .bind(item)
+        .bind(replacement)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
     async fn attach(&mut self, item: Uuid, source: Option<(i32, &str)>) -> Result<(), Error> {
         let Some((remote, path)) = source else {
+            self.withdraw(item, None).await?;
             self.report.absent += 1;
             return Ok(());
         };
@@ -270,9 +294,22 @@ impl<'a> Import<'a> {
             self.report.unresolved += 1;
             return Ok(());
         };
+        self.withdraw(item, Some(file)).await?;
         let db = &mut *self.tx;
-        let edition = catalog::edition(db, item, &format!("Source {}", file.simple())).await?;
-        catalog::link_file(db, edition, file).await?;
+        let approved = sqlx::query_scalar(
+            "SELECT edition_id FROM confirmed_cuts
+            WHERE instance_id=$1 AND item_id=$2 AND file_id=$3",
+        )
+        .bind(self.instance)
+        .bind(item)
+        .bind(file)
+        .fetch_optional(&mut *db)
+        .await?;
+        let edition = match approved {
+            Some(id) => id,
+            None => catalog::edition(db, item, &format!("Source {}", file.simple())).await?,
+        };
+        activate(db, edition, file).await?;
         sqlx::query("INSERT INTO managed_sources(library_id,instance_id,item_id,edition_id,file_id,remote_file_id)
            VALUES ($1,$2,$3,$4,$5,$6)
            ON CONFLICT (instance_id,item_id) DO UPDATE SET remote_file_id=EXCLUDED.remote_file_id,
@@ -359,4 +396,88 @@ pub async fn sonarr(
         }
     }
     import.finish().await
+}
+
+// Only an explicit assignment from the owning service can re-open a
+// withdrawn link. An ordinary scan or catalog insert must leave it closed.
+async fn activate(db: &mut sqlx::PgConnection, edition: Uuid, file: Uuid) -> Result<(), Error> {
+    catalog::link_file(db, edition, file).await?;
+    sqlx::query(
+        "UPDATE edition_files SET retired=false WHERE edition_id=$1 AND file_id=$2 AND retired",
+    )
+    .bind(edition)
+    .bind(file)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Confirm that the current scanned replacement belongs to an earlier
+/// cut of this item. Never move a report, or merge two played editions.
+pub async fn confirm_cut(
+    pool: &PgPool,
+    actor: Uuid,
+    instance: Uuid,
+    item: Uuid,
+    file: Uuid,
+    edition: Uuid,
+) -> Result<(), Error> {
+    let mut tx = admin_transaction(pool, actor).await?;
+    let (library, _) = locked_roots(&mut tx, instance, None).await?;
+    let current:Uuid=sqlx::query_scalar(
+        "SELECT s.edition_id FROM managed_sources s JOIN media_files f ON f.id=s.file_id
+         JOIN gms_active_files a ON a.file_id=s.file_id AND a.edition_id=s.edition_id
+         WHERE s.instance_id=$1 AND s.item_id=$2 AND s.file_id=$3 AND f.available AND NOT f.needs_review
+         FOR UPDATE OF s")
+        .bind(instance).bind(item).bind(file).fetch_optional(&mut *tx).await?.ok_or(Error::Conflict)?;
+    if current == edition {
+        return Ok(tx.commit().await?);
+    }
+    let locked: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM editions WHERE item_id=$1 AND id=ANY($2) ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(item)
+    .bind([current, edition])
+    .fetch_all(&mut *tx)
+    .await?;
+    if locked.len() != 2
+        || sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM playback_sessions WHERE edition_id=$1)
+           OR EXISTS(SELECT FROM confirmed_cuts WHERE instance_id=$2 AND item_id=$3 AND file_id=$4)
+           OR NOT EXISTS(SELECT FROM edition_files WHERE edition_id=$5 AND retired)",
+        )
+        .bind(current)
+        .bind(instance)
+        .bind(item)
+        .bind(file)
+        .bind(edition)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Err(Error::Conflict);
+    }
+    activate(&mut tx, edition, file).await?;
+    sqlx::query(
+        "INSERT INTO confirmed_cuts(library_id,instance_id,item_id,file_id,edition_id)
+        VALUES ($1,$2,$3,$4,$5)",
+    )
+    .bind(library)
+    .bind(instance)
+    .bind(item)
+    .bind(file)
+    .bind(edition)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE managed_sources SET edition_id=$3 WHERE instance_id=$1 AND item_id=$2")
+        .bind(instance)
+        .bind(item)
+        .bind(edition)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE edition_files SET retired=true WHERE edition_id=$1 AND file_id=$2")
+        .bind(current)
+        .bind(file)
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx.commit().await?)
 }

@@ -18,6 +18,7 @@ pub mod quick_connect;
 pub mod resume;
 pub mod scan;
 pub mod sessions;
+pub mod sidecars;
 pub mod sources;
 pub mod startup;
 pub mod user_data;
