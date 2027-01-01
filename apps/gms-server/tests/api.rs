@@ -33,11 +33,17 @@ async fn request(
         .await
         .unwrap();
     let status = response.status();
+    let plain_text = response
+        .headers()
+        .get("content-type")
+        .is_some_and(|v| v == "text/plain");
     let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     (
         status,
         if bytes.is_empty() {
             Value::Null
+        } else if plain_text {
+            Value::String(String::from_utf8(bytes.to_vec()).unwrap())
         } else {
             serde_json::from_slice(&bytes).unwrap()
         },
@@ -156,13 +162,78 @@ async fn invalid_setup_input_cannot_lock_out_the_first_user(pool: PgPool) {
         ("/Startup/User", json!({})),
         ("/Startup/User", json!({"Name":"Robin","Password":""})),
         ("/Startup/User", json!({"Name":"  ","Password":"pw"})),
-        ("/Startup/RemoteAccess", json!({})),
-        ("/Startup/Configuration", json!({"ServerName":7})),
+        ("/Startup/RemoteAccess", Value::Null),
+        ("/Startup/Configuration", Value::Null),
     ] {
         let (status, _) = request(&app, "POST", path, None, Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
     }
     assert!(!gms_store::accounts::configured(&pool).await.unwrap());
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn legacy_wizard_defaults_and_validation_follow_jellyfin_12_4(pool: PgPool) {
+    let app = gms_server::router(pool.clone()).await.unwrap();
+    assert_eq!(
+        request(&app, "POST", "/Startup/User", None, Some(json!({}))).await,
+        (StatusCode::BAD_REQUEST, json!("Password must not be empty"))
+    );
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            "/Startup/Configuration",
+            None,
+            Some(json!({"ServerName":7}))
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        request(&app, "GET", "/Startup/Configuration", None, None)
+            .await
+            .1,
+        json!({"ServerName":"7","UICulture":"","PreferredMetadataLanguage":"","MetadataCountryCode":""})
+    );
+    assert_eq!(
+        request(&app, "POST", "/Startup/RemoteAccess", None, Some(json!({})))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT remote_access FROM server_identity")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn login_errors_match_observed_status_and_plain_text(pool: PgPool) {
+    let app = gms_server::router(pool.clone()).await.unwrap();
+    gms_store::accounts::setup_admin(&pool, "Robin", "fixture".into())
+        .await
+        .unwrap();
+    for (header, body, expected) in [
+        (None, json!({"Username":"Robin","Pw":"fixture"}), 400),
+        (Some(CLIENT), json!({}), 400),
+        (Some(CLIENT), json!({"Username":"Robin","Pw":"bad"}), 401),
+    ] {
+        let response = request(
+            &app,
+            "POST",
+            "/Users/AuthenticateByName",
+            header,
+            Some(body),
+        )
+        .await;
+        assert_eq!(response.0, expected);
+        assert_eq!(response.1, "Error processing request.");
+    }
 }
 
 const CLIENT: &str =
@@ -304,4 +375,73 @@ async fn json_responses_include_the_reference_charset(pool: PgPool) {
         response.headers()["content-type"],
         "application/json; charset=utf-8"
     );
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn configured_wizard_routes_follow_the_observed_privilege_matrix(pool: PgPool) {
+    let app = gms_server::router(pool.clone()).await.unwrap();
+    let admin = gms_store::accounts::setup_admin(&pool, "Robin", "fixture".into())
+        .await
+        .unwrap();
+    gms_store::startup::finish(&pool, None).await.unwrap();
+    gms_store::accounts::create_user(&pool, admin, "Lee", "fixture".into())
+        .await
+        .unwrap();
+    let privileged = authorized(&login(&app, "Robin", "fixture").await.1);
+    let viewer = authorized(&login(&app, "Lee", "fixture").await.1);
+    let config = json!({"ServerName":"New Title","UICulture":"en-US","PreferredMetadataLanguage":"en","MetadataCountryCode":"US"});
+    for (method, path, input, expected) in [
+        ("POST", "/Startup/Configuration", Some(config.clone()), 204),
+        ("GET", "/Startup/Configuration", None, 200),
+        (
+            "POST",
+            "/Startup/RemoteAccess",
+            Some(json!({"EnableRemoteAccess":false})),
+            204,
+        ),
+        ("GET", "/Startup/User", None, 200),
+        ("GET", "/Startup/FirstUser", None, 200),
+        ("POST", "/Startup/User", Some(json!({})), 403),
+        ("POST", "/Startup/Complete", None, 204),
+    ] {
+        for (credentials, status) in [
+            (Some(privileged.as_str()), expected),
+            (Some(viewer.as_str()), 403),
+            (None, 401),
+        ] {
+            let (got, data) = request(&app, method, path, credentials, input.clone()).await;
+            assert_eq!(got.as_u16(), status, "{method} {path}");
+            if got == StatusCode::OK {
+                if path.ends_with("Configuration") {
+                    assert_eq!(data, config);
+                } else {
+                    assert_eq!(data, json!({"Name":"Robin"}));
+                }
+            }
+        }
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn completed_wizard_rejects_missing_dtos_with_validation_details(pool: PgPool) {
+    let app = gms_server::router(pool.clone()).await.unwrap();
+    gms_store::accounts::setup_admin(&pool, "Robin", "fixture".into())
+        .await
+        .unwrap();
+    gms_store::startup::finish(&pool, None).await.unwrap();
+    let admin = authorized(&login(&app, "Robin", "fixture").await.1);
+    for (path, field) in [
+        ("/Startup/Configuration", "startupConfiguration"),
+        ("/Startup/RemoteAccess", "startupRemoteAccessDto"),
+    ] {
+        let (status, data) = request(&app, "POST", path, Some(&admin), Some(Value::Null)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(data["status"], 400);
+        assert_eq!(
+            data["errors"][field][0],
+            format!("The {field} field is required.")
+        );
+    }
 }

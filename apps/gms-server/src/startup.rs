@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::{ApiResult, account_status};
+use crate::{ApiResult, account_status, sessions};
 use axum::{
     Json,
     extract::{State, rejection::JsonRejection},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
+    response::Result as HttpResult,
 };
 use gms_store::{
     accounts,
@@ -13,6 +14,7 @@ use gms_store::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use uuid::Uuid;
 
 type Input<T> = Result<Json<T>, JsonRejection>;
 
@@ -27,48 +29,84 @@ pub async fn public(State(pool): State<PgPool>) -> ApiResult<Json<Value>> {
     })))
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "PascalCase")]
 pub struct Configuration {
-    server_name: Option<String>,
+    #[serde(deserialize_with = "server_name")]
+    server_name: String,
     #[serde(rename = "UICulture")]
-    ui_culture: Option<String>,
-    metadata_country_code: Option<String>,
-    preferred_metadata_language: Option<String>,
+    ui_culture: String,
+    metadata_country_code: String,
+    preferred_metadata_language: String,
 }
 
-async fn unclaimed(pool: &PgPool) -> ApiResult<Settings> {
-    let settings = startup::settings(pool).await.map_err(account_status)?;
-    if settings.configured {
-        return Err(StatusCode::UNAUTHORIZED);
+// The legacy setup endpoint accepts numeric names and returns them as strings.
+fn server_name<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    match Value::deserialize(input)? {
+        Value::String(name) => Ok(name),
+        Value::Number(number) => Ok(number.to_string()),
+        Value::Null => Ok(String::new()),
+        _ => Err(serde::de::Error::custom("invalid server name")),
     }
-    Ok(settings)
 }
 
-pub async fn configuration(State(pool): State<PgPool>) -> ApiResult<Json<Configuration>> {
-    let settings = unclaimed(&pool).await?;
+async fn access(pool: &PgPool, headers: &HeaderMap) -> ApiResult<(Settings, Option<Uuid>)> {
+    let settings = startup::settings(pool).await.map_err(account_status)?;
+    if !settings.configured {
+        return Ok((settings, None));
+    }
+    let actor = sessions::current(pool, headers).await?.user_id;
+    accounts::require_admin(pool, actor)
+        .await
+        .map_err(account_status)?;
+    Ok((settings, Some(actor)))
+}
+
+pub async fn configuration(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Configuration>> {
+    let (settings, _) = access(&pool, &headers).await?;
     Ok(Json(Configuration {
-        server_name: Some(settings.server_name),
-        ui_culture: Some(settings.ui_culture),
-        metadata_country_code: Some(settings.metadata_country),
-        preferred_metadata_language: Some(settings.metadata_language),
+        server_name: settings.server_name,
+        ui_culture: settings.ui_culture,
+        metadata_country_code: settings.metadata_country,
+        preferred_metadata_language: settings.metadata_language,
     }))
+}
+
+fn required<T>(input: Input<T>, field: &str) -> HttpResult<T> {
+    match input {
+        Ok(Json(value)) => Ok(value),
+        Err(_) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "type":"https://tools.ietf.org/html/rfc9110#section-15.5.1",
+                "title":"One or more validation errors occurred.",
+                "status":400,
+                "errors":{"":["A non-empty request body is required."],
+                          (field):[format!("The {field} field is required.")]}
+            })),
+        )
+            .into()),
+    }
 }
 
 pub async fn configure(
     State(pool): State<PgPool>,
+    headers: HeaderMap,
     input: Input<Configuration>,
-) -> ApiResult<StatusCode> {
-    unclaimed(&pool).await?;
-    let Json(dto) = input.map_err(|_| StatusCode::BAD_REQUEST)?;
+) -> HttpResult<StatusCode> {
+    let (_, actor) = access(&pool, &headers).await?;
+    let dto = required(input, "startupConfiguration")?;
     startup::configure(
         &pool,
-        None,
+        actor,
         Changes {
-            server_name: dto.server_name,
-            ui_culture: dto.ui_culture,
-            metadata_country: dto.metadata_country_code,
-            metadata_language: dto.preferred_metadata_language,
+            server_name: Some(dto.server_name),
+            ui_culture: Some(dto.ui_culture),
+            metadata_country: Some(dto.metadata_country_code),
+            metadata_language: Some(dto.preferred_metadata_language),
         },
     )
     .await
@@ -76,20 +114,33 @@ pub async fn configure(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn first_user(State(pool): State<PgPool>) -> ApiResult<Json<Value>> {
-    unclaimed(&pool).await?;
-    Ok(Json(json!({"Name":""})))
+pub async fn first_user(State(pool): State<PgPool>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let (settings, _) = access(&pool, &headers).await?;
+    Ok(Json(
+        json!({"Name":settings.owner_name.unwrap_or_default()}),
+    ))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
 pub struct FirstUser {
     name: String,
     password: String,
 }
 
-pub async fn setup(State(pool): State<PgPool>, input: Input<FirstUser>) -> ApiResult<StatusCode> {
-    let Json(dto) = input.map_err(|_| StatusCode::BAD_REQUEST)?;
+pub async fn setup(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    input: Input<FirstUser>,
+) -> HttpResult<StatusCode> {
+    let (_, actor) = access(&pool, &headers).await?;
+    if actor.is_some() {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    let dto = required(input, "startupUserDto")?;
+    if dto.password.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, Json("Password must not be empty")).into());
+    }
     accounts::setup_admin(&pool, &dto.name, dto.password)
         .await
         .map_err(account_status)?;
@@ -99,20 +150,35 @@ pub async fn setup(State(pool): State<PgPool>, input: Input<FirstUser>) -> ApiRe
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Remote {
+    #[serde(default)]
     enable_remote_access: bool,
 }
 
-pub async fn remote(State(pool): State<PgPool>, input: Input<Remote>) -> ApiResult<StatusCode> {
-    unclaimed(&pool).await?;
-    let Json(dto) = input.map_err(|_| StatusCode::BAD_REQUEST)?;
-    startup::remote_access(&pool, None, dto.enable_remote_access)
+pub async fn remote(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    input: Input<Remote>,
+) -> HttpResult<StatusCode> {
+    let (_, actor) = access(&pool, &headers).await?;
+    let dto = required(input, "startupRemoteAccessDto")?;
+    startup::remote_access(&pool, actor, dto.enable_remote_access)
         .await
         .map_err(account_status)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn complete(State(pool): State<PgPool>) -> ApiResult<StatusCode> {
-    startup::finish(&pool, None).await.map_err(|e| match e {
+pub async fn complete(State(pool): State<PgPool>, headers: HeaderMap) -> ApiResult<StatusCode> {
+    let actor = if startup::settings(&pool)
+        .await
+        .map_err(account_status)?
+        .wizard_finished
+    {
+        Some(sessions::current(&pool, &headers).await?.user_id)
+    } else {
+        None
+    };
+    startup::finish(&pool, actor).await.map_err(|e| match e {
+        accounts::AccountError::Forbidden if actor.is_some() => StatusCode::FORBIDDEN,
         accounts::AccountError::Forbidden => StatusCode::UNAUTHORIZED,
         other => account_status(other),
     })?;

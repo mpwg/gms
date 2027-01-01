@@ -4,7 +4,8 @@ use crate::{ApiResult, account_status, authorization};
 use axum::{
     Json,
     extract::{State, rejection::JsonRejection},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
+    response::{IntoResponse, Response},
 };
 use gms_store::{
     accounts::{self, Role},
@@ -88,6 +89,23 @@ async fn user(pool: &PgPool, session: &Session) -> ApiResult<User> {
 
 pub async fn authenticate(
     State(pool): State<PgPool>,
+    headers: HeaderMap,
+    body: Result<Json<Credentials>, JsonRejection>,
+) -> Response {
+    match login(pool, headers, body).await {
+        Ok(response) => response.into_response(),
+        Err(status @ (StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED)) => (
+            status,
+            [(CONTENT_TYPE, "text/plain")],
+            "Error processing request.",
+        )
+            .into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+async fn login(
+    pool: PgPool,
     headers: HeaderMap,
     body: Result<Json<Credentials>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {

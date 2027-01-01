@@ -11,6 +11,7 @@ pub struct Settings {
     pub id: Uuid,
     pub configured: bool,
     pub wizard_finished: bool,
+    pub owner_name: Option<String>,
     pub server_name: String,
     pub ui_culture: String,
     pub metadata_country: String,
@@ -26,8 +27,9 @@ pub struct Changes {
 
 pub async fn settings(pool: &PgPool) -> Result<Settings, AccountError> {
     Ok(sqlx::query_as(
-        "SELECT id, configured, wizard_finished, server_name, ui_culture,
-        metadata_country, metadata_language FROM server_identity",
+        "SELECT s.id, s.configured, s.wizard_finished, u.username AS owner_name,
+                s.server_name, s.ui_culture, s.metadata_country, s.metadata_language
+         FROM server_identity s LEFT JOIN users u ON u.id=s.setup_owner",
     )
     .fetch_one(pool)
     .await?)
@@ -65,7 +67,7 @@ pub async fn configure(
     .into_iter()
     .flatten()
     {
-        if field.trim().is_empty() || field.chars().any(char::is_control) || field.len() > 256 {
+        if field.chars().any(char::is_control) || field.len() > 256 {
             return Err(AccountError::Invalid);
         }
     }

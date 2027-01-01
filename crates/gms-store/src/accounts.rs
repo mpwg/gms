@@ -94,6 +94,12 @@ async fn insert_account(
         .bind(hash)
         .execute(&mut *tx)
         .await?;
+    if role == Role::Admin {
+        sqlx::query("UPDATE server_identity SET setup_owner=$1")
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(user)
 }

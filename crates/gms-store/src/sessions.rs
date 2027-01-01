@@ -55,7 +55,7 @@ impl From<AuthError> for SessionError {
     }
 }
 
-/// Creates an independent 30-day session on an account's device.
+/// Replaces the account's session on this device with a new 30-day session.
 ///
 /// # Errors
 /// Rejects invalid device information, disabled accounts and invalid credentials.
