@@ -4,6 +4,7 @@
 
 pub mod adapt;
 mod ebml;
+pub(crate) mod hevc;
 mod index;
 pub(crate) mod remux;
 pub use remux::av1_opus;

@@ -7,7 +7,9 @@ use std::io;
 
 pub mod av1;
 pub mod avc;
+pub mod dynamic;
 pub mod hdr;
+pub mod hdr10plus;
 pub mod hevc;
 pub mod scale;
 

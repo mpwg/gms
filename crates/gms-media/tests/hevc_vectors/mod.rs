@@ -53,6 +53,10 @@ fn idr(grid: Grid, transfer: u8) -> Picture {
         [402, 482, 521],
         [403, 483, 520],
     ];
+    pattern(grid, transfer, panels)
+}
+
+fn pattern(grid: Grid, transfer: u8, panels: Panels) -> Picture {
     let mut annex_b = Vec::new();
     parameter_sets(&mut annex_b, grid, transfer);
 
@@ -68,6 +72,55 @@ fn idr(grid: Grid, transfer: u8) -> Picture {
         pts_ns: 120_000_000,
         panels,
     }
+}
+
+/// A neutral UHD Main 10 PQ IDR at time zero with no supplemental messages.
+pub fn gray() -> Picture {
+    let mut picture = pattern(UHD, 16, [[509, 512, 512]; 4]);
+    picture.pts_ns = 0;
+    picture
+}
+
+/// Two flat, neutral PQ fields. MaxRGB is 99.913 and 401.455 cd/m².
+/// Entries 5 and 10 percent in the table are reserved in version 1.
+pub fn scenes() -> [Picture; 2] {
+    let mut bright = pattern(UHD, 16, [[636, 512, 512]; 4]);
+    bright.pts_ns = 40_000_000;
+    [(gray(), 999), (bright, 4015)].map(|(mut picture, max)| {
+        let mut bits = Bits::default();
+        for byte in [4, 49, 0xb5, 0, 0x3c, 0, 1, 4, 1] {
+            bits.fixed(8, byte);
+        }
+        bits.fixed(2, 1);
+        bits.fixed(28, 0);
+        for _ in 0..4 {
+            bits.fixed(17, max);
+        }
+        bits.fixed(4, 9);
+        for percent in [1, 5, 10, 25, 50, 75, 90, 95, 99] {
+            bits.fixed(7, percent);
+            bits.fixed(
+                17,
+                match percent {
+                    5 => 0,
+                    10 => 255,
+                    _ => max,
+                },
+            );
+        }
+        bits.fixed(13, 0);
+        bits.align();
+        bits.stop();
+        let mut sei = Vec::new();
+        bits.append_nal(39, &mut sei);
+        let start = picture
+            .annex_b
+            .windows(6)
+            .position(|w| w == [0, 0, 0, 1, 40, 1])
+            .unwrap();
+        picture.annex_b.splice(start..start, sei);
+        picture
+    })
 }
 
 /// Decode order is IDR, future reference, then the intervening B picture.

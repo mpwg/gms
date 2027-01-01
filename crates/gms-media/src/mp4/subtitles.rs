@@ -163,27 +163,6 @@ fn timestamp(time: Duration) -> String {
 }
 
 impl<R: Read + Seek> Source<'_, R> {
-    // Fail closed on boxes outside the supported profile. In particular,
-    // edts and ctts could shift the entire subtitle timeline.
-    fn fields<const N: usize>(
-        &mut self,
-        mut parent: Span,
-        tags: [&[u8; 4]; N],
-        ignored: &[&[u8; 4]],
-    ) -> io::Result<[Option<Span>; N]> {
-        let mut fields = [None; N];
-        while let Some((tag, body)) = self.next(&mut parent)? {
-            if let Some(i) = tags.iter().position(|t| **t == tag) {
-                if fields[i].replace(body).is_some() {
-                    return Err(invalid("Duplicate MP4 subtitle field"));
-                }
-            } else if !ignored.contains(&&tag) {
-                return Err(io::ErrorKind::Unsupported.into());
-            }
-        }
-        Ok(fields)
-    }
-
     fn webvtt_table(&mut self, track: &TrackLayout) -> io::Result<(Span, Span)> {
         if track.edited {
             return Err(io::ErrorKind::Unsupported.into());

@@ -30,6 +30,8 @@ mod clips;
 mod embedded_mkv;
 #[path = "playback/embedded_mp4.rs"]
 mod embedded_mp4;
+#[path = "playback/hdr.rs"]
+mod hdr;
 #[path = "playback/hls.rs"]
 mod hls;
 #[expect(

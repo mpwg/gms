@@ -3,6 +3,9 @@
 //! H.265 Main 10 pictures generated from independent source panel values.
 
 mod hevc_vectors;
+
+#[path = "hevc/dynamic.rs"]
+mod dynamic;
 use gms_media::video::{
     Color, Frame10,
     hevc::{Sample, decode},

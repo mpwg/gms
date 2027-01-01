@@ -12,6 +12,8 @@ use std::time::Duration;
 mod aac;
 mod description;
 mod fragments;
+mod hdr10plus;
+pub use hdr10plus::remux_hdr10plus;
 mod samples;
 pub mod subtitles;
 
@@ -124,6 +126,27 @@ impl<R: Read + Seek> Source<'_, R> {
             .checked_sub(parent.start - start)
             .ok_or_else(|| invalid("MP4 box smaller than its header"))?;
         Ok(Some((tag, parent.take(payload)?)))
+    }
+
+    // Fail closed on boxes outside the supported profile. In particular,
+    // edts and ctts could shift the entire presentation timeline.
+    fn fields<const N: usize>(
+        &mut self,
+        mut parent: Span,
+        tags: [&[u8; 4]; N],
+        ignored: &[&[u8; 4]],
+    ) -> io::Result<[Option<Span>; N]> {
+        let mut fields = [None; N];
+        while let Some((tag, body)) = self.next(&mut parent)? {
+            if let Some(i) = tags.iter().position(|t| **t == tag) {
+                if fields[i].replace(body).is_some() {
+                    return Err(invalid("Duplicate MP4 field"));
+                }
+            } else if !ignored.contains(&&tag) {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+        }
+        Ok(fields)
     }
 
     fn timing(&mut self, body: &mut Span) -> io::Result<(NonZeroU32, Option<Duration>)> {
