@@ -5,7 +5,9 @@
 
 use gms_store::{
     catalog::{self, Item},
+    next_up, progress,
     resume::{Filter, page},
+    user_data,
 };
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -97,6 +99,28 @@ impl Episode {
         .execute(db)
         .await?;
         Ok(())
+    }
+
+    async fn next_up(&self, pool: &PgPool) -> sqlx::Result<Vec<Uuid>> {
+        let filter = next_up::Filter {
+            series_id: None,
+            parent_id: None,
+            start_index: 0,
+            limit: None,
+            include_resumable: true,
+            include_rewatching: false,
+            count: true,
+        };
+        let result = next_up::episodes(pool, self.actor, &filter).await?;
+        assert_eq!(result.total, result.items.len() as i64);
+        Ok(result.items.into_iter().map(|entry| entry.id).collect())
+    }
+
+    async fn position(&self, pool: &PgPool) -> sqlx::Result<i64> {
+        Ok(user_data::get(pool, self.actor, self.id)
+            .await?
+            .unwrap()
+            .position_ticks)
     }
 }
 
@@ -233,6 +257,85 @@ async fn unsupported_containers_do_not_displace_playable_files(pool: PgPool) -> 
     let result = page(&pool, ep.actor, &filter).await?;
     assert_eq!(result.total, 1);
     assert_eq!(result.items[0].file_id, available.1);
+    assert_eq!(result.items[0].data.position_ticks, 30);
+    assert_eq!(ep.position(&pool).await?, 30);
+    assert_eq!(ep.next_up(&pool).await?, [ep.id]);
+    let positions = progress::resume(&pool, ep.actor).await?;
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].file_id, available.1);
+    assert_eq!(positions[0].position_ticks, 30);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn upgrade_ignores_a_newer_unknown_format_in_the_same_edition(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let migrations = sqlx::migrate!();
+    migrations.run_to(18, &pool).await?;
+    let mut db = pool.acquire().await?;
+    let ep = Episode::new(&mut db).await?;
+    let tv = ep.source(&mut db, "Broadcast", "TV.mkv").await?;
+    let temporary = ep.source(&mut db, "Broadcast", "Other.mkv.tmp").await?;
+    assert_eq!(tv.0, temporary.0);
+    ep.confirm(&mut db, tv, 30).await?;
+    ep.confirm(&mut db, temporary, 60).await?;
+    drop(db);
+
+    migrations.run_to(19, &pool).await?;
+    let result = page(&pool, ep.actor, &Filter::default()).await?;
+    assert_eq!(result.total, 1);
+    assert_eq!(result.items[0].file_id, tv.1);
+    assert_eq!(result.items[0].data.position_ticks, 30);
+    assert_eq!(ep.position(&pool).await?, 30);
+    assert_eq!(ep.next_up(&pool).await?, [ep.id]);
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn unsupported_history_alone_cannot_start_a_show(pool: PgPool) -> sqlx::Result<()> {
+    let mut db = pool.acquire().await?;
+    let ep = Episode::new(&mut db).await?;
+    ep.source(&mut db, "Broadcast", "TV.mkv").await?;
+    for path in ["Other.mkv.tmp", "season/.mp4"] {
+        let unsupported = ep.source(&mut db, "Other", path).await?;
+        ep.confirm(&mut db, unsupported, 60).await?;
+    }
+    drop(db);
+
+    assert!(ep.next_up(&pool).await?.is_empty());
+    assert_eq!(ep.position(&pool).await?, 0);
+    assert_eq!(page(&pool, ep.actor, &Filter::default()).await?.total, 0);
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn an_offline_or_unverified_latest_file_never_revives_an_older_position(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let mut db = pool.acquire().await?;
+    let ep = Episode::new(&mut db).await?;
+    let earlier = ep.source(&mut db, "Broadcast", "TV.mkv").await?;
+    let latest = ep.source(&mut db, "Broadcast", "New.mp4").await?;
+    ep.confirm(&mut db, earlier, 30).await?;
+    ep.confirm(&mut db, latest, 60).await?;
+    drop(db);
+
+    assert_eq!(ep.position(&pool).await?, 60);
+    for (available, needs_review) in [(false, false), (true, true)] {
+        sqlx::query("UPDATE media_files SET available=$2, needs_review=$3 WHERE id=$1")
+            .bind(latest.1)
+            .bind(available)
+            .bind(needs_review)
+            .execute(&pool)
+            .await?;
+        assert_eq!(page(&pool, ep.actor, &Filter::default()).await?.total, 0);
+        assert_eq!(ep.position(&pool).await?, 0);
+        assert!(ep.next_up(&pool).await?.is_empty());
+    }
     Ok(())
 }
 
@@ -288,5 +391,8 @@ async fn revoked_access_resets_and_foreign_history_never_leak_into_a_page(
     let hidden = page(&pool, ep.actor, &filter).await?;
     assert_eq!(hidden.total, 0);
     assert!(hidden.items.is_empty());
+    assert!(user_data::get(&pool, ep.actor, ep.id).await?.is_none());
+    assert!(ep.next_up(&pool).await?.is_empty());
+    assert!(progress::resume(&pool, ep.actor).await?.is_empty());
     Ok(())
 }

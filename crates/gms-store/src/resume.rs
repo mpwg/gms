@@ -38,12 +38,10 @@ pub async fn page(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Resu
     let rows = sqlx::query(
         r#"WITH matches AS (
              SELECT i.*, p.item_id, p.edition_id, p.file_id, p.position_ticks, p.confirmation,
-                    f.duration_ns / 100 AS runtime_ticks, formats.container
+                    f.duration_ns / 100 AS runtime_ticks, gms_resume_container(f.relative_path) AS container
              FROM gms_current_positions($1, '{}'::uuid[]) p
              JOIN gms_catalog_entries($1) i ON i.id = p.item_id
              JOIN media_files f ON f.id = p.file_id
-             JOIN (VALUES ('.mkv', 'mkv'), ('.mp4', 'mov,mp4,m4a,3gp,3g2,mj2'))
-                  AS formats(suffix, container) ON formats.suffix = lower(right(f.relative_path, 4))
              WHERE p.position_ticks > 0
                AND ($2::uuid IS NULL OR $2 IN (i.library_id, i.series_id, i.parent_id))
                AND ($3::text IS NULL OR strpos(casefold(i.name COLLATE "pg_unicode_fast"),
