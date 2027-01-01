@@ -28,12 +28,20 @@ pub enum ScanError {
     Database(#[from] sqlx::Error),
 }
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, sqlx::FromRow)]
 struct Stamp {
-    device: i64,
-    inode: i64,
-    bytes: i64,
-    modified: i64,
+    fs_device: i64,
+    fs_inode: i64,
+    byte_length: i64,
+    modified_ns: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct ScannedFile {
+    id: Uuid,
+    relative_path: String,
+    #[sqlx(flatten)]
+    stamp: Stamp,
 }
 
 impl Stamp {
@@ -44,10 +52,10 @@ impl Stamp {
             .map_err(|_| ScanError::Invalid)?;
         Ok(Self {
             // Device and inode are opaque 64-bit keys. Preserve their bit patterns.
-            device: file.device as i64,
-            inode: file.inode as i64,
-            bytes: i64::try_from(file.bytes).map_err(|_| ScanError::Invalid)?,
-            modified: i64::try_from(modified.as_nanos()).map_err(|_| ScanError::Invalid)?,
+            fs_device: file.device as i64,
+            fs_inode: file.inode as i64,
+            byte_length: i64::try_from(file.bytes).map_err(|_| ScanError::Invalid)?,
+            modified_ns: i64::try_from(modified.as_nanos()).map_err(|_| ScanError::Invalid)?,
         })
     }
 }
@@ -104,7 +112,7 @@ async fn reconcile(
     library: Uuid,
     sources: Vec<Source>,
 ) -> Result<(), ScanError> {
-    let old: Vec<(Uuid, String, i64, i64, i64, i64)> = sqlx::query_as(
+    let old: Vec<ScannedFile> = sqlx::query_as(
         "SELECT id,relative_path,fs_device,fs_inode,byte_length,modified_ns
          FROM media_files WHERE root_id=$1 AND fs_device IS NOT NULL",
     )
@@ -112,16 +120,11 @@ async fn reconcile(
     .fetch_all(&mut *db)
     .await?;
     let mut known: HashMap<Stamp, HashMap<String, Uuid>> = HashMap::new();
-    for (id, path, device, inode, bytes, modified) in old {
+    for file in old {
         known
-            .entry(Stamp {
-                device,
-                inode,
-                bytes,
-                modified,
-            })
+            .entry(file.stamp)
             .or_default()
-            .insert(path, id);
+            .insert(file.relative_path, file.id);
     }
     let mut counts = HashMap::new();
     for source in &sources {
@@ -158,10 +161,10 @@ async fn reconcile(
                      modified_ns=$5,duration_ns=$6 WHERE id=$1",
         )
         .bind(id)
-        .bind(stamp.device)
-        .bind(stamp.inode)
-        .bind(stamp.bytes)
-        .bind(stamp.modified)
+        .bind(stamp.fs_device)
+        .bind(stamp.fs_inode)
+        .bind(stamp.byte_length)
+        .bind(stamp.modified_ns)
         .bind(duration)
         .execute(&mut *db)
         .await?;

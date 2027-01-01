@@ -116,8 +116,22 @@ time. Unique matches retain edition links across renames. Replacements
 and ambiguous moves remain unassigned until reviewed. A scan does not
 identify titles from filenames.
 
+PostgreSQL requires all four file identity fields together. Upgrading
+an older database keeps incomplete records and their edition links
+unavailable for review. Scan again to identify the files on disk.
+Check the matches before assigning them to the existing editions.
+
 Run `cargo test --locked -p gms-files` for repeated scans, symlink checks,
 file replacement and resource limits.
+
+## Posters
+
+The [poster API](../crates/gms-store/src/posters.rs) accepts original
+PNG or JPEG data from trusted importers up to 8 MiB and 8192 pixels per
+axis. It checks headers and framing without decoding pixels or verifying
+checksums. Authenticated clients can GET or HEAD
+`/Items/{itemId}/Images/Primary` for accessible items. The endpoint
+returns the original without resizing. Scans do not collect artwork yet.
 
 ## Direct Play
 

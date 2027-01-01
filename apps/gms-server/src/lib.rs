@@ -7,6 +7,7 @@ mod browse;
 mod direct;
 mod playback;
 mod policy;
+mod posters;
 mod progress;
 mod sessions;
 mod startup;

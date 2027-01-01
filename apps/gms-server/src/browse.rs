@@ -35,6 +35,7 @@ pub fn routes() -> Router<PgPool> {
         .route("/Search/Hints", get(hints))
         .route("/Shows/{seriesId}/Seasons", get(seasons))
         .route("/Shows/{seriesId}/Episodes", get(episodes))
+        .merge(crate::posters::routes())
         .route_layer(map_response(catalog_error))
 }
 
