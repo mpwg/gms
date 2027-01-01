@@ -68,9 +68,15 @@ preferences are defaults. Full policy fields and device capabilities
 remain incomplete. Expiry and explicit administrator revocation have
 [local tests](../../crates/gms-store/tests/sessions.rs). The GMS store revokes
 sessions directly. The HTTP device management routes are tracked in
-[#91](https://github.com/mpwg/gms/issues/91). Natural expiry
-on the upstream server has not been observed. This record does not count
-as an automated replay of every response field.
+[#91](https://github.com/mpwg/gms/issues/91).
+
+On the disposable 12.4.0 reference, the administrator temporarily set
+`InactiveSessionThreshold` to 1 and read it back. A device idle for 133
+seconds and an active control both received 200 from `GET /Users/Me`.
+A separate idle device still received 200 after 311 seconds. The
+administrator restored the original value of 0 and verified it. This
+does not establish a token lifetime or demonstrate natural expiry.
+These observations do not count as an automated replay of every field.
 
 ## User creation
 

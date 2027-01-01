@@ -27,3 +27,19 @@ from an omitted row or from failure to fetch the next response.
 These tests do not exercise a live connection. The built-in Jellyfin
 connection tests, notifications and full refreshes still need separate
 verification in both applications.
+
+## Files outside the managed catalog
+
+The [name parser](../crates/gms-arr/src/hints.rs) collects evidence from
+each directory and filename using the [Jellyfin identifier conventions](https://jellyfin.org/docs/general/server/metadata/identifiers/).
+GMS accepts positive 32-bit TMDB and TVDB IDs and IMDb title IDs with
+`tt` and at least seven digits. It recognizes a title followed by a
+parenthesized year from 1800 to 2099.
+
+The [decision function](../crates/gms-arr/src/identify.rs) takes resolved
+candidates. A managed association overrides weaker evidence. A manual
+selection must name a candidate. Otherwise explicit IDs, NFO evidence
+and Plex links must agree. Title and year serve as a fallback. Send
+incomplete lookups to review, even if a title matches. Reassigning a file
+does not authorize copying a user's watch history. These functions
+neither read sidecars nor persist decisions.

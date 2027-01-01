@@ -9,6 +9,8 @@ use serde::{
     de::{DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer},
 };
 
+pub mod hints;
+pub mod identify;
 pub mod paths;
 pub mod radarr;
 pub mod sonarr;
