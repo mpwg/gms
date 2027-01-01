@@ -50,3 +50,38 @@ must preserve signed zero.
 
 Run `cargo test --locked -p gms-media audio::`. These checks start with
 PCM and make no claim about decoding a particular input codec.
+
+## AAC-LC encoding
+
+Run `cargo test --locked -p gms-media --test aac -- --nocapture`.
+The [encoder](../../crates/gms-media/src/audio/aac.rs) accepts one
+negotiated stereo target, either 48 or 44.1 kHz AAC-LC at a requested
+192 kbit/s. It returns raw access units with an AudioSpecificConfig,
+leading priming and trailing padding in frames per channel. A caller
+must preserve both trim counts when packaging the stream. PCM must be
+finite, within ±1 and at most 60 seconds long. Unsupported HE-AAC and
+32 kHz requests fail before encoding. The worker does not yet request
+audio conversion.
+
+[ruaac 0.2.0](https://docs.rs/ruaac/0.2.0/ruaac/struct.AacEncoder.html)
+uses its Rust encoder with only the `std` feature and no additional
+runtime crates. Its [MIT distribution](https://docs.rs/crate/ruaac/0.2.0)
+attributes its codebook and band values to ISO/IEC 14496-3 and 14496-5.
+Include the upstream notice and review codec licensing before release.
+[Symphonia 0.6.1](https://docs.rs/symphonia-codec-aac/0.6.1/symphonia_codec_aac/struct.AacDecoder.html)
+is an independent Rust decoder used only in tests.
+
+Decode each 1,024-frame packet using only the two configuration bytes.
+Verify the decoded channel count and sample rate. Trim 1,024 leading
+frames and the indicated tail. Each 0.8 input impulse must produce its
+channel's absolute peak above 0.10 within two frames of the input.
+All positions below are zero-based, measured after trimming.
+
+| Rate | Frames | Config | Packets | Tail | Channel | Input | Decoded |
+| ---: | ---: | --- | ---: | ---: | --- | ---: | ---: |
+| 48,000 | 8,192 | 11 90 | 9 | 0 | Left | 2,048 | 2,048 |
+| 48,000 | 8,192 | 11 90 | 9 | 0 | Right | 5,013 | 5,013 |
+| 44,100 | 5,003 | 12 10 | 6 | 117 | Right | 4,991 | 4,991 |
+
+These measurements cover packet timing and channel identity. Perceptual
+quality, playback on a device and repeated seeks need separate checks.

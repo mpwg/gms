@@ -2,6 +2,7 @@
 
 //! PCM preparation with explicit channel positions and sample rates.
 
+pub mod aac;
 pub mod resample;
 
 use std::io;

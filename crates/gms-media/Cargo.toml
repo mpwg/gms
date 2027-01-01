@@ -6,3 +6,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+ruaac = { version = "0.2.0", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+symphonia-codec-aac = { version = "0.6.1", default-features = false }
+symphonia-core = { version = "0.6.1", default-features = false }
