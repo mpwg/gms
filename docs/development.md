@@ -409,6 +409,19 @@ its sort key and genres. Request `Fields=SortName,Genres` to see them in an
 item list. The [reference cases](../contracts/reference/catalog.md#combined-filters)
 cover list totals, page contents and current library grants.
 
+Use `/Items/Counts` for visible totals and `/Items/{itemId}/Ancestors`
+for parent folders. `/Items/Latest` returns the 20 most recent imports by
+default. Set `groupItems=false` to keep episodes separate. The limit
+applies before grouping. The Seerr application key keeps its own inventory
+permissions and never receives personal state.
+
+For filter choices use `/Items/Filters?parentId={libraryId}` or
+`/Items/Filters2`. Set `recursive=true` on the second endpoint to include
+the language codes of scanned audio and subtitle tracks. Browse
+`/Genres` and `/Years` or request a named folder such as `/Genres/Drama`.
+The [comparison notes](../contracts/reference/catalog.md#filter-choices-and-virtual-folders)
+list the supported fields and known differences.
+
 ## Library administration
 
 Open **Libraries** and select an existing library. **Review assignments**

@@ -8,9 +8,9 @@ use std::{
 };
 
 use axum::{
-    Extension, Json,
+    Json,
     extract::{Path, Query, Request, State, rejection::PathRejection},
-    http::{HeaderMap, StatusCode, Uri},
+    http::{StatusCode, Uri},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -62,15 +62,18 @@ pub(crate) async fn grants(pool: &PgPool, key: i64) -> ApiResult<Vec<Library>> {
 
 pub(crate) async fn latest(
     State(pool): State<PgPool>,
-    master: Option<Extension<Arc<MasterKey>>>,
-    headers: HeaderMap,
-    uri: Uri,
+    request: Request,
+    next: Next,
 ) -> ApiResult<Response> {
-    let key = authorization::application_id(&pool, master.as_ref().map(|m| m.0.as_ref()), &headers)
-        .await?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let master = request
+        .extensions()
+        .get::<Arc<MasterKey>>()
+        .map(Arc::as_ref);
+    let Some(key) = authorization::application_id(&pool, master, request.headers()).await? else {
+        return Ok(next.run(request).await);
+    };
     let libraries = grants(&pool, key).await?;
-    list(&pool, key, &libraries, &uri, Order::Latest).await
+    list(&pool, key, &libraries, request.uri(), Order::Latest).await
 }
 
 #[derive(Deserialize)]

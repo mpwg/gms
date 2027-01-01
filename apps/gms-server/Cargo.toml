@@ -22,6 +22,7 @@ percent-encoding = "2.3.2"
 qrcode = { version = "0.15.0", default-features = false, features = ["std", "svg"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.158", features = ["raw_value"] }
+sha2 = "0.11.3"
 sqlx.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "signal", "time"] }
 tokio-util = { version = "0.7.20", features = ["io"] }

@@ -25,6 +25,10 @@ use uuid::Uuid;
 mod ancestors;
 #[path = "browse/counts.rs"]
 mod counts;
+#[path = "browse/facets.rs"]
+mod facets;
+#[path = "browse/latest.rs"]
+mod latest;
 #[path = "browse/selection.rs"]
 mod selection;
 #[path = "browse/suggestions.rs"]

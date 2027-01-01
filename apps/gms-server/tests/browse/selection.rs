@@ -6,7 +6,7 @@ use super::{Catalog, Item, PgPool, StatusCode, get, header, playable, send, to_b
 use gms_store::managed::{self, Service};
 use serde_json::{Value, json};
 
-async fn sample(pool: &PgPool) -> Catalog {
+pub(super) async fn sample(pool: &PgPool) -> Catalog {
     let c = Catalog::new(pool).await;
     for (name, granted) in [("Films", true), ("Private", false)] {
         let library = c.library(pool, "movies", name, granted).await;

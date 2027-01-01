@@ -3,7 +3,9 @@
 //! Authenticated library views and catalog queries for movies and shows.
 
 mod ancestors;
+mod facets;
 pub(super) mod inventory;
+mod latest;
 mod selection;
 mod suggestions;
 
@@ -42,7 +44,11 @@ pub fn routes(pool: &PgPool) -> Router<PgPool> {
         )
         .route("/Items/Root", get(root))
         .route("/Items/Counts", get(counts))
-        .route("/Items/Latest", get(inventory::latest))
+        .merge(facets::routes())
+        .route(
+            "/Items/Latest",
+            get(latest::get).layer(from_fn_with_state(pool.clone(), inventory::latest)),
+        )
         .route("/Items/Suggestions", get(suggestions::get))
         .route("/Items/{itemId}/Ancestors", get(ancestors::get))
         .route("/Items/{itemId}", get(details))
@@ -222,10 +228,23 @@ fn invalid_query(uri: &Uri) -> Response {
             "userId" | "UserId" if uri.path() != RESUME => {
                 ("userId", Uuid::parse_str(&value).is_err())
             }
+            "parentId" | "ParentId"
+                if matches!(
+                    uri.path(),
+                    "/Items/Filters" | "/Items/Filters2" | "/Genres" | "/Years" | "/Items/Latest"
+                ) =>
+            {
+                ("parentId", Uuid::parse_str(&value).is_err())
+            }
+            "recursive" | "Recursive"
+                if uri.path() == "/Items/Filters2" || uri.path() == "/Years" =>
+            {
+                ("recursive", value.parse::<bool>().is_err())
+            }
             "isHidden" | "IsHidden" if uri.path() == "/Library/MediaFolders" => {
                 ("isHidden", value.parse::<bool>().is_err())
             }
-            "isFavorite" | "IsFavorite" if uri.path() == "/Items/Counts" => {
+            "isFavorite" | "IsFavorite" if matches!(uri.path(), "/Items/Counts" | "/Genres") => {
                 ("isFavorite", value.parse::<bool>().is_err())
             }
             _ => continue,
@@ -251,8 +270,11 @@ impl FromRequestParts<PgPool> for Catalog {
             .map_err(IntoResponse::into_response)?;
         let Query(mut options) =
             Query::<Options>::try_from_uri(&parts.uri).map_err(|_| invalid_query(&parts.uri))?;
-        // Resume reads repeated item types as a list in its own filter.
-        let include_item_types = if parts.uri.path() == RESUME {
+        // These endpoints read repeated item types as a list in their own filters.
+        let include_item_types = if matches!(
+            parts.uri.path(),
+            RESUME | "/Items/Latest" | "/Genres" | "/Years" | "/Items/Filters" | "/Items/Filters2"
+        ) {
             None
         } else {
             let Query(types) = Query::<ItemTypes>::try_from_uri(&parts.uri)

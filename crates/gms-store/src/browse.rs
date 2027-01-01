@@ -3,6 +3,8 @@
 //! Catalog reads scoped to the actor from the authenticated session.
 
 pub mod counts;
+pub mod facets;
+pub mod latest;
 
 use sqlx::{FromRow, PgPool, Row, postgres::PgRow};
 use uuid::Uuid;
@@ -118,31 +120,12 @@ pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Res
     let rows = sqlx::query(
         r#"WITH visible AS (
              SELECT i.*,
-                    CASE i.kind
-                        WHEN 'season' THEN lpad(i.index_number::text,greatest(4,length(i.index_number::text)),'0')
-                        WHEN 'episode' THEN
-                            lpad(i.parent_index_number::text,greatest(3,length(i.parent_index_number::text)),'0')
-                            || ' - ' || lpad(i.index_number::text,greatest(4,length(i.index_number::text)),'0')
-                            || ' - ' || i.name
-                        ELSE gms_sort_name(coalesce(m.sort_title,i.name))
-                    END AS sort_name,
+                    gms_item_sort_name(i.kind,i.index_number,i.parent_index_number,i.name,m.sort_title) AS sort_name,
                     coalesce(m.genres,'{}'::text[]) AS genres,
                     coalesce(m.year,extract(year FROM i.premiere_at AT TIME ZONE 'UTC')::integer)
                         AS production_year
              FROM gms_catalog_entries($1) i
-             LEFT JOIN LATERAL (
-                 SELECT CASE WHEN min(t.sort_title)=max(t.sort_title) THEN min(t.sort_title) END AS sort_title,
-                        CASE WHEN min(t.year)=max(t.year) THEN min(t.year) END AS year,
-                        CASE WHEN min(t.genres)=max(t.genres) THEN min(t.genres) END AS genres
-                 FROM managed_titles t
-                 WHERE t.item_id=i.id AND t.library_id=i.library_id AND t.kind=i.kind
-                   AND coalesce((
-                       SELECT bool_or(x.instance=replace(t.instance_id::text,'-',''))
-                       FROM external_ids x
-                       WHERE x.item_id=t.item_id
-                         AND x.source=CASE t.kind WHEN 'movie' THEN 'radarr' ELSE 'sonarr' END
-                   ),true)
-             ) m ON i.kind IN ('movie','series')
+             LEFT JOIN LATERAL gms_item_categories(i.id,i.library_id,i.kind) m ON i.kind IN ('movie','series')
              WHERE (cardinality($2::uuid[]) = 0 OR i.id = ANY($2))
                AND ($3::uuid IS NULL OR i.series_id = $3)
                AND ($4::uuid IS NULL OR i.season_id = $4)

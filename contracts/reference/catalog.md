@@ -57,6 +57,62 @@ the user root. Folder media types are `Unknown`. An unknown ID returned
 404. GMS uses a smaller set of folder fields and calls the root `Root`
 where the English reference returned `Media Folders`.
 
+## Recently added items
+
+The [Latest tests](../../apps/gms-server/tests/browse/latest.rs) use a
+normal user session. The [Seerr tests](../../apps/gms-server/tests/seerr.rs)
+exercise the separate application key route. Neither credential can grant
+the other one's permissions.
+
+On Jellyfin 12.4.0, `GET /Items/Latest` returned a bare JSON array with
+the UTF-8 charset. With one episode and one older movie, the episode came
+first. With two episodes of Harbor, the newer Noon and the older Sunset,
+the default result contained one Series with `ChildCount` 2. Selecting
+Episode had the same grouping. With a limit of one the result contained
+only Noon as an Episode. With `groupItems=false`, both episodes appeared
+separately. Explicit Series and Season requests omitted the group count.
+The unplayed catalog returned an empty list for `isPlayed=true`. Setting
+`enableUserData=false` removed the user object. An invalid limit returned
+400 JSON and an anonymous request returned 401 with no body.
+
+GMS orders imports by the newest available file, breaking ties by ID.
+It checks access, available editions and played state before limiting
+the selection. Multi-season grouping and equal timestamps on the
+reference remain unverified.
+
+## Filter choices and virtual folders
+
+Use the three Films rows from [combined filters](#combined-filters) in
+an isolated library. On Jellyfin 12.4.0 the following GET requests returned
+200 JSON with a UTF-8 charset. Anonymous requests returned empty 401s.
+The malformed inputs in the last column gave 400 JSON and named the field.
+
+| Request | Successful read | Invalid input |
+| --- | --- | --- |
+| /Items/Filters | No choices at root. The Films parent gave Action, Drama and years 2025, 2026 | parentId=wrong |
+| /Items/Filters2 | Two genres with the same IDs as the genre list | recursive=wrong |
+| /Genres | Action and Drama. The Movie selection counted two films per genre | limit=wrong |
+| /Genres/Drama | Genre with two movies and user data key Genre-Drama | userId=wrong |
+| /Years | Movie selection gave 2025 and 2026 with a total of three | startIndex=wrong |
+| /Years/2025 | Year with two movies and user data key Year-2025 | year=wrong |
+
+Genre search for `am` selected Drama. Disabling the genre total returned
+zero without hiding rows. Year paging applies to distinct years, while
+the total counts items before grouping. With the Movie selection,
+offset two yielded an empty page with a total of three. A descending
+SortName request returned 2026 first. Adding the synthetic Harbor series
+increased the 2025 child count from two to three. A valid but absent year
+or genre name returned a virtual folder with zero children.
+
+The [HTTP tests](../../apps/gms-server/tests/browse/facets.rs) also check
+revocation and undetermined audio language on a recursive movie query.
+GMS derives IDs from the server, folder kind and name. It excludes paths,
+counts only supported titles, and uses the visible catalog for each read.
+Unfiltered root totals can differ from the reference, which also counted
+other objects. Tags, ratings, virtual folder favorites, full localized
+language labels, external subtitle languages and complete DTO parity
+remain open.
+
 ## Combined filters
 
 The [GetItems contract](https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json)
