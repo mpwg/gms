@@ -2,9 +2,11 @@
 
 //! Matroska v4 metadata (RFC 9559).
 
+pub mod adapt;
 mod ebml;
 mod index;
 pub(crate) mod remux;
+pub use remux::av1_opus;
 pub mod subtitles;
 
 use std::io::{self, Read, Seek, SeekFrom};

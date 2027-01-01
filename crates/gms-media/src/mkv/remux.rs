@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Byte ranges for selected Matroska AVC and AAC tracks (RFC 9559 §§10–11).
+//! Byte ranges for selected Matroska tracks (RFC 9559 §§10–11).
 //! Preserve the shared timeline. No frame decoding or timestamp correction.
 
 use std::{
@@ -14,7 +14,19 @@ use crate::{
     remux::{MAX_SAMPLE_BYTES, Sample, Tracks},
 };
 
+mod av1;
+pub use av1::av1_opus;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Codec {
+    Avc,
+    Aac,
+    Av1,
+    Opus,
+}
+
 struct Stream {
+    codec: Codec,
     track: Track,
     private: Vec<u8>,
     duration_ns: u64,
@@ -29,6 +41,37 @@ fn on_track(number: u64, error: io::Error) -> io::Error {
 /// The EBML reader bounds the scan to 16 MiB and 262,144 elements, including
 /// one SimpleBlock per sample. Seek over the rest of each compressed frame.
 pub(crate) fn index<R: Read + Seek>(source: &mut R, video: u64, audio: u64) -> io::Result<Tracks> {
+    let pair = open(source, video, audio, [Codec::Avc, Codec::Aac])?;
+    let (width, height) = pair.picture.avc().map_err(|e| on_track(video, e))?;
+    let (sample_rate, channels) = pair.sound.aac().map_err(|e| on_track(audio, e))?;
+    let (picture, sound) = pair.collect()?;
+    Ok(Tracks {
+        width,
+        height,
+        avcc: picture.private,
+        sample_rate,
+        channels,
+        asc: sound.private,
+        video: picture.samples,
+        audio: sound.samples,
+    })
+}
+
+struct Pair<'a, R> {
+    input: Reader<'a, R>,
+    scale: u64,
+    duration_ticks: Option<f64>,
+    clusters: Vec<Range<u64>>,
+    picture: Stream,
+    sound: Stream,
+}
+
+fn open<R: Read + Seek>(
+    source: &mut R,
+    video: u64,
+    audio: u64,
+    [video_codec, audio_codec]: [Codec; 2],
+) -> io::Result<Pair<'_, R>> {
     if video == audio {
         return Err(on_track(video, invalid("expected distinct tracks")));
     }
@@ -40,6 +83,7 @@ pub(crate) fn index<R: Read + Seek>(source: &mut R, video: u64, audio: u64) -> i
         return Err(invalid("expected one Matroska segment"));
     }
     let mut scale = None;
+    let mut duration_ticks = None;
     let mut entries = None;
     let mut clusters = Vec::new();
     while let Some(mut item) = input.next(&mut segment.data)? {
@@ -48,6 +92,8 @@ pub(crate) fn index<R: Read + Seek>(source: &mut R, video: u64, audio: u64) -> i
                 while let Some(field) = input.next(&mut item.data)? {
                     if field.id == 0x2ad7b1 {
                         set_once(&mut scale, input.uint(&field)?)?;
+                    } else if field.id == 0x4489 && video_codec == Codec::Av1 {
+                        set_once(&mut duration_ticks, input.float(&field)?)?;
                     }
                 }
             }
@@ -61,36 +107,44 @@ pub(crate) fn index<R: Read + Seek>(source: &mut R, video: u64, audio: u64) -> i
         return Err(invalid("zero Matroska TimestampScale"));
     }
     let entries = entries.ok_or_else(|| invalid("missing Matroska tracks"))?;
-    let mut picture = input
-        .remux_track(entries.clone(), video)
+    let picture = input
+        .remux_track(entries.clone(), video, video_codec)
         .map_err(|e| on_track(video, e))?;
-    let mut sound = input
-        .remux_track(entries, audio)
+    let sound = input
+        .remux_track(entries, audio, audio_codec)
         .map_err(|e| on_track(audio, e))?;
-    let (width, height) = picture.avc().map_err(|e| on_track(video, e))?;
-    let (sample_rate, channels) = sound.aac().map_err(|e| on_track(audio, e))?;
-    for cluster in clusters {
-        input.remux_cluster(cluster, scale, &mut picture, &mut sound)?;
-    }
-    for stream in [&picture, &sound] {
-        if stream.samples.is_empty() {
-            return Err(on_track(stream.track.number, invalid("missing samples")));
-        }
-    }
-    Ok(Tracks {
-        width,
-        height,
-        avcc: picture.private,
-        sample_rate,
-        channels,
-        asc: sound.private,
-        video: picture.samples,
-        audio: sound.samples,
+    Ok(Pair {
+        input,
+        scale,
+        duration_ticks,
+        clusters,
+        picture,
+        sound,
     })
 }
 
+impl<R: Read + Seek> Pair<'_, R> {
+    fn collect(mut self) -> io::Result<(Stream, Stream)> {
+        for cluster in self.clusters {
+            self.input
+                .remux_cluster(cluster, self.scale, &mut self.picture, &mut self.sound)?;
+        }
+        for stream in [&self.picture, &self.sound] {
+            if stream.samples.is_empty() {
+                return Err(on_track(stream.track.number, invalid("missing samples")));
+            }
+        }
+        Ok((self.picture, self.sound))
+    }
+}
+
 impl<R: Read + Seek> Reader<'_, R> {
-    fn remux_track(&mut self, mut entries: Range<u64>, number: u64) -> io::Result<Stream> {
+    fn remux_track(
+        &mut self,
+        mut entries: Range<u64>,
+        number: u64,
+        codec: Codec,
+    ) -> io::Result<Stream> {
         let mut selected = None;
         while let Some(entry) = self.next(&mut entries)? {
             if entry.id != 0xae {
@@ -114,6 +168,8 @@ impl<R: Read + Seek> Reader<'_, R> {
         }
         let mut duration = None;
         let mut private = None;
+        let mut delay = None;
+        let mut preroll = None;
         while let Some(field) = self.next(&mut entry)? {
             match field.id {
                 0x23e383 => set_once(&mut duration, self.uint(&field)?)?,
@@ -128,11 +184,20 @@ impl<R: Read + Seek> Reader<'_, R> {
                 0x23314f if self.float(&field)? != 1.0 => {
                     return Err(invalid("unsupported track time scale"));
                 }
+                0x56aa if codec == Codec::Opus => set_once(&mut delay, self.uint(&field)?)?,
+                0x56bb if codec == Codec::Opus => set_once(&mut preroll, self.uint(&field)?)?,
                 0x56aa | 0x56bb if self.uint(&field)? != 0 => {
                     return Err(invalid("unsupported codec delay or preroll"));
                 }
                 0x537f | 0x6d80 | 0xe2 | 0x41e4 => {
                     return Err(invalid("unsupported track transformation"));
+                }
+                0xe0 if codec == Codec::Av1 => av1::presentation(self, field.data)?,
+                0xe0 if codec == Codec::Opus => {
+                    return Err(invalid("unexpected Opus video settings"));
+                }
+                0xe1 if codec == Codec::Av1 => {
+                    return Err(invalid("unexpected AV1 audio settings"));
                 }
                 // This profile carries the pixel dimensions, sampling rate and
                 // channel count. Other display or output parameters would be lost.
@@ -148,7 +213,11 @@ impl<R: Read + Seek> Reader<'_, R> {
                 _ => (),
             }
         }
+        if codec == Codec::Opus && (delay != Some(0) || preroll != Some(80_000_000)) {
+            return Err(invalid("expected zero Opus delay and 80 ms preroll"));
+        }
         Ok(Stream {
+            codec,
             track,
             private: private.ok_or_else(|| invalid("missing CodecPrivate"))?,
             duration_ns: duration
@@ -245,7 +314,9 @@ impl Stream {
             None if !keyframe => return Err(invalid("missing initial keyframe")),
             _ => (),
         }
-        if self.track.kind == Kind::Video {
+        if matches!(self.codec, Codec::Av1 | Codec::Opus) {
+            av1::check_sample(input, self.codec, size, keyframe)?;
+        } else if self.codec == Codec::Avc {
             if size < 7 {
                 return Err(invalid("short AVC sample"));
             }
@@ -566,6 +637,22 @@ mod tests {
         for field in [0x54bb, 0x54b0, 0x54ba, 0x53b8, 0x7670] {
             rejected(with_picture_fields(element(field, [2])), 3, 1);
         }
+        let colour = element(
+            0x55b0,
+            [
+                (0x55b1, 1u8),
+                (0x55b2, 8),
+                (0x55b7, 2),
+                (0x55b8, 2),
+                (0x55b9, 1),
+                (0x55ba, 1),
+                (0x55bb, 1),
+            ]
+            .into_iter()
+            .flat_map(|(id, code)| element(id, [code]))
+            .collect::<Vec<_>>(),
+        );
+        rejected(with_picture_fields(colour), 3, 1);
     }
 
     #[test]

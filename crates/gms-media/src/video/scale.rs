@@ -25,13 +25,17 @@ pub fn half_size(input: &Frame10, width: usize, height: usize) -> io::Result<Fra
         height,
         pts: input.pts,
         color: input.color,
-        y: plane(&input.y, input.width),
-        cb: plane(&input.cb, input.width / 2),
-        cr: plane(&input.cr, input.width / 2),
+        y: plane(&input.y, input.width, std::convert::identity),
+        cb: plane(&input.cb, input.width / 2, std::convert::identity),
+        cr: plane(&input.cr, input.width / 2, std::convert::identity),
     })
 }
 
-fn plane(samples: &[u16], stride: usize) -> Vec<u16> {
+pub(crate) fn plane8(samples: &[u8], stride: usize) -> Vec<u8> {
+    plane(samples, stride, |average| average as u8)
+}
+
+fn plane<T: Copy + Into<u16>>(samples: &[T], stride: usize, pack: impl Fn(u16) -> T) -> Vec<T> {
     let mut output = Vec::with_capacity(samples.len() / 4);
     for rows in samples.chunks_exact(2 * stride) {
         let (top, bottom) = rows.split_at(stride);
@@ -39,7 +43,7 @@ fn plane(samples: &[u16], stride: usize) -> Vec<u16> {
         let (lower, _) = bottom.as_chunks::<2>();
         for (&[a, b], &[c, d]) in upper.iter().zip(lower) {
             // Four validated 10-bit samples and the rounding term sum to at most 4094.
-            output.push((a + b + c + d + 2) / 4);
+            output.push(pack((a.into() + b.into() + c.into() + d.into() + 2) / 4));
         }
     }
     output

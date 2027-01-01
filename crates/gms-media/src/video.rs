@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Square-pixel, planar 4:2:0 frames with chroma centered in each 2×2 cell.
+//! The intermediate Frame8 and Frame10 rasters are square-pixel, planar
+//! 4:2:0 with chroma centered in each 2×2 cell. Check source siting first.
 
 use std::io;
 
+pub mod av1;
 pub mod avc;
 pub mod hdr;
 pub mod hevc;

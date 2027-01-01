@@ -20,6 +20,8 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "playback/av1.rs"]
+mod av1;
 #[path = "playback/bitrate.rs"]
 mod bitrate;
 #[path = "../../../xtask/src/bin/fixtures/clips.rs"]
