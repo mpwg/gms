@@ -8,7 +8,9 @@ use axum::{
     http::{HeaderMap, Request, StatusCode, header},
 };
 use gms_store::{
-    accounts, catalog, scan,
+    accounts,
+    catalog::{self, Item},
+    scan,
     sessions::{self, Device, Login},
 };
 use serde_json::{Value, json};
@@ -20,6 +22,12 @@ use uuid::Uuid;
 
 #[path = "../../../xtask/src/bin/fixtures/clips.rs"]
 mod clips;
+#[expect(
+    clippy::duplicate_mod,
+    reason = "The episode embeds the shared H.264 generator with a square picture"
+)]
+#[path = "../../../xtask/src/bin/long_episode/episode.rs"]
+mod long_episode;
 #[expect(
     clippy::duplicate_mod,
     reason = "The long movie compiles the shared H.264 generator with its own frame rate and dimensions"
@@ -74,6 +82,36 @@ impl Library {
         accounts::set_grant(pool, admin, user, library, true)
             .await
             .unwrap();
+        let item = catalog::create_item(
+            &mut pool.acquire().await.unwrap(),
+            library,
+            Item::Movie,
+            title,
+        )
+        .await
+        .unwrap();
+        let (dir, source) = Self::scan_title(pool, admin, library, item, filename, bytes).await;
+        let login = Self::login(pool, "tablet").await;
+        Self {
+            app,
+            login,
+            library,
+            user,
+            admin,
+            item,
+            source,
+            dir,
+        }
+    }
+
+    async fn scan_title(
+        pool: &PgPool,
+        admin: Uuid,
+        library: Uuid,
+        item: Uuid,
+        filename: &str,
+        bytes: &[u8],
+    ) -> (TempDir, Uuid) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         fs::write(root.join(filename), bytes).unwrap();
@@ -86,9 +124,6 @@ impl Library {
         .unwrap();
         scan::scan_root(pool, admin, root_id).await.unwrap();
         let mut db = pool.acquire().await.unwrap();
-        let item = catalog::create_item(&mut db, library, catalog::Item::Movie, title)
-            .await
-            .unwrap();
         let edition = catalog::edition(&mut db, item, "Original").await.unwrap();
         let source: Uuid = sqlx::query_scalar("SELECT id FROM media_files WHERE root_id=$1")
             .bind(root_id)
@@ -96,18 +131,7 @@ impl Library {
             .await
             .unwrap();
         catalog::link_file(&mut db, edition, source).await.unwrap();
-        drop(db);
-        let login = Self::login(pool, "tablet").await;
-        Self {
-            app,
-            login,
-            library,
-            user,
-            admin,
-            item,
-            source,
-            dir,
-        }
+        (dir, source)
     }
 
     async fn login(pool: &PgPool, device: &str) -> Login {
@@ -164,6 +188,13 @@ impl Library {
     fn info(&self) -> String {
         format!("/Items/{}/PlaybackInfo", self.item.simple())
     }
+
+    async fn get_json(&self, path: &str) -> Value {
+        let (status, _, data) = self.read("GET", path, None, None).await;
+        assert_eq!(status, StatusCode::OK, "GET {path}");
+        serde_json::from_slice(&data).unwrap()
+    }
+
     fn url(&self, container: &str) -> String {
         format!(
             "/Videos/{}/stream{container}?Static=true&MediaSourceId={}",
@@ -380,9 +411,7 @@ async fn interval(pool: &PgPool) -> (Library, Vec<u8>) {
 }
 
 async fn interval_info(movie: &Library) -> Value {
-    let (status, _, data) = movie.read("GET", &movie.info(), None, None).await;
-    assert_eq!(status, StatusCode::OK);
-    let info: Value = serde_json::from_slice(&data).unwrap();
+    let info = movie.get_json(&movie.info()).await;
     assert_eq!(
         info["MediaSources"][0]["Id"],
         movie.source.simple().to_string()
@@ -398,12 +427,16 @@ async fn interval_playback_info_matches_jellyfin_12_4_video_and_audio(pool: PgPo
     let source = &info["MediaSources"][0];
     assert_eq!(source["Size"], 1_731_124);
     assert_eq!(source["RunTimeTicks"], 38_600_000_000_i64);
+    check_avc_aac(source, 64);
+}
+
+fn check_avc_aac(source: &Value, width: u32) {
     let streams = source["MediaStreams"].as_array().unwrap();
     assert_eq!(streams.len(), 2);
     let video = &streams[0];
     assert_eq!(video["Type"], "Video");
     assert_eq!(video["Codec"], "h264");
-    assert_eq!(video["Width"], 64);
+    assert_eq!(video["Width"], width);
     assert_eq!(video["Height"], 32);
     let audio = &streams[1];
     assert_eq!(audio["Type"], "Audio");
@@ -422,33 +455,37 @@ async fn play_original(movie: &Library, expected: &[u8]) {
     assert!(body == expected, "Direct Play changed the original MP4");
 }
 
-async fn handoff(pool: &PgPool) -> (Library, Vec<u8>) {
-    let (mut movie, original) = interval(pool).await;
-    let info = interval_info(&movie).await;
-    play_original(&movie, &original).await;
+async fn report_stop(client: &Library, item: Uuid, info: &Value, midpoint: i64) {
     for (path, ticks) in [
         ("/Sessions/Playing", 0),
-        ("/Sessions/Playing/Progress", MIDPOINT),
-        ("/Sessions/Playing/Stopped", MIDPOINT),
+        ("/Sessions/Playing/Progress", midpoint),
+        ("/Sessions/Playing/Stopped", midpoint),
     ] {
         let report = json!({
             "PlaySessionId": info["PlaySessionId"],
             "MediaSourceId": info["MediaSources"][0]["Id"],
-            "ItemId": movie.item.simple().to_string(),
+            "ItemId": item.simple().to_string(),
             "PositionTicks": ticks,
         });
-        let (status, _, bytes) = movie.read("POST", path, None, Some(report)).await;
+        let (status, _, bytes) = client.read("POST", path, None, Some(report)).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "POST {path}");
         assert!(bytes.is_empty());
     }
+}
+
+async fn handoff(pool: &PgPool) -> (Library, Vec<u8>, Login) {
+    let (mut movie, original) = interval(pool).await;
+    let info = interval_info(&movie).await;
+    play_original(&movie, &original).await;
+    report_stop(&movie, movie.item, &info, MIDPOINT).await;
     drop(movie.app);
     movie.app = gms_server::router(pool.clone()).await.unwrap();
     let next = Library::login(pool, "television").await;
     assert_eq!(next.session.user_id, movie.login.session.user_id);
     assert_ne!(next.session.device_id, movie.login.session.device_id);
     assert_ne!(next.session.id, movie.login.session.id);
-    movie.login = next;
-    (movie, original)
+    let first = std::mem::replace(&mut movie.login, next);
+    (movie, original, first)
 }
 
 async fn first_resume(movie: &Library) -> Result<i64, &'static str> {
@@ -482,7 +519,7 @@ async fn first_resume(movie: &Library) -> Result<i64, &'static str> {
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
 async fn interval_resume_is_exact_on_another_device_after_router_restart(pool: PgPool) {
-    let (movie, original) = handoff(&pool).await;
+    let (movie, original, _) = handoff(&pool).await;
     assert_eq!(first_resume(&movie).await, Ok(19_300_000_000));
     play_original(&movie, &original).await;
 }
@@ -509,11 +546,101 @@ async fn withhold_resume(
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
 async fn interval_resume_control_identifies_the_missing_reply_despite_direct_play(pool: PgPool) {
-    let (mut movie, original) = handoff(&pool).await;
+    let (mut movie, original, _) = handoff(&pool).await;
     movie.app = movie.app.layer(axum::middleware::from_fn(withhold_resume));
     play_original(&movie, &original).await;
     assert_eq!(
         first_resume(&movie).await,
         Err("GET /UserItems/Resume did not respond")
     );
+}
+
+async fn check_page(client: &Library, path: &str, expected: &[(Uuid, &str, i64)]) {
+    let page = client.get_json(path).await;
+    assert_eq!(page["TotalRecordCount"], expected.len(), "GET {path}");
+    let rows = page["Items"].as_array().unwrap();
+    assert_eq!(rows.len(), expected.len());
+    for (row, (item, kind, ticks)) in rows.iter().zip(expected) {
+        assert_eq!(row["Id"], item.simple().to_string(), "GET {path}");
+        assert_eq!(row["Type"], *kind);
+        assert_eq!(
+            row["UserData"]["PlaybackPositionTicks"], *ticks,
+            "GET {path} {kind}"
+        );
+    }
+}
+
+const EPISODE_FILE: &str = "Wave - S01E01.mkv";
+
+async fn add_episode(pool: &PgPool, client: &Library, bytes: &[u8]) -> (TempDir, Uuid, Uuid) {
+    let shows =
+        sqlx::query_scalar("INSERT INTO libraries(name,kind) VALUES ('TV','shows') RETURNING id")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    accounts::set_grant(pool, client.admin, client.user, shows, true)
+        .await
+        .unwrap();
+    let mut db = pool.acquire().await.unwrap();
+    let series_id = catalog::create_item(&mut db, shows, Item::Series, "Wave")
+        .await
+        .unwrap();
+    let season = Item::Season {
+        series_id,
+        number: 1,
+    };
+    let season_id = catalog::create_item(&mut db, shows, season, "Season 1")
+        .await
+        .unwrap();
+    let pilot = Item::Episode {
+        season_id,
+        number: 1,
+    };
+    let episode = catalog::create_item(&mut db, shows, pilot, "Pilot")
+        .await
+        .unwrap();
+    drop(db);
+    let (dir, file) =
+        Library::scan_title(pool, client.admin, shows, episode, EPISODE_FILE, bytes).await;
+    (dir, episode, file)
+}
+
+// #6 T2, Jellyfin 12.4.0 with the original 32-minute Matroska episode.
+// Return to the first device's existing session after the second one stops.
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn episode_resume_returns_to_first_device_without_moving_the_film(pool: PgPool) {
+    let (mut client, original_film, tablet) = handoff(&pool).await;
+    assert_eq!(first_resume(&client).await, Ok(19_300_000_000));
+    let bytes = long_episode::build();
+    let (dir, episode, file) = add_episode(&pool, &client, &bytes).await;
+    let id = episode.simple();
+    let info = client.get_json(&format!("/Items/{id}/PlaybackInfo")).await;
+    let source = &info["MediaSources"][0];
+    assert_eq!(source["Id"], file.simple().to_string());
+    assert_eq!(source["Size"], 1_382_640);
+    assert_eq!(source["RunTimeTicks"], 19_200_000_000_i64);
+    check_avc_aac(source, 32);
+    let url = format!(
+        "/Videos/{id}/stream.mkv?Static=true&MediaSourceId={}",
+        file.simple()
+    );
+    let (status, headers, body) = client.read("GET", &url, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_LENGTH], "1382640");
+    assert!(body == bytes, "Direct Play changed the original MKV");
+    report_stop(&client, episode, &info, 9_600_000_000).await;
+
+    client.login = tablet;
+    let current = (episode, "Episode", 9_600_000_000);
+    check_page(
+        &client,
+        RESUME,
+        &[current, (client.item, "Movie", 19_300_000_000)],
+    )
+    .await;
+    check_page(&client, "/Shows/NextUp", &[current]).await;
+    check_page(&client, "/Shows/NextUp?enableResumable=false", &[]).await;
+    assert!(fs::read(dir.path().join(EPISODE_FILE)).unwrap() == bytes);
+    assert!(fs::read(client.dir.path().join("Interval (2026).mp4")).unwrap() == original_film);
 }

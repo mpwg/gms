@@ -50,3 +50,32 @@ cargo test --locked -p gms-server --test playback -- --ignored interval_
 These are API checks. No player seek tolerance, decoder support or client
 handoff can be inferred from them. The Infuse and Plezy acceptance runs
 in [#6](https://github.com/mpwg/gms/issues/6) remain open.
+
+## Return from a TV episode
+
+Keep the first two sessions. Generate an episode with the
+[Matroska generator](../../xtask/src/bin/long_episode.rs).
+
+```sh
+mkdir -p 'target/reference/media/ClientShows/Quartz (2026)/Season 01'
+cargo run --locked -p xtask --bin long_episode -- 'target/reference/media/ClientShows/Quartz (2026)/Season 01/Quartz (2026) - S01E01.mkv'
+```
+
+Add a shows library at `/fixtures/ClientShows` with online providers
+disabled. On the second device, repeat the original-file transfer and
+playback sequence for the episode. Stop at 16:00, the start of the
+four-second magenta interval. Read resume with `mediaTypes=Video` and
+Next Up on the first device.
+
+Jellyfin 12.4.0 recognised a 32-minute episode with 32 × 32 H.264 at one
+frame per second and mono AAC at 32 kHz. All 1,382,640 bytes matched.
+Start, progress and stop returned 204. Resume returned the episode at
+9,600,000,000 ticks followed by the unchanged movie at 19,300,000,000.
+Both were halfway through and unwatched. Next Up returned the episode.
+With `enableResumable=false` the list was empty. With only
+`enableTotalRecordCount=false` the episode remained and the count was zero.
+
+```sh
+cargo test --locked -p xtask --test long_episode
+cargo test --locked -p gms-server --test playback -- --ignored episode_resume_
+```
