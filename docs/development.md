@@ -590,6 +590,17 @@ or `/Items/{itemId}/Images/Backdrop`, optionally with index `/0`. GMS
 checks library access and file availability on every read. GET returns
 the original bytes. HEAD returns the same type and length without a body.
 
+`GET /Items/{itemId}/Images` lists the selected images with their tags,
+width, height and size in bytes. An available item without images returns
+an empty array. An inaccessible item returns 404.
+
+Administrators can POST Base64 text with the original `image/png` or
+`image/jpeg` content type to either image URL. A manual selection takes
+priority over provider images. DELETE removes the manual selection and
+restores the highest ranked provider image if one is available. The
+[comparison notes](../contracts/reference/artwork.md) cover differences
+from Jellyfin.
+
 The [artwork API](../crates/gms-store/src/artwork.rs) accepts PNG and
 JPEG images up to 8 MiB and 8192 pixels per axis. It checks headers and
 framing without decoding pixels or verifying checksums. Trusted importers

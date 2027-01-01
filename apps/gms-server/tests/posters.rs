@@ -6,6 +6,8 @@
 //! GMS requires a session for both methods to enforce library grants.
 //! RFC 9110 §9.3.2 requires HEAD to omit the image body.
 
+#[path = "posters/edit.rs"]
+mod edit;
 #[path = "support/images.rs"]
 mod images;
 
@@ -84,6 +86,7 @@ async fn poster_lookup_requires_a_session_before_checking_the_item(pool: PgPool)
 struct Catalog {
     app: Router,
     admin: Uuid,
+    admin_password: String,
     reader: Uuid,
     library: Uuid,
     movie: Uuid,
@@ -94,7 +97,8 @@ struct Catalog {
 impl Catalog {
     async fn new(pool: &PgPool) -> Self {
         let app = gms_server::router(pool.clone()).await.unwrap();
-        let admin = accounts::setup_admin(pool, "All", Uuid::new_v4().to_string())
+        let admin_password = Uuid::new_v4().to_string();
+        let admin = accounts::setup_admin(pool, "All", admin_password.clone())
             .await
             .unwrap();
         let password = Uuid::new_v4().to_string();
@@ -139,12 +143,28 @@ impl Catalog {
         Self {
             app,
             admin,
+            admin_password,
             reader,
             library,
             movie,
             file,
             login,
         }
+    }
+
+    async fn admin_token(&self, pool: &PgPool) -> String {
+        sessions::authenticate(
+            pool,
+            "All",
+            self.admin_password.clone(),
+            Device {
+                id: "owner",
+                name: "Catalog editor",
+            },
+        )
+        .await
+        .unwrap()
+        .token
     }
 
     async fn read(&self, method: &str, path: &str, status: StatusCode) -> (HeaderMap, Vec<u8>) {
@@ -757,4 +777,92 @@ async fn provider_lists_fetch_only_the_requested_image_and_preserve_it_on_outage
     assert_eq!(c.json(&item).await, initial);
     c.image("Primary", &gray(55)).await;
     c.image("Backdrop", &gray(44)).await;
+}
+
+// #90 T2. Jellyfin 12.4.0 reports the original dimensions, length and
+// tag. Primary has no image index. Backdrop starts at zero.
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn image_info_tracks_the_visible_selection_and_never_reveals_storage_paths(pool: PgPool) {
+    let c = Catalog::new(&pool).await;
+    let path = format!("/Items/{}/Images", c.movie);
+    assert_eq!(c.json(&path).await, json!([]));
+    let panel = images::panel(16, 8, 90);
+    artwork::ingest(
+        &pool,
+        c.admin,
+        c.movie,
+        Primary,
+        Tmdb,
+        "/external.png",
+        &panel,
+    )
+    .await
+    .unwrap();
+    artwork::select(&pool, c.admin, c.movie, Backdrop, &jpeg())
+        .await
+        .unwrap();
+    let item = c.json(&format!("/Items/{}", c.movie)).await;
+    let info = c.json(&path).await;
+    assert_eq!(
+        info,
+        json!([
+            {"ImageType":"Primary","Width":16,"Height":8,"Size":204,"ImageTag":item["ImageTags"]["Primary"]},
+            {"ImageType":"Backdrop","ImageIndex":0,"Width":1,"Height":1,"Size":137,"ImageTag":item["BackdropImageTags"][0]}
+        ])
+    );
+    artwork::select(&pool, c.admin, c.movie, Primary, &gray(20))
+        .await
+        .unwrap();
+    let replaced = c.json(&path).await;
+    assert_ne!(replaced[0]["ImageTag"], info[0]["ImageTag"]);
+    assert_eq!(replaced[0]["Width"], 1);
+    assert_eq!(replaced[0]["Size"], 70);
+    assert_eq!(replaced[1], info[1]);
+    artwork::unlock(&pool, c.admin, c.movie, Primary)
+        .await
+        .unwrap();
+    assert_eq!(c.json(&path).await, info);
+    request(&c.app, None, "GET", &path, StatusCode::UNAUTHORIZED).await;
+    c.read("GET", "/Items/wrong/Images", StatusCode::BAD_REQUEST)
+        .await;
+    accounts::set_grant(&pool, c.admin, c.reader, c.library, false)
+        .await
+        .unwrap();
+    c.read("GET", &path, StatusCode::NOT_FOUND).await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn image_parameters_check_the_index_and_reject_malformed_values_for_get_and_head(
+    pool: PgPool,
+) {
+    let c = Catalog::new(&pool).await;
+    let path = format!("/Items/{}/Images", c.movie);
+    artwork::select(&pool, c.admin, c.movie, Primary, &png())
+        .await
+        .unwrap();
+    for method in ["GET", "HEAD"] {
+        for suffix in ["Primary/1", "Primary/-1", "Primary?imageIndex=1", "Thumb"] {
+            c.read(method, &format!("{path}/{suffix}"), StatusCode::NOT_FOUND)
+                .await;
+        }
+        for (suffix, field) in [
+            ("Miscellaneous", "imageType"),
+            ("Primary/wrong", "imageIndex"),
+            ("Primary?imageIndex=wrong", "imageIndex"),
+            ("Primary/0?maxWidth=wrong", "maxWidth"),
+            ("Primary?quality=bad", "quality"),
+        ] {
+            let (_, body) = c
+                .read(method, &format!("{path}/{suffix}"), StatusCode::BAD_REQUEST)
+                .await;
+            if method == "GET" {
+                let error: Value = serde_json::from_slice(&body).unwrap();
+                assert!(error["errors"][field].is_array(), "{error}");
+            }
+        }
+        c.read(method, &format!("{path}/primary/00"), StatusCode::OK)
+            .await;
+    }
 }

@@ -2,7 +2,7 @@
 
 //! Provider artwork and per-item manual selections.
 
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::{
@@ -43,6 +43,15 @@ pub struct Image {
     pub source: String,
     pub asset: Option<String>,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Info {
+    pub tag: Uuid,
+    pub kind: Kind,
+    pub width: u32,
+    pub height: u32,
+    pub size: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -212,34 +221,53 @@ async fn save(
     origin: Option<(Provider, &str)>,
     bytes: &[u8],
 ) -> Result<(), Error> {
+    store(&mut tx, item, kind, origin, bytes)
+        .await
+        .map_err(|error| match error {
+            SaveError::Invalid => Error::Invalid,
+            SaveError::Database(error) => Error::from(error),
+        })?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Validate and store a provider, manual or local image on the caller's connection.
+pub(crate) async fn store(
+    db: &mut PgConnection,
+    item: Uuid,
+    kind: Kind,
+    origin: Option<(Provider, &str)>,
+    bytes: &[u8],
+) -> Result<(), SaveError> {
     let (provider, asset) = origin.unzip();
     if asset.is_some_and(|id| !valid_asset(id)) {
-        return Err(Error::Invalid);
+        return Err(SaveError::Invalid);
     }
-    let format = posters::validate(bytes).map_err(|error| match error {
-        SaveError::Invalid => Error::Invalid,
-        SaveError::Database(_) => Error::Database,
-    })?;
+    let header = posters::inspect(bytes)?;
     // The tag identifies the bytes. A new asset name can change provenance
-    // without invalidating the client's cached image.
+    // without invalidating the client's cached image. Filling in missing
+    // dimensions alone also leaves the modification time unchanged.
     sqlx::query(
-        "INSERT INTO item_artwork AS a(item_id,kind,source,asset,format,data)
-         VALUES($1,$2,coalesce($3::text,'manual'),$4,$5,$6)
+        "INSERT INTO item_artwork AS a(item_id,kind,source,asset,format,data,width,height)
+         VALUES($1,$2,coalesce($3::text,'manual'),$4,$5,$6,$7,$8)
          ON CONFLICT(item_id,kind,source) DO UPDATE
          SET asset=excluded.asset,format=excluded.format,data=excluded.data,
+             width=excluded.width,height=excluded.height,
              tag=CASE WHEN a.data=excluded.data THEN a.tag ELSE excluded.tag END,
-             updated_at=excluded.updated_at
-         WHERE a.asset IS DISTINCT FROM excluded.asset OR a.data<>excluded.data",
+             updated_at=CASE WHEN a.width IS NULL AND a.asset IS NOT DISTINCT FROM excluded.asset
+                                  AND a.data=excluded.data THEN a.updated_at ELSE excluded.updated_at END
+         WHERE a.width IS NULL OR a.asset IS DISTINCT FROM excluded.asset OR a.data<>excluded.data",
     )
     .bind(item)
     .bind(kind)
     .bind(provider)
     .bind(asset)
-    .bind(format)
+    .bind(header.format)
     .bind(bytes)
-    .execute(&mut *tx)
+    .bind(i32::from(header.width))
+    .bind(i32::from(header.height))
+    .execute(db)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -255,24 +283,38 @@ pub async fn lock(
     // Take the exclusive item lock before reading the selection. This waits
     // for both ordinary and identified refreshes, even by another admin.
     let (mut tx, _) = metadata::edit(pool, actor, item).await?;
-    let saved = sqlx::query(
-        "INSERT INTO item_artwork AS manual(item_id,kind,source,format,data,tag)
-         SELECT a.item_id,a.kind,'manual',a.format,a.data,a.tag
+    let legacy: Option<Vec<u8>> = sqlx::query_scalar(
+        "INSERT INTO item_artwork AS manual(item_id,kind,source,format,data,tag,width,height)
+         SELECT a.item_id,a.kind,'manual',a.format,a.data,a.tag,a.width,a.height
          FROM gms_selected_artwork s
          JOIN item_artwork a USING(item_id,kind,source,tag)
          JOIN gms_available_items($1) i ON i.id=s.item_id
          WHERE i.id=$2 AND s.kind=$3 AND s.tag=$4
          ON CONFLICT(item_id,kind,source) DO UPDATE SET tag=excluded.tag
-         WHERE manual.tag=excluded.tag",
+         WHERE manual.tag=excluded.tag
+         RETURNING CASE WHEN manual.width IS NULL THEN manual.data END",
     )
     .bind(actor)
     .bind(item)
     .bind(kind)
     .bind(expected_tag)
-    .execute(&mut *tx)
-    .await?;
-    if saved.rows_affected() == 0 {
-        return Err(Error::Invalid);
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::Invalid)?;
+    // Keep pre-upgrade locks valid even for images with unreadable headers.
+    if let Some(bytes) = legacy
+        && let Ok(header) = posters::inspect(&bytes)
+    {
+        sqlx::query(
+            "UPDATE item_artwork SET width=$3,height=$4
+             WHERE item_id=$1 AND kind=$2 AND source='manual'",
+        )
+        .bind(item)
+        .bind(kind)
+        .bind(i32::from(header.width))
+        .bind(i32::from(header.height))
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     Ok(())
@@ -316,6 +358,53 @@ async fn release(
     }
     tx.commit().await?;
     Ok(())
+}
+
+/// Return the selected images in display order, or None for an unavailable item.
+/// Only pre-upgrade rows require the image body. Skip unreadable legacy images.
+pub async fn infos(pool: &PgPool, actor: Uuid, item: Uuid) -> sqlx::Result<Option<Vec<Info>>> {
+    let rows = sqlx::query(
+        "SELECT a.tag,a.kind,a.width,a.height,octet_length(a.data) AS size,
+                CASE WHEN a.width IS NULL THEN a.data END AS legacy
+         FROM gms_available_items($1) i
+         LEFT JOIN gms_selected_artwork s ON s.item_id=i.id
+         LEFT JOIN item_artwork a ON (a.item_id,a.kind,a.source)=(s.item_id,s.kind,s.source)
+         WHERE i.id=$2
+         ORDER BY a.kind='primary' DESC",
+    )
+    .bind(actor)
+    .bind(item)
+    .fetch_all(pool)
+    .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut images = Vec::new();
+    for row in rows {
+        let Some(tag) = row.try_get::<Option<Uuid>, _>("tag")? else {
+            continue;
+        };
+        let (width, height) = if let Some(bytes) = row.try_get::<Option<&[u8]>, _>("legacy")? {
+            let Ok(size) = posters::dimensions(bytes) else {
+                continue;
+            };
+            size
+        } else {
+            // Both columns are constrained to 1..=8192.
+            (
+                row.try_get::<i32, _>("width")?.cast_unsigned(),
+                row.try_get::<i32, _>("height")?.cast_unsigned(),
+            )
+        };
+        images.push(Info {
+            tag,
+            kind: row.try_get("kind")?,
+            width,
+            height,
+            size: row.try_get("size")?,
+        });
+    }
+    Ok(Some(images))
 }
 
 /// Read availability, authorization and the selected image in one snapshot.

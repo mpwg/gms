@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! GMS #52. Synthetic provider responses exercise the artwork policy without
+//! GMS #52 and #90. Synthetic provider responses exercise the artwork policy without
 //! contacting any external service.
 
 use gms_store::{
     accounts,
     artwork::{
-        self, Error, Image, Import,
+        self, Error, Image, Import, Info,
         Kind::{self, Backdrop, Primary},
         Provider::{Fanart, Tmdb, Tvdb},
     },
     catalog::{self, Item, ItemKind},
     metadata,
-    posters::Format,
+    posters::{self, Format},
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -103,6 +103,170 @@ fn check(image: &Image, source: &str, asset: Option<&str>, gray: u8) {
     assert_eq!(image.data.as_deref(), Some(png(gray).as_slice()));
     assert!(image.updated_at.ends_with('Z'));
     assert!(!image.tag.is_nil());
+}
+
+// ITU-T T.81, Annex B. Synthetic 1920x1080 framing with a placeholder scan.
+const WIDE: &[u8] = b"\xff\xd8\xff\xc0\0\x0b\x08\x04\x38\x07\x80\x01\x01\x11\0\
+                      \xff\xda\0\x08\x01\x01\0\0\x3f\0\x3f\xff\xd9";
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn infos_distinguish_empty_visible_titles_from_denied_or_unavailable_titles(
+    pool: PgPool,
+) -> TestResult {
+    let c = Catalog::new(&pool).await?;
+    let read = async || artwork::infos(&pool, c.viewer, c.movie).await;
+    assert_eq!(read().await?, Some(vec![]));
+    artwork::ingest(&pool, c.admin, c.movie, Primary, Tmdb, "cover", &png(4)).await?;
+    let tag = c.read(&pool, Primary).await.tag;
+    assert_eq!(
+        read().await?,
+        Some(vec![Info {
+            tag,
+            kind: Primary,
+            width: 1,
+            height: 1,
+            size: 70,
+        }])
+    );
+    accounts::set_grant(&pool, c.admin, c.viewer, c.library, false).await?;
+    assert_eq!(read().await?, None);
+    accounts::set_grant(&pool, c.admin, c.viewer, c.library, true).await?;
+    sqlx::query("UPDATE media_files SET available=false WHERE id=$1")
+        .bind(c.file)
+        .execute(&pool)
+        .await?;
+    assert_eq!(read().await?, None);
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn infos_list_only_selected_images_in_primary_then_backdrop_order(
+    pool: PgPool,
+) -> TestResult {
+    let c = Catalog::new(&pool).await?;
+    let read = async || artwork::infos(&pool, c.viewer, c.movie).await;
+    artwork::ingest(&pool, c.admin, c.movie, Backdrop, Fanart, "sky", WIDE).await?;
+    artwork::ingest(&pool, c.admin, c.movie, Primary, Tmdb, "poster", WIDE).await?;
+    let backdrop = Info {
+        tag: c.read(&pool, Backdrop).await.tag,
+        kind: Backdrop,
+        width: 1920,
+        height: 1080,
+        size: 28,
+    };
+    let provider = Info {
+        tag: c.read(&pool, Primary).await.tag,
+        kind: Primary,
+        ..backdrop
+    };
+    artwork::select(&pool, c.admin, c.movie, Primary, &png(10)).await?;
+    let manual = Info {
+        tag: c.read(&pool, Primary).await.tag,
+        kind: Primary,
+        width: 1,
+        height: 1,
+        size: 70,
+    };
+    assert_eq!(read().await?, Some(vec![manual, backdrop]));
+    artwork::unlock(&pool, c.admin, c.movie, Primary).await?;
+    assert_eq!(read().await?, Some(vec![provider, backdrop]));
+    artwork::configure(&pool, c.admin, c.library, &[Tvdb]).await?;
+    assert_eq!(read().await?, Some(vec![]));
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn infos_read_legacy_dimensions_and_skip_only_unreadable_images(pool: PgPool) -> TestResult {
+    let migrations = sqlx::migrate!();
+    migrations.run_to(42, &pool).await?;
+    let c = Catalog::new(&pool).await?;
+    let tag = sqlx::query_scalar(
+        "INSERT INTO item_artwork(item_id,kind,source,asset,format,data)
+         VALUES($1,'primary','tmdb','cover','jpeg',$2) RETURNING tag",
+    )
+    .bind(c.movie)
+    .bind(WIDE)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO item_artwork(item_id,kind,format,data)
+         VALUES($1,'backdrop','png',decode('89504e470d0a1a0a','hex'))",
+    )
+    .bind(c.movie)
+    .execute(&pool)
+    .await?;
+    migrations.run(&pool).await?;
+    assert_eq!(
+        stored_dimensions(&pool, c.movie, Primary, "tmdb").await?,
+        None
+    );
+    let before = c.read(&pool, Primary).await;
+    let expected = Info {
+        tag,
+        kind: Primary,
+        width: 1920,
+        height: 1080,
+        size: 28,
+    };
+    assert_eq!(
+        artwork::infos(&pool, c.viewer, c.movie).await?,
+        Some(vec![expected])
+    );
+    artwork::lock(&pool, c.admin, c.movie, Primary, tag).await?;
+    assert_eq!(c.read(&pool, Primary).await.tag, tag);
+    assert_eq!(
+        stored_dimensions(&pool, c.movie, Primary, "manual").await?,
+        Some((1920, 1080))
+    );
+    artwork::unlock(&pool, c.admin, c.movie, Primary).await?;
+    artwork::ingest(&pool, c.admin, c.movie, Primary, Tmdb, "cover", WIDE).await?;
+    let refreshed = c.read(&pool, Primary).await;
+    assert_eq!(refreshed.tag, tag);
+    assert_eq!(refreshed.updated_at, before.updated_at);
+    assert_eq!(
+        stored_dimensions(&pool, c.movie, Primary, "tmdb").await?,
+        Some((1920, 1080))
+    );
+    Ok(())
+}
+
+async fn stored_dimensions(
+    pool: &PgPool,
+    movie: Uuid,
+    kind: Kind,
+    source: &str,
+) -> sqlx::Result<Option<(i32, i32)>> {
+    sqlx::query_as(
+        "SELECT width,height FROM item_artwork
+         WHERE item_id=$1 AND kind=$2 AND source=$3 AND width IS NOT NULL",
+    )
+    .bind(movie)
+    .bind(kind)
+    .bind(source)
+    .fetch_optional(pool)
+    .await
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn image_imports_replacements_and_locks_persist_dimensions(pool: PgPool) -> TestResult {
+    let c = Catalog::new(&pool).await?;
+    let size = async |kind, source: &str| stored_dimensions(&pool, c.movie, kind, source).await;
+    posters::save(&mut *pool.acquire().await?, c.movie, WIDE).await?;
+    assert_eq!(size(Primary, "manual").await?, Some((1920, 1080)));
+    artwork::select(&pool, c.admin, c.movie, Primary, &png(1)).await?;
+    assert_eq!(size(Primary, "manual").await?, Some((1, 1)));
+    artwork::ingest(&pool, c.admin, c.movie, Backdrop, Fanart, "sky", &png(2)).await?;
+    assert_eq!(size(Backdrop, "fanart").await?, Some((1, 1)));
+    artwork::ingest(&pool, c.admin, c.movie, Backdrop, Fanart, "sky", WIDE).await?;
+    assert_eq!(size(Backdrop, "fanart").await?, Some((1920, 1080)));
+    let tag = c.read(&pool, Backdrop).await.tag;
+    artwork::lock(&pool, c.admin, c.movie, Backdrop, tag).await?;
+    assert_eq!(size(Backdrop, "manual").await?, Some((1920, 1080)));
+    Ok(())
 }
 
 async fn identify(

@@ -4,19 +4,33 @@ pub fn png() -> Vec<u8> {
     gray(128)
 }
 
-// Original 1x1 grayscale PNG. DEFLATE scanline [0, pixel] followed by
-// Adler-32. PNG (3rd ed.) §§5, 11, RFCs 1950 and 1951.
 pub fn gray(pixel: u8) -> Vec<u8> {
+    panel(1, 1, pixel)
+}
+
+// Original grayscale PNG with a single stored DEFLATE block.
+// PNG (3rd ed.) §§5, 11 and RFCs 1950 and 1951.
+pub fn panel(width: u8, height: u8, pixel: u8) -> Vec<u8> {
+    assert!(width > 0 && height > 0);
     let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut scan = b"IDAT\x78\x01\x01\x02\0\xfd\xff\0".to_vec();
-    scan.push(pixel);
-    scan.extend((u16::from(pixel) + 2).to_be_bytes());
-    scan.extend((u16::from(pixel) + 1).to_be_bytes());
-    for chunk in [
-        b"IHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0".as_slice(),
-        &scan,
-        b"IEND",
-    ] {
+    let mut header = b"IHDR".to_vec();
+    header.extend(u32::from(width).to_be_bytes());
+    header.extend(u32::from(height).to_be_bytes());
+    header.extend([8, 0, 0, 0, 0]);
+    let mut scan = b"IDAT\x78\x01\x01".to_vec();
+    let length = (u16::from(width) + 1) * u16::from(height);
+    scan.extend(length.to_le_bytes());
+    scan.extend((!length).to_le_bytes());
+    let (mut a, mut b) = (1_u32, 0_u32);
+    for _ in 0..height {
+        for byte in std::iter::once(0).chain(std::iter::repeat_n(pixel, width.into())) {
+            scan.push(byte);
+            a = (a + u32::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+    }
+    scan.extend(((b << 16) | a).to_be_bytes());
+    for chunk in [header.as_slice(), &scan, b"IEND"] {
         let mut crc = !0_u32;
         for &byte in chunk {
             crc ^= u32::from(byte);

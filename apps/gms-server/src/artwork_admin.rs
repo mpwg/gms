@@ -2,21 +2,15 @@
 
 //! GMS administrative artwork policy and manual image selection.
 
-use std::error::Error as _;
-
 use axum::{
     Json, Router,
     body::to_bytes,
     extract::{Path, Request, State, rejection::PathRejection},
-    http::{StatusCode, header},
+    http::StatusCode,
     middleware::map_response,
     routing::{get, post},
 };
-use gms_store::{
-    artwork::{self, Error, Kind, Provider},
-    posters::{self, Format, SaveError},
-};
-use http_body_util::LengthLimitError;
+use gms_store::artwork::{self, Error, Kind, Provider};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -24,6 +18,7 @@ use uuid::Uuid;
 use crate::{
     ApiResult,
     admin::{Admin, no_store, object},
+    image_upload::{self, Transfer},
 };
 
 pub(super) fn routes() -> Router<PgPool> {
@@ -131,31 +126,7 @@ async fn upload(
     request: Request,
 ) -> ApiResult<StatusCode> {
     let (item, kind) = target(path)?;
-    let mut types = request.headers().get_all(header::CONTENT_TYPE).iter();
-    let declared = match (types.next(), types.next()) {
-        (Some(t), None) if t.as_bytes().eq_ignore_ascii_case(b"image/png") => Format::Png,
-        (Some(t), None) if t.as_bytes().eq_ignore_ascii_case(b"image/jpeg") => Format::Jpeg,
-        _ => return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
-    };
-    let data = to_bytes(request.into_body(), posters::MAX_BYTES)
-        .await
-        .map_err(|error| {
-            if error.source().is_some_and(|e| e.is::<LengthLimitError>()) {
-                StatusCode::PAYLOAD_TOO_LARGE
-            } else {
-                StatusCode::BAD_REQUEST
-            }
-        })?;
-    let actual = posters::validate(&data).map_err(|error| match error {
-        SaveError::Invalid => StatusCode::BAD_REQUEST,
-        SaveError::Database(_) => StatusCode::SERVICE_UNAVAILABLE,
-    })?;
-    if !matches!(
-        (declared, actual),
-        (Format::Png, Format::Png) | (Format::Jpeg, Format::Jpeg)
-    ) {
-        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    }
+    let data = image_upload::artwork(request, Transfer::Raw).await?;
     artwork::select(&pool, actor, item, kind, &data)
         .await
         .map_err(status)?;

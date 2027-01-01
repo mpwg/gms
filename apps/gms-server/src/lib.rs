@@ -14,6 +14,7 @@ mod direct;
 mod display_preferences;
 mod hls;
 mod identification;
+mod image_upload;
 mod library_root;
 mod limits;
 mod manager_client;
