@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Local policy checks for #3 and #102. Jellyfin OpenAPI 12.4.0
+//! UpdateUserPolicy: https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json.
+//! The reference accepted a restricted folder list with 204.
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode, header},
+};
+use gms_store::{
+    accounts,
+    sessions::{self, Device, Login},
+};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+async fn request(
+    app: &Router,
+    actor: Option<&Login>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    expected: StatusCode,
+) -> Value {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(login) = actor {
+        request = request.header(
+            header::AUTHORIZATION,
+            format!(r#"MediaBrowser Token="{}""#, login.token),
+        );
+    }
+    let body = if let Some(data) = body {
+        request = request.header(header::CONTENT_TYPE, "application/json");
+        Body::from(data.to_string())
+    } else {
+        Body::empty()
+    };
+    let response = app
+        .clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), expected, "{method} {path}");
+    if matches!(expected, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN) {
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next());
+        assert_eq!(content_type, Some("application/json"));
+    }
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    if bytes.is_empty() {
+        assert_ne!(expected, StatusCode::OK);
+        Value::Null
+    } else {
+        assert_ne!(expected, StatusCode::NO_CONTENT);
+        let data: Value = serde_json::from_slice(&bytes).unwrap();
+        if matches!(expected, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN) {
+            assert_eq!(data["status"], expected.as_u16());
+            assert!(data["title"].is_string());
+        }
+        data
+    }
+}
+
+async fn login(pool: &PgPool, name: &str, device_id: &str) -> Login {
+    sessions::authenticate(
+        pool,
+        name,
+        "fixture".into(),
+        Device {
+            id: device_id,
+            name: "Screen",
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn library(pool: &PgPool, kind: &str) -> Uuid {
+    sqlx::query_scalar("INSERT INTO libraries(kind,name) VALUES ($1,$1) RETURNING id")
+        .bind(kind)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+struct Fixture {
+    app: Router,
+    admin: Login,
+    a: Login,
+    b: Login,
+    movies: Uuid,
+    shows: Uuid,
+}
+
+impl Fixture {
+    async fn new(pool: &PgPool) -> Self {
+        let app = gms_server::router(pool.clone()).await.unwrap();
+        let owner = accounts::setup_admin(pool, "Robin", "fixture".into())
+            .await
+            .unwrap();
+        let movies = library(pool, "movies").await;
+        let shows = library(pool, "shows").await;
+        for (name, grant) in [("Alex", movies), ("Lee", shows)] {
+            let user = accounts::create_user(pool, owner, name, "fixture".into())
+                .await
+                .unwrap();
+            accounts::set_grant(pool, owner, user, grant, true)
+                .await
+                .unwrap();
+        }
+        Self {
+            app,
+            admin: login(pool, "Robin", "A").await,
+            a: login(pool, "Alex", "A").await,
+            b: login(pool, "Lee", "B").await,
+            movies,
+            shows,
+        }
+    }
+
+    async fn change(&self, actor: &Login, target: Uuid, policy: Value, expected: StatusCode) {
+        let path = format!("/Users/{}/Policy", target.simple());
+        request(
+            &self.app,
+            Some(actor),
+            "POST",
+            &path,
+            Some(policy),
+            expected,
+        )
+        .await;
+    }
+
+    async fn profile(&self, actor: &Login) -> Value {
+        request(
+            &self.app,
+            Some(actor),
+            "GET",
+            "/Users/Me",
+            None,
+            StatusCode::OK,
+        )
+        .await
+    }
+
+    async fn check_library(&self, actor: &Login, grant: Uuid) {
+        let profile = self.profile(actor).await;
+        assert_eq!(profile["Policy"]["IsAdministrator"], false);
+        assert_eq!(profile["Policy"]["EnableAllFolders"], false);
+        assert_eq!(
+            profile["Policy"]["EnabledFolders"],
+            json!([grant.simple().to_string()])
+        );
+        let views = request(
+            &self.app,
+            Some(actor),
+            "GET",
+            "/UserViews",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(views["TotalRecordCount"], 1);
+        assert_eq!(views["Items"][0]["Id"], grant.simple().to_string());
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn regular_user_cannot_promote_self_and_a_revoked_session_cannot_read_its_profile(
+    pool: PgPool,
+) {
+    let f = Fixture::new(&pool).await;
+    f.change(
+        &f.a,
+        f.a.session.user_id,
+        json!({"IsAdministrator":true,"EnableAllFolders":true}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    f.check_library(&f.a, f.movies).await;
+    sessions::revoke(&pool, f.admin.session.user_id, f.a.session.id)
+        .await
+        .unwrap();
+    request(
+        &f.app,
+        Some(&f.a),
+        "GET",
+        "/Users/Me",
+        None,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn administrator_replaces_only_the_named_users_grants(pool: PgPool) {
+    let f = Fixture::new(&pool).await;
+    let other_movies = library(&pool, "movies").await;
+    f.check_library(&f.a, f.movies).await;
+    f.check_library(&f.b, f.shows).await;
+    f.change(
+        &f.admin,
+        f.a.session.user_id,
+        json!({
+            "EnableAllFolders":false,"EnabledFolders":[other_movies.simple().to_string()]
+        }),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    f.check_library(&f.a, other_movies).await;
+    f.check_library(&f.b, f.shows).await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn ordinary_user_cannot_modify_a_second_account_even_after_relogin(pool: PgPool) {
+    let f = Fixture::new(&pool).await;
+    f.change(
+        &f.a,
+        f.b.session.user_id,
+        json!({"EnabledFolders":[f.shows,f.movies]}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    f.check_library(&f.b, f.shows).await;
+    f.check_library(&login(&pool, "Lee", "C").await, f.shows)
+        .await;
+    f.check_library(&login(&pool, "Alex", "D").await, f.movies)
+        .await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn unknown_library_rolls_back_role_disable_grants_and_session_revocation(pool: PgPool) {
+    let f = Fixture::new(&pool).await;
+    for all in [false, true] {
+        f.change(
+            &f.admin,
+            f.a.session.user_id,
+            json!({
+                "IsAdministrator":true, "IsDisabled":true,
+                "EnableAllFolders":all, "EnabledFolders":[f.shows, Uuid::nil()]
+            }),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        f.check_library(&f.a, f.movies).await;
+    }
+    f.check_library(&f.b, f.shows).await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn disabling_an_account_permanently_revokes_all_its_existing_sessions(pool: PgPool) {
+    let f = Fixture::new(&pool).await;
+    let second = login(&pool, "Alex", "Tablet").await;
+    let target = f.a.session.user_id;
+    f.change(
+        &f.admin,
+        target,
+        json!({"IsDisabled":true}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    request(
+        &f.app,
+        Some(&f.a),
+        "GET",
+        "/Users/Me",
+        None,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    f.change(
+        &f.admin,
+        target,
+        json!({"isDisabled":false}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    for session in [&second, &f.a] {
+        request(
+            &f.app,
+            Some(session),
+            "GET",
+            "/Users/Me",
+            None,
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    }
+    f.check_library(&login(&pool, "Alex", "New").await, f.movies)
+        .await;
+    f.check_library(&f.b, f.shows).await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn promotion_is_explicit_and_administrators_cannot_lock_themselves_out(pool: PgPool) {
+    let f = Fixture::new(&pool).await;
+    for payload in [json!({"IsDisabled":true}), json!({"IsAdministrator":false})] {
+        f.change(
+            &f.admin,
+            f.admin.session.user_id,
+            payload,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert_eq!(f.profile(&f.admin).await["Policy"]["IsAdministrator"], true);
+    }
+    f.change(
+        &f.admin,
+        f.a.session.user_id,
+        json!({"isAdministrator":true}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    assert_eq!(f.profile(&f.a).await["Policy"]["IsAdministrator"], true);
+    f.change(
+        &f.admin,
+        f.a.session.user_id,
+        json!({"IsAdministrator":false}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    f.check_library(&f.a, f.movies).await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn all_folders_grants_a_snapshot_without_granting_future_libraries(pool: PgPool) {
+    let f = Fixture::new(&pool).await;
+    let target = f.a.session.user_id;
+    f.change(
+        &f.admin,
+        target,
+        json!({"enableAllFolders":true}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let future = library(&pool, "shows").await;
+    let profile = f.profile(&f.a).await;
+    assert_eq!(profile["Policy"]["IsAdministrator"], false);
+    assert_eq!(profile["Policy"]["EnableAllFolders"], false);
+    assert_eq!(
+        profile["Policy"]["EnabledFolders"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(accounts::can_read(&pool, target, f.movies).await.unwrap());
+    assert!(accounts::can_read(&pool, target, f.shows).await.unwrap());
+    assert!(!accounts::can_read(&pool, target, future).await.unwrap());
+    f.change(
+        &f.admin,
+        target,
+        json!({"EnableAllFolders":false}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    assert_eq!(f.profile(&f.a).await["Policy"]["EnabledFolders"], json!([]));
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn policy_requires_auth_a_known_user_and_a_valid_body(pool: PgPool) {
+    let f = Fixture::new(&pool).await;
+    let path = format!("/Users/{}/Policy", f.a.session.user_id);
+    request(
+        &f.app,
+        Some(&f.a),
+        "POST",
+        &path,
+        None,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    request(
+        &f.app,
+        None,
+        "POST",
+        &path,
+        Some(json!({"IsAdministrator":true})),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    for body in [
+        None,
+        Some(json!({})),
+        Some(json!({"IsAdministrator":"true"})),
+        Some(json!({"EnableAllFolders":true,"BlockedMediaFolders":[f.movies]})),
+        Some(json!({"EnabledFolders":["not-an-id"]})),
+        Some(json!({"IsDisabled":true,"AuthenticationProviderId":"Unknown"})),
+    ] {
+        request(
+            &f.app,
+            Some(&f.admin),
+            "POST",
+            &path,
+            body,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    f.change(
+        &f.admin,
+        Uuid::nil(),
+        json!({"IsDisabled":true}),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let own = f.profile(&f.a).await;
+    f.change(
+        &f.admin,
+        f.a.session.user_id,
+        own["Policy"].clone(),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    f.check_library(&f.a, f.movies).await;
+}

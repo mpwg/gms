@@ -6,6 +6,7 @@ use uuid::Uuid;
 pub mod accounts;
 pub mod browse;
 pub mod catalog;
+pub mod policy;
 pub mod progress;
 pub mod scan;
 pub mod sessions;

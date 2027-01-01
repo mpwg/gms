@@ -6,6 +6,7 @@ mod authorization;
 mod browse;
 mod direct;
 mod playback;
+mod policy;
 mod progress;
 mod sessions;
 mod startup;
@@ -43,6 +44,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .route("/Startup/Complete", post(startup::complete))
         .merge(browse::routes())
         .merge(playback::routes())
+        .merge(policy::routes())
         .merge(progress::routes())
         .merge(user_data::routes())
         .layer(map_response(jellyfin_content_type))

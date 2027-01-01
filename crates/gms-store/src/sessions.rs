@@ -111,6 +111,16 @@ pub async fn authenticate(
     .bind(device.name)
     .fetch_one(&mut *tx)
     .await?;
+    // The device upsert holds the row lock until commit. Concurrent logins for
+    // this account and device replace each other in that same order.
+    sqlx::query(
+        "UPDATE sessions SET revoked_at=now()
+         WHERE user_id=$1 AND device_id=$2 AND revoked_at IS NULL",
+    )
+    .bind(user_id)
+    .bind(device_id)
+    .execute(&mut *tx)
+    .await?;
     let token = issue_token()?;
     let id = sqlx::query_scalar(
         "INSERT INTO sessions (user_id, device_id, token_digest, expires_at)

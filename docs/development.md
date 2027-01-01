@@ -34,9 +34,16 @@ Use the [MediaBrowser header](https://gist.github.com/nielsvanvelzen/ea047d9028f
 with a device ID. POST `Username` and `Pw` as JSON to
 `/Users/AuthenticateByName`. Use the returned `AccessToken` as the
 `Token` in the header to GET `/Users/Me` or POST `/Sessions/Logout`.
-Keep credentials and tokens out of logs. Each sign-in creates a separate
-session with a 30-day lifetime. The reported API version identifies the
+Keep credentials and tokens out of logs. A successful sign-in replaces
+the previous token for that account and device. Other devices keep their
+sessions. Tokens expire after 30 days. The reported API version identifies the
 contract target. Full compatibility is still under test.
+
+Administrators can POST to `/Users/{userId}/Policy` to change roles,
+disable an account and replace its library grants. Disabling an account
+revokes its sessions. Omit a setting to preserve it. `EnableAllFolders`
+grants the libraries present at the time of the request. New libraries
+need separate grants. Unknown restrictions return 400.
 
 ## Local and CI checks
 

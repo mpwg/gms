@@ -153,7 +153,7 @@ async fn device_identity_is_scoped_to_the_account(pool: PgPool) {
     assert_ne!(first.session.id, second.session.id);
     assert_eq!(first.session.device_id, second.session.device_id);
     assert_ne!(second.session.device_id, third.session.device_id);
-    let session = resolve(&pool, &first.token, None).await.unwrap();
+    let session = resolve(&pool, &second.token, None).await.unwrap();
     assert_eq!(session.device_name, "Kitchen");
     let session = resolve(&pool, &third.token, None).await.unwrap();
     assert_eq!(session.user_id, other);
@@ -165,7 +165,17 @@ async fn device_identity_is_scoped_to_the_account(pool: PgPool) {
 async fn logout_requires_the_right_device_and_revokes_only_the_current_token(pool: PgPool) {
     admin(&pool).await;
     let first = login(&pool, "Renée").await;
-    let second = login(&pool, "Renée").await;
+    let second = authenticate(
+        &pool,
+        "Renée",
+        PASSWORD.into(),
+        Device {
+            id: "tablet",
+            name: "Tablet",
+        },
+    )
+    .await
+    .unwrap();
     for (token, device) in [
         ("unknown", None),
         (first.token.as_str(), Some("tv-2")),
@@ -193,6 +203,20 @@ async fn logout_requires_the_right_device_and_revokes_only_the_current_token(poo
         Err(SessionError::Unauthorized)
     ));
     assert!(resolve(&pool, &second.token, None).await.is_ok());
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn replacing_a_login_on_the_same_device_invalidates_the_previous_token(pool: PgPool) {
+    admin(&pool).await;
+    let first = login(&pool, "Renée").await;
+    let replacement = login(&pool, "Renée").await;
+    assert_eq!(first.session.device_id, replacement.session.device_id);
+    assert!(matches!(
+        resolve(&pool, &first.token, None).await,
+        Err(SessionError::Unauthorized)
+    ));
+    assert!(resolve(&pool, &replacement.token, None).await.is_ok());
 }
 
 #[sqlx::test]
