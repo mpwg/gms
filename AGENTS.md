@@ -9,6 +9,12 @@
 - Der Rust-Server, der eigenständige Rust-Transcoder und PostgreSQL laufen in Docker. Die Weboberfläche dient ausschliesslich der Administration. Halte Medien und Plex-Quellen beim Import schreibgeschützt.
 - GitHub Issues sind öffentlich. Verwende synthetische Beispiele. Halte private Infrastruktur, persönliche Daten, Tokens, Datenbankkopien und unbereinigte Protokolle aus Repository, Issues und Testdaten heraus.
 
+## Rust-Workspace
+
+- Halte `apps/gms-server` und `apps/gms-transcoder` einzeln baubar. Die beiden Programme hängen weder voneinander noch von den Prüfwerkzeugen ab.
+- Lege nur gemeinsam verwendete Schnittstellentypen in `crates/gms-types` ab. Projektprüfungen gehören in `xtask`.
+- Verwende die gemeinsame `Cargo.lock` und prüfe beide Ziele mit `--locked`. Die Befehle stehen in [README.md](README.md).
+
 ## Sprachen
 
 - Schreibe Anwendungslogik, Server, Transcoder, Werkzeuge, Prüfprogramme, Automatisierungslogik und Tests in Rust. Rendere die Administration in Rust als HTML mit CSS. Nutze Formulare und die Funktionen des Browsers, wo sie ausreichen.
