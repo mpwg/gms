@@ -15,6 +15,7 @@ use axum::{
 use gms_store::{
     accounts,
     catalog::{self, Item},
+    library_scan::{RootScan, RootStatus, scan_library},
     progress::{self, Event, Playback},
     scan::{self, scan_root},
     sessions::{self, Device, Login},
@@ -371,11 +372,18 @@ async fn t3_offline_root_preserves_progress_while_a_sibling_updates(pool: PgPool
     // must not prevent a separate root of the same library from advancing.
     fs::rename(&archive, &offline).unwrap();
     fs::rename(online.join("two.mp4"), online.join("moved.mp4")).unwrap();
-    assert!(matches!(
-        show.scan(first_root).await,
-        Err(scan::ScanError::Read(_))
-    ));
-    show.scan(second_root).await.unwrap();
+    let results = scan_library(&show.pool, show.login.session.user_id, show.library)
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results.contains(&RootScan {
+        root_id: first_root,
+        status: RootStatus::Unavailable
+    }));
+    assert!(results.contains(&RootScan {
+        root_id: second_root,
+        status: RootStatus::Scanned
+    }));
     assert_eq!(show.source(first_root, "one.mkv").await, first_file);
     assert_eq!(show.source(second_root, "moved.mp4").await, second_file);
     show.check_resume(&first, first_file).await;
@@ -383,8 +391,15 @@ async fn t3_offline_root_preserves_progress_while_a_sibling_updates(pool: PgPool
     show.check_stream(&second, second_file, &second_bytes).await;
 
     fs::rename(&offline, &archive).unwrap();
-    show.scan(first_root).await.unwrap();
-    show.scan(second_root).await.unwrap();
+    let results = scan_library(&show.pool, show.login.session.user_id, show.library)
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(
+        results
+            .iter()
+            .all(|root| root.status == RootStatus::Scanned)
+    );
     assert_eq!(show.source(first_root, "one.mkv").await, first_file);
     assert_eq!(show.source(second_root, "moved.mp4").await, second_file);
     show.check_inventory(&[first.id, second.id], 2).await;

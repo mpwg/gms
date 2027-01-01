@@ -88,6 +88,15 @@ with empty target directories and a locked dependency update in an isolated
 fixture. The [Jellyfin reference check](../contracts/README.md) requires a
 separate download.
 
+## Database access
+
+The [store](../crates/gms-store/src) uses SQLx with PostgreSQL migrations.
+Named Rust structs map results by column name. Shared SQL functions apply
+library permissions before filtering and pagination. For example, catalog
+search and Next Up both read `gms_catalog_entries`. The session code locks
+the current account and device while replacing a token. The PostgreSQL
+tests cover the resulting behaviour across concurrent connections.
+
 ## Database tests
 
 Use a disposable PostgreSQL 19 cluster with UTF-8 encoding. Set `DATABASE_URL`
@@ -112,6 +121,8 @@ containers. A database row per root in `scan_incidents` records the most
 recent scan that skipped these entries, with separate counts for links
 and containers. A filesystem read error or scan-wide limit aborts the
 scan and preserves both the previous catalog and the incident record.
+Use `library_scan::scan_library` to refresh each root in one library.
+An unreachable root gets its own status. Other roots can still finish.
 
 The scanner compares the root's device and inode before publishing
 changes. A different mount or a concurrent scan leaves the previous
