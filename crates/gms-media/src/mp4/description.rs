@@ -27,8 +27,13 @@ impl<R: Read + Seek> Source<'_, R> {
                     if version == 0 {
                         body.take(18)?;
                         while let Some((kind, data)) = self.next(&mut body)? {
-                            if &kind == b"esds" {
-                                track.profile = self.audio_profile(data)?.map(str::to_owned);
+                            if &kind == b"esds"
+                                && let Some(mut config) = self.audio_config(data)?
+                            {
+                                // Even explicit rates, core delay and both sync
+                                // extensions fit within this fixed prefix.
+                                let prefix = config.take(config.len().min(16))?;
+                                super::aac::describe(&self.bytes(prefix, 16)?, track)?;
                             }
                         }
                     }
@@ -126,7 +131,7 @@ impl<R: Read + Seek> Source<'_, R> {
         Err(invalid("Invalid MPEG-4 descriptor size"))
     }
 
-    fn audio_profile(&mut self, mut esds: Span) -> io::Result<Option<&'static str>> {
+    fn audio_config(&mut self, mut esds: Span) -> io::Result<Option<Span>> {
         esds.take(4)?;
         let Some(mut stream) = self.descriptor(esds, 3)? else {
             return Ok(None);
@@ -146,20 +151,11 @@ impl<R: Read + Seek> Source<'_, R> {
         let Some(mut decoder) = self.descriptor(stream, 4)? else {
             return Ok(None);
         };
-        if self.read::<1>(&mut decoder)? != [0x40] {
+        let [object, stream_type] = self.read(&mut decoder)?;
+        if object != 0x40 || stream_type >> 2 != 5 {
             return Ok(None);
         }
-        decoder.take(12)?;
-        let Some(mut config) = self.descriptor(decoder, 5)? else {
-            return Ok(None);
-        };
-        let [byte] = self.read(&mut config)?;
-        Ok(match byte >> 3 {
-            1 => Some("AAC Main"),
-            2 => Some("AAC LC"),
-            5 => Some("HE-AAC"),
-            29 => Some("HE-AAC v2"),
-            _ => None,
-        })
+        decoder.take(11)?;
+        self.descriptor(decoder, 5)
     }
 }

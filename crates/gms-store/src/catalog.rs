@@ -216,6 +216,7 @@ pub struct Track<'a> {
     pub forced: Option<bool>,
     pub width: Option<i64>,
     pub height: Option<i64>,
+    pub audio: Option<&'a gms_media::Audio>,
 }
 
 pub async fn save_track(
@@ -225,13 +226,14 @@ pub async fn save_track(
 ) -> sqlx::Result<Uuid> {
     sqlx::query_scalar(
         "INSERT INTO tracks(file_id,number,kind,codec,profile,language,name,enabled,original,
-                            is_default,forced,width,height)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+                            is_default,forced,width,height,channels,sample_rate)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
          ON CONFLICT (file_id,number) DO UPDATE SET
            kind=EXCLUDED.kind, codec=EXCLUDED.codec, profile=EXCLUDED.profile,
            language=EXCLUDED.language, name=EXCLUDED.name, enabled=EXCLUDED.enabled,
            original=EXCLUDED.original, is_default=EXCLUDED.is_default, forced=EXCLUDED.forced,
-           width=EXCLUDED.width, height=EXCLUDED.height RETURNING id",
+           width=EXCLUDED.width, height=EXCLUDED.height,
+           channels=EXCLUDED.channels, sample_rate=EXCLUDED.sample_rate RETURNING id",
     )
     .bind(file_id)
     .bind(track.number)
@@ -246,6 +248,8 @@ pub async fn save_track(
     .bind(track.forced)
     .bind(track.width)
     .bind(track.height)
+    .bind(track.audio.and_then(|a| a.channels).map(i64::from))
+    .bind(track.audio.and_then(|a| a.sample_rate).map(i64::from))
     .fetch_one(db)
     .await
 }

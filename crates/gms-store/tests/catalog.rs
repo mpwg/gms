@@ -390,11 +390,31 @@ async fn track_identity_is_scoped_to_the_file_and_track_number(pool: PgPool) -> 
         forced: Some(false),
         width: None,
         height: None,
+        audio: Some(&gms_media::Audio {
+            channels: Some(2),
+            sample_rate: Some(48_000),
+        }),
     };
     let id = save_track(&mut db, first, &track).await?;
+    let read_audio = "SELECT channels,sample_rate FROM tracks WHERE id=$1";
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(read_audio)
+            .bind(id)
+            .fetch_one(&mut *db)
+            .await?,
+        (2, 48_000)
+    );
     assert_ne!(save_track(&mut db, second, &track).await?, id);
     track.language = Some("eng");
+    track.audio = None;
     assert_eq!(save_track(&mut db, first, &track).await?, id);
+    assert_eq!(
+        sqlx::query_as::<_, (Option<i64>, Option<i64>)>(read_audio)
+            .bind(id)
+            .fetch_one(&mut *db)
+            .await?,
+        (None, None)
+    );
     track.number = 2;
     assert_ne!(save_track(&mut db, first, &track).await?, id);
     let rows: Vec<(i64, String, String, bool, bool)> = sqlx::query_as(

@@ -76,6 +76,12 @@ async fn repeat_scan_inserts_each_supported_file_and_track_once(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(tracks, [(saved[1].0, "A_OPUS".to_string())]);
+    let channels: Option<i64> = sqlx::query_scalar("SELECT channels FROM tracks WHERE file_id=$1")
+        .bind(saved[1].0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(channels, Some(2));
     assert_eq!(fs::read(root.join("a.mp4")).unwrap(), mp4());
     assert_eq!(fs::read(root.join("b.mkv")).unwrap(), MKV);
 }

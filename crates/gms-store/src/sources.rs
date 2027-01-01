@@ -28,6 +28,8 @@ pub struct Stream {
     pub name: Option<String>,
     pub width: Option<i64>,
     pub height: Option<i64>,
+    pub channels: Option<i64>,
+    pub sample_rate: Option<i64>,
     pub is_default: Option<bool>,
     pub forced: Option<bool>,
     pub original: Option<bool>,
@@ -61,7 +63,7 @@ pub async fn available(
 pub async fn streams(pool: &PgPool, actor: Uuid, files: &[Uuid]) -> sqlx::Result<Vec<Stream>> {
     sqlx::query_as(
         "SELECT t.file_id,t.kind,t.codec,t.profile,t.language,t.name,t.width,t.height,
-                t.is_default,t.forced,t.original
+                t.channels,t.sample_rate,t.is_default,t.forced,t.original
          FROM gms_readable_libraries($1) l
          JOIN media_files f ON f.library_id=l.id
          JOIN tracks t ON t.file_id=f.id

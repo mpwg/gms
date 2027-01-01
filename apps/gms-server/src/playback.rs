@@ -187,6 +187,7 @@ fn media_stream(track: &Stream, index: usize) -> Value {
     let mut dto = json!({"Index":index,"Type":kind,"Codec":codec,
         "Profile":track.profile,"Language":track.language,"Title":track.name,
         "Width":track.width,"Height":track.height,"IsDefault":track.is_default,
+        "Channels":track.channels,"SampleRate":track.sample_rate,
         "IsForced":track.forced,"IsOriginal":track.original,"IsExternal":false});
     if let Some(fields) = dto.as_object_mut() {
         fields.retain(|_, v| !v.is_null());

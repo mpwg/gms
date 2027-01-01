@@ -38,6 +38,13 @@ pub struct Track {
     pub forced: Option<bool>,
     pub duration: Option<Duration>,
     pub video: Option<Video>,
+    pub audio: Option<Audio>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Audio {
+    pub channels: Option<u32>,
+    pub sample_rate: Option<u32>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]

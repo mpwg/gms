@@ -60,6 +60,97 @@ fn visual(tag: &[u8; 4], data: Vec<u8>) -> Vec<u8> {
     atom(tag, &[header, data].concat())
 }
 
+// ISO/IEC 14496-3:2019, subparts 1 and 4. The MP4 sample entry and
+// media timescale deliberately indicate stereo and 48 kHz regardless of ASC.
+fn aac_movie(config: &[u8]) -> Vec<u8> {
+    let len = u8::try_from(config.len()).unwrap();
+    let mut esds = vec![0; 4];
+    esds.extend([3, 23 + len, 0, 9, 0]); // ES_Descriptor
+    esds.extend([4, 15 + len, 0x40, 0x15]); // MPEG-4 audio
+    esds.extend([0; 11]); // buffer size and bitrates
+    esds.extend([5, len]); // DecoderSpecificInfo
+    esds.extend(config);
+    esds.extend([6, 1, 2]);
+    let mut entry = words(&[0, 1, 0, 0, 2 << 16 | 16, 0, 48_000 << 16]);
+    entry.extend(atom(b"esds", &esds));
+    let audio = track(9, b"soun", atom(b"mp4a", &entry), vec![], vec![]);
+    movie(&[audio], &[])
+}
+
+#[test]
+fn aac_properties_come_from_audio_specific_config() {
+    for (config, channels, sample_rate) in [
+        (&[0x12, 0x88][..], 1, 32_000),
+        (&[0x11, 0xb0], 6, 48_000), // RFC 3640 §3.3.6
+        (&[0x12, 0x38], 8, 44_100),
+        (&[0x17, 0x80, 0x3e, 0x80, 0x08], 1, 32_000), // explicit frequency
+        (&[0x12, 0x88, 0x56, 0xe5, 0x00], 1, 32_000), // no SBR
+    ] {
+        let result = inspect(&mut Cursor::new(aac_movie(config)), 512).unwrap();
+        let track = &result.tracks[0];
+        assert_eq!(track.profile.as_deref(), Some("AAC LC"));
+        assert_eq!(
+            track.audio,
+            Some(crate::Audio {
+                channels: Some(channels),
+                sample_rate: Some(sample_rate),
+            })
+        );
+    }
+}
+
+#[test]
+fn aac_configuration_must_fit_the_decoder_specific_descriptor() {
+    for config in [
+        &[0x12][..],
+        &[0x17, 0x80, 0x3e, 0x80],
+        &[0x2b, 0x92],
+        &[0x13, 0x10, 0x56, 0xe5],
+    ] {
+        invalid(&aac_movie(config), 512);
+    }
+}
+
+#[test]
+fn aac_does_not_infer_unknown_parameters_from_the_sample_entry() {
+    for (config, channels, sample_rate) in [
+        ([0x12, 0x00], None, Some(44_100)), // channels depend on a program config element
+        ([0x16, 0x90], Some(2), None),      // reserved frequency index
+    ] {
+        let result = inspect(&mut Cursor::new(aac_movie(&config)), 512).unwrap();
+        assert_eq!(
+            result.tracks[0].audio,
+            Some(crate::Audio {
+                channels,
+                sample_rate,
+            })
+        );
+    }
+    let unknown = inspect(&mut Cursor::new(aac_movie(&[0x41, 0x90])), 512).unwrap();
+    assert_eq!(unknown.tracks[0].audio, None);
+}
+
+#[test]
+fn aac_extensions_distinguish_output_from_the_core_rate_and_channels() {
+    // ISO/IEC 14496-3:2019. A 24 kHz core, explicit 48 kHz SBR.
+    for (config, profile) in [
+        (&[0x2b, 0x11, 0x88, 0][..], "HE-AAC"),
+        (&[0xeb, 0x09, 0x88, 0], "HE-AAC v2"),
+        (&[0x13, 0x10, 0x56, 0xe5, 0x98], "HE-AAC"),
+        (&[0x13, 0x08, 0x56, 0xe5, 0x9d, 0x48, 0x80], "HE-AAC v2"),
+    ] {
+        let result = inspect(&mut Cursor::new(aac_movie(config)), 512).unwrap();
+        assert_eq!(result.tracks[0].profile.as_deref(), Some(profile));
+        assert_eq!(
+            result.tracks[0].audio,
+            Some(crate::Audio {
+                channels: Some(2),
+                sample_rate: Some(48_000),
+            })
+        );
+    }
+}
+
 #[test]
 fn avc_aac_and_referenced_chapter_times() {
     let avc = visual(b"avc1", atom(b"avcC", &[1, 100, 0, 40, 255, 224, 0]));

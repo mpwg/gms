@@ -9,6 +9,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+mod aac;
 mod description;
 mod fragments;
 mod samples;
@@ -190,6 +191,7 @@ impl<R: Read + Seek> Source<'_, R> {
             forced: None,
             duration: None,
             video: None,
+            audio: None,
         };
         let mut scale = None;
         let mut table = None;

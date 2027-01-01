@@ -3,7 +3,7 @@
 //! #39. Synthetic Matroska v4 metadata based on RFC 9559 §5.1 and RFC 8794 §§4–7.
 
 use super::inspect;
-use crate::{Chapter, Inspection, Kind, SeekPoint, Video};
+use crate::{Audio, Chapter, Inspection, Kind, SeekPoint, Video};
 use std::io::{self, Cursor, ErrorKind};
 use std::time::Duration;
 
@@ -121,6 +121,72 @@ fn audio() -> Vec<u8> {
     element(0x1654ae6b, entry(1, 2, "A_AC3", element(0xe1, [])))
 }
 
+// RFC 9559 §5.1.4.1.29.2, Table 19. SBR's output rate takes precedence
+// regardless of element order. Without SBR, use the track sampling rate.
+#[test]
+fn reads_channels_and_output_rate_per_audio_track() {
+    let surround = element(
+        0xe1,
+        [element(0x9f, [6]), element(0xb5, 48_000f32.to_be_bytes())].concat(),
+    );
+    let sbr = element(
+        0xe1,
+        [
+            element(0x78b5, 44_100f64.to_be_bytes()),
+            element(0xb5, 22_050f32.to_be_bytes()),
+            element(0x9f, [2]),
+        ]
+        .concat(),
+    );
+    let tracks = element(
+        0x1654ae6b,
+        [entry(1, 2, "A_AC3", surround), entry(2, 2, "A_AAC", sbr)].concat(),
+    );
+    let tracks = parse(&document([info(vec![]), tracks].concat()))
+        .unwrap()
+        .tracks;
+    assert_eq!(
+        tracks[0].audio,
+        Some(Audio {
+            channels: Some(6),
+            sample_rate: Some(48_000),
+        })
+    );
+    assert_eq!(
+        tracks[1].audio,
+        Some(Audio {
+            channels: Some(2),
+            sample_rate: Some(44_100),
+        })
+    );
+}
+
+// RFC 8794 §11.1.19. Mandatory defaults require the parent Audio element.
+#[test]
+fn audio_defaults_apply_only_within_the_audio_element() {
+    let tracks = element(
+        0x1654ae6b,
+        [
+            entry(1, 2, "A_PCM/INT/LIT", element(0xe1, [])),
+            entry(2, 2, "A_AC3", vec![]),
+            entry(3, 17, "S_TEXT/UTF8", element(0xe1, [])),
+        ]
+        .concat(),
+    );
+    let tracks = parse(&document([info(vec![]), tracks].concat()))
+        .unwrap()
+        .tracks;
+    assert_eq!(
+        tracks[0].audio,
+        Some(Audio {
+            channels: Some(1),
+            sample_rate: Some(8_000),
+        })
+    );
+    assert_eq!(tracks[1].audio, None);
+    assert_eq!(tracks[2].audio, None);
+}
+
 #[test]
 fn no_cues_preserves_tracks_without_inventing_seek_points() {
     // One silent 16-bit mono PCM sample. Its cluster timestamp is not a cue.
@@ -159,6 +225,80 @@ fn invalid(bytes: &[u8]) {
     assert_eq!(parse(bytes).unwrap_err().kind(), ErrorKind::InvalidData);
 }
 
+fn with_audio_fields(fields: Vec<u8>) -> Vec<u8> {
+    let tracks = element(0x1654ae6b, entry(1, 2, "A_AAC", element(0xe1, fields)));
+    document([info(vec![]), tracks].concat())
+}
+
+// RFC 8794 §11.1.6.8 requires readers to interpret mandatory empty
+// elements using their defaults, distinct from an explicitly stored zero.
+#[test]
+fn empty_mandatory_audio_fields_are_distinct_from_zero_values() {
+    let file = with_audio_fields([element(0x9f, []), element(0xb5, [])].concat());
+    assert_eq!(
+        parse(&file).unwrap().tracks[0].audio,
+        Some(Audio {
+            channels: Some(1),
+            sample_rate: Some(8_000),
+        })
+    );
+    invalid(&with_audio_fields(element(0x78b5, [])));
+}
+
+#[test]
+fn rejects_zero_overflowing_and_duplicate_audio_channels() {
+    for fields in [
+        element(0x9f, [0]),
+        element(0x9f, (1_u64 << 32).to_be_bytes()),
+        [element(0x9f, [2]), element(0x9f, [6])].concat(),
+    ] {
+        invalid(&with_audio_fields(fields));
+    }
+}
+
+#[test]
+fn rejects_malformed_audio_frequencies_even_when_an_output_rate_is_present() {
+    for id in [0xb5, 0x78b5] {
+        let other = if id == 0xb5 { 0x78b5 } else { 0xb5 };
+        for field in [
+            element(id, 0f32.to_be_bytes()),
+            element(id, (-1f64).to_be_bytes()),
+            element(id, f32::INFINITY.to_be_bytes()),
+            element(id, f64::NAN.to_be_bytes()),
+            element(id, 4_294_967_296f64.to_be_bytes()),
+            element(id, [0; 3]),
+            [
+                element(id, 8_000f32.to_be_bytes()),
+                element(id, 16_000f32.to_be_bytes()),
+            ]
+            .concat(),
+        ] {
+            invalid(&with_audio_fields(
+                [element(other, 48_000f32.to_be_bytes()), field].concat(),
+            ));
+        }
+    }
+}
+
+#[test]
+fn fractional_output_rate_is_neither_rounded_nor_replaced_by_the_input_rate() {
+    let file = with_audio_fields(
+        [
+            element(0xb5, 22_050f32.to_be_bytes()),
+            element(0x78b5, 44_100.5f64.to_be_bytes()),
+            element(0x9f, [2]),
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        parse(&file).unwrap().tracks[0].audio,
+        Some(Audio {
+            channels: Some(2),
+            sample_rate: None,
+        })
+    );
+}
+
 #[test]
 fn rejects_invalid_vints_and_children_that_cross_their_parent() {
     for broken in [
@@ -182,6 +322,7 @@ fn rejects_invalid_track_data_instead_of_returning_defaults() {
         element(0x22b59c, "français"),
         element(0xd7, [5]),
         element(0x86, "A_FLAC"),
+        [element(0xe1, []), element(0xe1, [])].concat(),
         [element(0x88, [1]), element(0x88, [0])].concat(),
         element(0x88, [2]),
         element(0x55aa, [0; 9]),

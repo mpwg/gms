@@ -1,0 +1,52 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+
+# Resume across devices
+
+The [movie generator](../../xtask/src/bin/long_movie.rs) produces a
+64-minute, 20-second MP4 with silent AAC LC audio and H.264 video.
+Colour changes every ten seconds. Green starts at the 32:10 stop
+position. Each change starts with an independently decodable frame.
+
+Use the [reference setup](README.md) with a separate Compose project and
+configuration. Keep this film out of the two-title baseline libraries.
+
+```sh
+mkdir -p 'target/reference/media/ClientTest/Interval (2026)'
+cargo run --locked -p xtask --bin long_movie -- 'target/reference/media/ClientTest/Interval (2026)/Interval (2026).mp4'
+docker --context orbstack compose -p gms-client-probe -f contracts/reference/compose.yaml up -d --wait
+```
+
+1. In the new reference, create a movie library at `/fixtures/ClientTest`
+   with online providers disabled. Sign in on the first device. Confirm the
+   movie has two streams and a duration of 38,600,000,000 ticks.
+2. Read PlaybackInfo, retain the returned source and play session, and
+   fetch the original with `static=true`. Report start at zero, progress
+   and stop at 19,300,000,000 ticks using the same account, device, item,
+   source and session. Read `/UserItems/Resume` immediately.
+3. Restart the reference and sign in as the same user on a second device.
+   Record the first resume response. Give a separate viewer no library
+   grants and check that its catalog and resume list are empty.
+
+## Observed HTTP results
+
+Jellyfin 12.4.0 on Linux arm64 identified 64 × 32 H.264 at one frame per
+second and mono AAC at 32 kHz. All 1,731,124 bytes matched the original.
+The three playback notifications returned 204. Both resume reads returned
+200, the original item and exactly 19,300,000,000 ticks with `Played=false`.
+The restricted account saw zero entries in both lists.
+
+The [GMS tests](../../apps/gms-server/tests/playback.rs) use a fresh router
+with the same PostgreSQL database and a second device session. Require
+the exact confirmed position on the first read. The negative control
+withholds the resume response after a successful original-file transfer.
+It must identify the missing GET by name. Run the tests on a disposable
+cluster as described in the [development guide](../../docs/development.md).
+
+```sh
+cargo test --locked -p xtask --test long_movie
+cargo test --locked -p gms-server --test playback -- --ignored interval_
+```
+
+These are API checks. No player seek tolerance, decoder support or client
+handoff can be inferred from them. The Infuse and Plezy acceptance runs
+in [#6](https://github.com/mpwg/gms/issues/6) remain open.

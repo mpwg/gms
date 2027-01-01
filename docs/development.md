@@ -155,6 +155,10 @@ selected source ID as `MediaSourceId` when requesting the original through
 library grant, item, source and current file identity. HEAD returns the full
 length. GET accepts a single byte range. No transcoder is required.
 
+The scanner records channel counts and sample rates when available
+from the MP4 AAC configuration or Matroska audio elements. Rescan older
+libraries to populate these fields. PlaybackInfo omits unknown values.
+
 The [playback tests](../apps/gms-server/tests/playback.rs) show how to scan
 the [generated media](../contracts/reference/README.md), assign editions,
 log in and read the original bytes with a disposable database.

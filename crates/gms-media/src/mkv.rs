@@ -9,7 +9,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::time::Duration;
 
-use crate::{Inspection, Kind, Track, Video};
+use crate::{Audio, Inspection, Kind, Track, Video};
 use ebml::{Element, Reader, invalid};
 
 const SEGMENT: u32 = 0x18538067;
@@ -34,6 +34,8 @@ fn set_once<T>(field: &mut Option<T>, value: T) -> io::Result<()> {
 /// Limit inspection to `budget` bytes, at most 16 MiB and 262,144 elements.
 /// Missing Language, FlagEnabled, FlagDefault and FlagForced use their Matroska
 /// defaults (eng, true, true and false). LanguageBCP47 takes precedence.
+/// Only an Audio element supplies audio metadata. Report the output
+/// sampling frequency when available, omitting fractional rates.
 /// Chapters use the default edition, flattened in file order. Cue offsets
 /// address the cluster header or, for CueRelativePosition, the block.
 pub fn inspect<R: Read + Seek>(reader: &mut R, budget: u64) -> io::Result<Inspection> {
@@ -167,6 +169,7 @@ impl<R: Read + Seek> Reader<'_, R> {
         let mut forced = None;
         let mut original = None;
         let mut video = None;
+        let mut audio = None;
         let mut dolby_vision_profile = None;
         while let Some(field) = self.next(&mut fields)? {
             match field.id {
@@ -190,6 +193,7 @@ impl<R: Read + Seek> Reader<'_, R> {
                 0x55aa => set_once(&mut forced, self.flag(&field)?)?,
                 0x55ae => set_once(&mut original, self.flag(&field)?)?,
                 0xe0 => set_once(&mut video, self.picture(field.data)?)?,
+                0xe1 => set_once(&mut audio, self.audio(field.data)?)?,
                 0x41e4 => {
                     if let Some(profile) = self.block_mapping(field.data)? {
                         dolby_vision_profile = Some(profile);
@@ -204,11 +208,12 @@ impl<R: Read + Seek> Reader<'_, R> {
         if let Some(picture) = &mut video {
             picture.dolby_vision_profile = dolby_vision_profile;
         }
+        let kind = kind.ok_or_else(|| invalid("missing Matroska TrackType"))?;
         Ok(Track {
             number: number
                 .filter(|&n| n != 0)
                 .ok_or_else(|| invalid("missing or invalid TrackNumber"))?,
-            kind: kind.ok_or_else(|| invalid("missing Matroska TrackType"))?,
+            kind,
             codec,
             profile: None,
             language: Some(bcp47.or(language).unwrap_or_else(|| "eng".into())),
@@ -219,7 +224,47 @@ impl<R: Read + Seek> Reader<'_, R> {
             original,
             duration: None,
             video,
+            audio: audio.filter(|_| kind == Kind::Audio),
         })
+    }
+
+    fn audio(&mut self, mut fields: Range<u64>) -> io::Result<Audio> {
+        // RFC 9559 §5.1.4.1.29 and RFC 8794 §§11.1.6.8, 11.1.19.
+        // Missing and empty mandatory fields inherit the same defaults.
+        const DEFAULT_CHANNELS: u32 = 1;
+        const DEFAULT_SAMPLING: f64 = 8_000.0;
+        let mut channels = None;
+        let mut sampling = None;
+        let mut output = None;
+        while let Some(field) = self.next(&mut fields)? {
+            match field.id {
+                0x9f if field.len() == 0 => set_once(&mut channels, DEFAULT_CHANNELS)?,
+                0x9f => {
+                    let count = self.number::<u32>(&field)?;
+                    if count == 0 {
+                        return Err(invalid("zero Matroska channel count"));
+                    }
+                    set_once(&mut channels, count)?;
+                }
+                0xb5 if field.len() == 0 => set_once(&mut sampling, DEFAULT_SAMPLING)?,
+                0xb5 => set_once(&mut sampling, self.frequency(&field)?)?,
+                0x78b5 => set_once(&mut output, self.frequency(&field)?)?,
+                _ => (),
+            }
+        }
+        let rate = output.or(sampling).unwrap_or(DEFAULT_SAMPLING);
+        Ok(Audio {
+            channels: Some(channels.unwrap_or(DEFAULT_CHANNELS)),
+            sample_rate: (rate.fract() == 0.0).then_some(rate as u32),
+        })
+    }
+
+    fn frequency(&mut self, field: &Element) -> io::Result<f64> {
+        let rate = self.float(field)?;
+        if rate <= 0.0 || rate > f64::from(u32::MAX) {
+            return Err(invalid("Matroska sampling frequency out of range"));
+        }
+        Ok(rate)
     }
 
     fn picture(&mut self, mut fields: Range<u64>) -> io::Result<Video> {

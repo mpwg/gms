@@ -216,6 +216,7 @@ async fn save_tracks(
             forced: input.forced,
             width: input.video.as_ref().and_then(|v| v.width).map(i64::from),
             height: input.video.as_ref().and_then(|v| v.height).map(i64::from),
+            audio: input.audio.as_ref(),
         };
         catalog::save_track(db, file, &track).await?;
     }
