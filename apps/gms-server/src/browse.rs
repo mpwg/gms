@@ -35,7 +35,9 @@ pub fn routes() -> Router<PgPool> {
         .route("/Search/Hints", get(hints))
         .route("/Shows/{seriesId}/Seasons", get(seasons))
         .route("/Shows/{seriesId}/Episodes", get(episodes))
+        .route("/Shows/Upcoming", get(upcoming))
         .merge(crate::posters::routes())
+        .merge(crate::next_up::routes())
         .route_layer(map_response(catalog_error))
 }
 
@@ -80,23 +82,25 @@ struct Options {
     is_hidden: Option<bool>,
     #[serde(alias = "EnableUserData")]
     enable_user_data: Option<bool>,
+    #[serde(alias = "EnableImages")]
+    enable_images: Option<bool>,
     #[serde(alias = "IsFavorite")]
     is_favorite: Option<bool>,
     #[serde(alias = "Filters")]
     filters: Option<String>,
 }
 
-struct Catalog {
-    pool: PgPool,
-    actor: Uuid,
+pub(super) struct Catalog {
+    pub(super) pool: PgPool,
+    pub(super) actor: Uuid,
     role: Role,
-    server: Uuid,
+    pub(super) server: Uuid,
     options: Options,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct ItemPage {
+pub(super) struct ItemPage {
     items: Vec<Value>,
     total_record_count: i64,
     start_index: u32,
@@ -191,6 +195,12 @@ pub(crate) fn item(entry: Entry, server: Uuid) -> Value {
     result["SeasonId"] = json!(entry.season_id.map(id));
     result["SeriesName"] = json!(entry.series_name);
     result["SeasonName"] = json!(entry.season_name);
+    if let Some(date) = entry.premiere_date {
+        result["PremiereDate"] = json!(date);
+    }
+    if let Some(tag) = entry.primary_tag {
+        result["ImageTags"] = json!({"Primary":id(tag)});
+    }
     result
 }
 
@@ -260,7 +270,7 @@ async fn details(catalog: Catalog, requested: RequestedId) -> ApiResult<Json<Val
         .await
         .map_err(unavailable)?
     {
-        let mut result = item(entry, catalog.server);
+        let mut result = catalog.present(entry);
         if catalog.options.enable_user_data != Some(false) {
             let data = user_data::get(&catalog.pool, catalog.actor, requested)
                 .await
@@ -280,13 +290,20 @@ async fn details(catalog: Catalog, requested: RequestedId) -> ApiResult<Json<Val
 }
 
 impl Catalog {
+    fn present(&self, mut entry: Entry) -> Value {
+        if self.options.enable_images == Some(false) {
+            entry.primary_tag = None;
+        }
+        item(entry, self.server)
+    }
+
     async fn libraries(&self) -> ApiResult<Vec<Library>> {
         browse::libraries(&self.pool, self.actor)
             .await
             .map_err(unavailable)
     }
 
-    async fn page(&self, page: browse::Page) -> ApiResult<Json<ItemPage>> {
+    pub(super) async fn page(&self, page: browse::Page) -> ApiResult<Json<ItemPage>> {
         let mut personal = HashMap::new();
         if self.options.enable_user_data != Some(false) && !page.items.is_empty() {
             let ids: Vec<_> = page.items.iter().map(|entry| entry.id).collect();
@@ -300,7 +317,7 @@ impl Catalog {
             .into_iter()
             .map(|entry| {
                 let data = personal.remove(&entry.id);
-                let mut result = item(entry, self.server);
+                let mut result = self.present(entry);
                 if let Some(data) = data {
                     result["UserData"] = crate::user_data::dto(data);
                 }
@@ -355,6 +372,24 @@ async fn items(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
         return views(catalog).await;
     }
     catalog.page(catalog.search(recursive).await?).await
+}
+
+async fn upcoming(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
+    let filter = Filter {
+        upcoming: true,
+        recursive: true,
+        parent_id: catalog
+            .options
+            .parent_id
+            .filter(|&parent| parent != catalog.server),
+        start_index: catalog.options.start_index,
+        limit: catalog.options.limit,
+        ..Filter::default()
+    };
+    let page = browse::items(&catalog.pool, catalog.actor, &filter)
+        .await
+        .map_err(unavailable)?;
+    catalog.page(page).await
 }
 
 async fn seasons(catalog: Catalog, series: RequestedId) -> ApiResult<Json<ItemPage>> {

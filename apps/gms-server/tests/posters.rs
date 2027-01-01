@@ -166,6 +166,35 @@ impl Catalog {
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
+async fn poster_tag_tracks_content_and_can_be_suppressed(pool: PgPool) {
+    let c = Catalog::new(&pool).await;
+    let detail = format!("/Items/{}", c.movie.simple());
+    async fn read(c: &Catalog, path: &str) -> Value {
+        let (_, body) = c.read("GET", path, StatusCode::OK).await;
+        serde_json::from_slice(&body).unwrap()
+    }
+    assert!(read(&c, &detail).await["ImageTags"]["Primary"].is_null());
+    let mut db = pool.acquire().await.unwrap();
+    posters::save(&mut db, c.movie, &png()).await.unwrap();
+    let tag = read(&c, &detail).await["ImageTags"]["Primary"].clone();
+    assert_eq!(tag.as_str().unwrap_or_default().len(), 32);
+    posters::save(&mut db, c.movie, &png()).await.unwrap();
+    assert_eq!(
+        read(&c, "/Items?recursive=true").await["Items"][0]["ImageTags"]["Primary"],
+        tag
+    );
+    assert!(
+        read(&c, "/Items?recursive=true&enableImages=false").await["Items"][0]["ImageTags"]
+            .is_null()
+    );
+    posters::save(&mut db, c.movie, &jpeg()).await.unwrap();
+    let updated = read(&c, &detail).await["ImageTags"]["Primary"].clone();
+    assert!(updated.is_string());
+    assert_ne!(tag, updated);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
 async fn original_poster_follows_the_movie_grant_for_both_methods(pool: PgPool) {
     let catalog = Catalog::new(&pool).await;
     let item = format!("/Items/{}", catalog.movie.simple());

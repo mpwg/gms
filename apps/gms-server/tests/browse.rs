@@ -134,6 +134,85 @@ async fn playable(pool: &PgPool, library: Uuid, item: Item, name: &str) -> Uuid 
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
+async fn upcoming_uses_the_episode_schedule_grants_and_page_boundaries(pool: PgPool) {
+    let c = Catalog::new(&pool).await;
+    get(&c.app, "/Shows/Upcoming", None, StatusCode::UNAUTHORIZED).await;
+    assert_eq!(
+        c.read("/Shows/Upcoming?startIndex=5").await,
+        serde_json::json!({"Items":[],"StartIndex":5,"TotalRecordCount":0})
+    );
+    for query in ["limit=invalid", "parentId=invalid"] {
+        get(
+            &c.app,
+            &format!("/Shows/Upcoming?{query}"),
+            Some(&c.token),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+
+    let library = c.library(&pool, "shows", "Public", true).await;
+    let hidden = c.library(&pool, "shows", "Restricted", false).await;
+    for lib in [hidden, library] {
+        let mut db = pool.acquire().await.unwrap();
+        let series_id = catalog::create_item(&mut db, lib, Item::Series, "Dusk")
+            .await
+            .unwrap();
+        let season_id = catalog::create_item(
+            &mut db,
+            lib,
+            Item::Season {
+                series_id,
+                number: 1,
+            },
+            "First",
+        )
+        .await
+        .unwrap();
+        drop(db);
+        for (number, name, when) in [
+            (1, "Later", "2099-12-10T00:00:00Z"),
+            (2, "Next", "2099-10-10T12:30:01Z"),
+            (3, "Yesterday", "2001-02-03T00:00:00Z"),
+            (4, "Unknown", ""),
+        ] {
+            let episode = playable(&pool, lib, Item::Episode { season_id, number }, name).await;
+            if !when.is_empty() {
+                sqlx::query(
+                    "INSERT INTO premieres(item_id,premiere_at) VALUES ($1,$2::text::timestamptz)",
+                )
+                .bind(episode)
+                .bind(when)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        }
+    }
+    let first = c.read("/Shows/Upcoming?limit=1&enableUserData=false").await;
+    assert_eq!(first["TotalRecordCount"], 2);
+    assert_eq!(first["Items"].as_array().unwrap().len(), 1);
+    assert_eq!(first["Items"][0]["Name"], "Next");
+    assert_eq!(first["Items"][0]["PremiereDate"], "2099-10-10T12:30:01Z");
+    assert!(first["Items"][0].get("UserData").is_none());
+    let second = c
+        .read(&format!("/Shows/Upcoming?parentId={library}&startIndex=1"))
+        .await;
+    assert_eq!(second["Items"][0]["Name"], "Later");
+    assert_eq!(second["Items"][0]["Type"], "Episode");
+    assert_eq!(second["StartIndex"], 1);
+    assert_eq!(
+        c.read(&format!("/Shows/Upcoming?parentId={hidden}")).await["TotalRecordCount"],
+        0
+    );
+    accounts::set_grant(&pool, c.admin, c.reader, library, false)
+        .await
+        .unwrap();
+    assert_eq!(c.read("/Shows/Upcoming").await["TotalRecordCount"], 0);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
 async fn views_search_and_totals_only_include_granted_movies(pool: PgPool) {
     let catalog = Catalog::new(&pool).await;
     let visible = catalog.library(&pool, "movies", "Cinema", true).await;

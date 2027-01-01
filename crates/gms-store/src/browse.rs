@@ -25,6 +25,8 @@ pub struct Entry {
     pub parent_index_number: Option<i32>,
     pub series_name: Option<String>,
     pub season_name: Option<String>,
+    pub premiere_date: Option<String>,
+    pub primary_tag: Option<Uuid>,
 }
 
 #[derive(Debug, Default)]
@@ -32,6 +34,8 @@ pub struct Filter<'a> {
     /// Restrict results to these items. An empty slice includes all item IDs.
     pub ids: &'a [Uuid],
     pub is_favorite: Option<bool>,
+    /// Require a scheduled episode and order releases chronologically.
+    pub upcoming: bool,
     /// A library, series or season. Without a parent all levels are eligible.
     pub parent_id: Option<Uuid>,
     pub series_id: Option<Uuid>,
@@ -74,30 +78,25 @@ pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Res
     // for an offset past the last row.
     let rows = sqlx::query(
         r#"WITH matches AS (
-             SELECT i.id, i.library_id, i.name, i.kind, i.parent_id, i.index_number,
-                    series.id AS series_id, series.name AS series_name,
-                    season.id AS season_id, season.name AS season_name,
-                    season.index_number AS parent_index_number
-             FROM gms_available_items($1) i
-             LEFT JOIN items season ON i.kind = 'episode' AND season.id = i.parent_id
-             LEFT JOIN items series ON series.id = CASE i.kind
-                 WHEN 'season' THEN i.parent_id WHEN 'episode' THEN season.parent_id END
+             SELECT i.* FROM gms_catalog_entries($1) i
              WHERE (cardinality($2::uuid[]) = 0 OR i.id = ANY($2))
-               AND ($3::uuid IS NULL OR series.id = $3)
-               AND ($4::uuid IS NULL OR season.id = $4)
+               AND ($3::uuid IS NULL OR i.series_id = $3)
+               AND ($4::uuid IS NULL OR i.season_id = $4)
                AND (cardinality($5::text[]) = 0 OR i.kind = ANY($5))
-               AND ($6::integer IS NULL OR season.index_number = $6)
+               AND ($6::integer IS NULL OR i.parent_index_number = $6)
                AND ($7::uuid IS NULL OR coalesce(i.parent_id, i.library_id) = $7
-                    OR ($8 AND $7 IN (i.library_id, series.id)))
+                    OR ($8 AND $7 IN (i.library_id, i.series_id)))
                AND ($9::text IS NULL OR strpos(casefold(i.name COLLATE "pg_unicode_fast"),
                                               casefold($9 COLLATE "pg_unicode_fast")) > 0)
                AND ($12::boolean IS NULL OR $12 = EXISTS (
                    SELECT FROM user_item_data d
                    WHERE d.user_id = $1 AND d.item_id = i.id AND d.is_favorite
                ))
+               AND (NOT $13 OR (i.kind='episode' AND i.premiere_at >= now()))
          ), page AS (
              SELECT *, row_number() OVER (
-                 ORDER BY parent_index_number, index_number, name, id
+                 ORDER BY CASE WHEN $13 THEN premiere_at END,
+                          parent_index_number, index_number, name, id
              ) AS position
              FROM matches ORDER BY position LIMIT $10 OFFSET $11
          )
@@ -117,8 +116,13 @@ pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Res
     .bind(filter.limit.map(i64::from))
     .bind(i64::from(filter.start_index))
     .bind(filter.is_favorite)
+    .bind(filter.upcoming)
     .fetch_all(pool)
     .await?;
+    page_from_rows(rows)
+}
+
+pub(crate) fn page_from_rows(rows: Vec<sqlx::postgres::PgRow>) -> sqlx::Result<Page> {
     let mut page = Page {
         items: Vec::with_capacity(rows.len()),
         total: 0,

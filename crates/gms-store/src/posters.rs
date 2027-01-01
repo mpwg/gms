@@ -39,7 +39,8 @@ pub async fn save(db: &mut PgConnection, item_id: Uuid, bytes: &[u8]) -> Result<
         .ok_or(SaveError::Invalid)?;
     sqlx::query(
         "INSERT INTO item_posters(item_id,format,data) VALUES ($1,$2,$3)
-         ON CONFLICT (item_id) DO UPDATE SET format=EXCLUDED.format, data=EXCLUDED.data",
+         ON CONFLICT (item_id) DO UPDATE SET format=EXCLUDED.format, data=EXCLUDED.data,
+             tag=EXCLUDED.tag WHERE item_posters.data IS DISTINCT FROM EXCLUDED.data",
     )
     .bind(item_id)
     .bind(format)

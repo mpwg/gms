@@ -5,6 +5,7 @@
 mod authorization;
 mod browse;
 mod direct;
+mod next_up;
 mod playback;
 mod policy;
 mod posters;

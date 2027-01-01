@@ -133,6 +133,15 @@ checksums. Authenticated clients can GET or HEAD
 `/Items/{itemId}/Images/Primary` for accessible items. The endpoint
 returns the original without resizing. Scans do not collect artwork yet.
 
+## Episodes
+
+`/Shows/NextUp` selects one episode per started series for the current
+account. An explicit `seriesId` can start an unwatched series.
+`/Shows/Upcoming` lists available episodes with a future premiere in
+chronological order. Dates come from `premieres` in PostgreSQL. There
+is no automatic schedule import yet. Both endpoints apply library grants
+before pagination. Setting `enableImages=false` omits poster tags.
+
 ## Direct Play
 
 The server lists approved files on `/Items/{itemId}/PlaybackInfo`. Use the
