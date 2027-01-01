@@ -70,3 +70,45 @@ issued anonymous HEAD and GET requests to `/UserImage` with the account
 ID and recorded a version tag. The avatar proxy returned the original
 70 bytes with HTTP 200. The account list contained just the owner and
 this user.
+
+## Full scan and key rotation
+
+Seerr asked for the video sources of individual items, then for seasons
+and episodes via `/Shows/{seriesId}/Seasons` and `/Shows/{seriesId}/Episodes`.
+GMS now returns the video stream index, codec, dimensions and container
+on requested sources. An application receives no filesystem path or
+playback URL. Each season needs an available episode. A withdrawn source
+stops contributing to the result.
+
+The successful full job issued two library requests, four ID lookups,
+one season query and one episode query. All eight returned 200. Seerr's
+`GET /media` went from zero to four rows. They included the movie with
+TMDB ID 9761 (status 5) and the show with TVDB ID 74372 (status 4,
+one partially populated season). Two additional movies were synthetic
+identity controls. Each item had a Jellyfin ID and no service ID.
+Seerr's Radarr and Sonarr settings each contained zero entries.
+
+Revoking the key returned 204. Starting the same job still returned 200,
+but its first inventory request received 401 and the scan stopped.
+A replacement credential initially had zero grants. After granting the
+same two libraries and saving the new credential in Seerr, both library
+selections were retained. All eight requests succeeded again. The same
+four ID and status pairs came back. A repeat login returned user 2 and
+the account list still contained exactly two users.
+
+## Links and avatar proxy
+
+Without an external URL the media list supplied the internal GMS origin.
+With a separate test hostname set as the external origin, all four links
+used that hostname. Both names resolved to the same isolated GMS service
+in the test client. Every link had the form
+`/web/index.html#!/details?id=<item>&context=home&serverId=<server>`.
+The item and server IDs matched the test inventory and configured server.
+Opening all four links in each configuration returned an empty HTTP 404
+at `/web/index.html`, with no redirect. Neither the administration
+interface nor a web player or app selector was reachable through them.
+
+Seerr's avatar proxy returned the same byte-identical PNG with and without
+the external address, including after credential rotation. These checks
+exercise the resources and links returned by the unmodified service over
+HTTP. They do not measure browser rendering or playback in a native app.

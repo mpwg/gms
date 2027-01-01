@@ -506,6 +506,13 @@ pub(super) async fn episode_lookup(
     let Some(id) = authorization::application_id(&pool, master, request.headers()).await? else {
         return Ok(next.run(request).await);
     };
+    if !crate::browse::inventory::grants(&pool, id)
+        .await?
+        .is_empty()
+    {
+        let series = route.map_err(|_| StatusCode::BAD_REQUEST)?.0;
+        return crate::browse::inventory::episodes(&pool, id, series, request.uri()).await;
+    }
     let registry = request
         .extensions()
         .get::<Managers>()

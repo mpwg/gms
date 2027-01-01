@@ -94,8 +94,13 @@ It grants no user session or key management rights.
 The inventory uses available files and unambiguous TMDB and TVDB IDs.
 Existing files share the timestamp of migration 0031. Their original
 import order is unknown. A rescan of the same file preserves this time.
-See the [integration checks](../contracts/seerr.md) for current scan
-limitations.
+For a replacement key grant the same libraries again and save the new
+credential in Seerr before scanning. A completed job can retain old
+results if an individual lookup fails. Check the media list and scan
+errors. Seerr generates links to Jellyfin Web even without an external
+address. GMS returns 404 on that path. Use a client for playback.
+See the [integration checks](../contracts/seerr.md) for the observed
+behaviour and limitations.
 
 ## Account images
 

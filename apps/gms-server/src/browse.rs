@@ -48,7 +48,10 @@ pub fn routes(pool: &PgPool) -> Router<PgPool> {
             )),
         )
         .route("/Search/Hints", get(hints))
-        .route("/Shows/{seriesId}/Seasons", get(seasons))
+        .route(
+            "/Shows/{seriesId}/Seasons",
+            get(seasons).layer(from_fn_with_state(pool.clone(), inventory::seasons)),
+        )
         .route(
             "/Shows/{seriesId}/Episodes",
             get(episodes).layer(axum::middleware::from_fn_with_state(

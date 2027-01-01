@@ -2,6 +2,9 @@
 
 //! Read-only catalog pages for authenticated application keys.
 
+pub mod shows;
+pub mod video;
+
 use sqlx::PgPool;
 use uuid::Uuid;
 

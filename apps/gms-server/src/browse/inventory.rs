@@ -2,12 +2,16 @@
 
 //! An application's inventory never includes user data or filesystem paths.
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use axum::{
     Extension, Json,
-    extract::{Query, State},
+    extract::{Path, Query, Request, State, rejection::PathRejection},
     http::{HeaderMap, StatusCode, Uri},
+    middleware::Next,
     response::{IntoResponse, Response},
 };
 use gms_store::{
@@ -73,6 +77,8 @@ pub(crate) async fn latest(
 struct Selection {
     #[serde(alias = "Ids")]
     ids: Option<String>,
+    #[serde(alias = "Fields")]
+    fields: Option<String>,
 }
 
 async fn by_id(pool: &PgPool, key: i64, raw: &str, options: &Options) -> ApiResult<Page<Title>> {
@@ -122,11 +128,13 @@ pub(crate) async fn list(
         by_library(pool, key, libraries, uri, &options, order).await?
     };
     let server = startup::settings(pool).await.map_err(account_status)?.id;
-    let items: Vec<_> = page
+    let ids: Vec<_> = page.items.iter().map(|t| t.id).collect();
+    let mut items: Vec<_> = page
         .items
         .into_iter()
         .map(|item| title(item, server))
         .collect();
+    add_sources(pool, key, selection.fields.as_deref(), &ids, &mut items).await?;
     let response = match order {
         Order::Latest => Json(items).into_response(),
         Order::Name => Json(ItemPage {
@@ -137,6 +145,63 @@ pub(crate) async fn list(
         .into_response(),
     };
     Ok(no_store(response).await)
+}
+
+// Inventory keys can inspect video profiles. They do not get host paths,
+// request headers or playback URLs, even when requesting MediaSources.
+async fn add_sources(
+    pool: &PgPool,
+    key: i64,
+    fields: Option<&str>,
+    ids: &[Uuid],
+    items: &mut [Value],
+) -> ApiResult<()> {
+    if ids.is_empty()
+        || !fields.is_some_and(|s| {
+            s.split(',')
+                .any(|f| f.trim().eq_ignore_ascii_case("MediaSources"))
+        })
+    {
+        return Ok(());
+    }
+    struct VideoSource {
+        container: Option<String>,
+        streams: Vec<Value>,
+    }
+    let mut sources: HashMap<Uuid, BTreeMap<Uuid, VideoSource>> = HashMap::new();
+    for video in inventory::video::sources(pool, key, ids)
+        .await
+        .map_err(unavailable)?
+    {
+        let source = sources
+            .entry(video.item_id)
+            .or_default()
+            .entry(video.file_id)
+            .or_insert_with(|| VideoSource {
+                container: video.container,
+                streams: Vec::new(),
+            });
+        source.streams.push(json!({
+            "Type":"Video","Codec":video.codec,"Index":video.index,
+            "Width":video.width,"Height":video.height
+        }));
+    }
+    for (item, item_id) in items.iter_mut().zip(ids) {
+        if let Some(files) = sources.remove(item_id) {
+            item["MediaSources"] = Value::Array(
+                files
+                    .into_iter()
+                    .map(|(file, source)| {
+                        json!({
+                            "Id":id(file),"Type":"Default","VideoType":"VideoFile",
+                            "Container":source.container,"MediaStreams":source.streams
+                        })
+                    })
+                    .collect(),
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn by_library(
@@ -174,4 +239,103 @@ async fn by_library(
     } else {
         Ok(Page::default())
     }
+}
+
+pub(crate) async fn seasons(
+    State(pool): State<PgPool>,
+    route: Result<Path<Uuid>, PathRejection>,
+    request: Request,
+    next: Next,
+) -> ApiResult<Response> {
+    let master = request
+        .extensions()
+        .get::<Arc<MasterKey>>()
+        .map(Arc::as_ref);
+    let Some(key) = authorization::application_id(&pool, master, request.headers()).await? else {
+        return Ok(next.run(request).await);
+    };
+    if grants(&pool, key).await?.is_empty() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let series = route.map_err(|_| StatusCode::BAD_REQUEST)?.0;
+    let options = show_options(request.uri())?;
+    let server = startup::settings(&pool).await.map_err(account_status)?.id;
+    let items = inventory::shows::seasons(&pool,key,series).await.map_err(unavailable)?
+        .into_iter().map(|s| (s.id,json!({
+        "Name":s.name,"Id":id(s.id),"ServerId":id(server),"Type":"Season","IsFolder":true,
+        "LocationType":"FileSystem","MediaType":"Unknown","IndexNumber":s.number,
+        "SeriesId":id(s.series_id),"SeriesName":s.series_name
+    }))).collect();
+    show_page(&pool, key, &options, items, None).await
+}
+
+fn show_options(uri: &Uri) -> ApiResult<Options> {
+    let Query(options) =
+        Query::<Options>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if options.enable_user_data == Some(true)
+        || options.filters.is_some()
+        || options.is_favorite.is_some()
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(options)
+}
+
+pub(crate) async fn episodes(
+    pool: &PgPool,
+    key: i64,
+    series: Uuid,
+    uri: &Uri,
+) -> ApiResult<Response> {
+    let options = show_options(uri)?;
+    let Query(selection) =
+        Query::<Selection>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let server = startup::settings(pool).await.map_err(account_status)?.id;
+    let items = inventory::shows::episodes(pool, key, series, options.season_id)
+        .await
+        .map_err(unavailable)?
+        .into_iter()
+        .filter(|e| options.season.is_none_or(|s| s == e.season_number))
+        .map(|e| {
+            let mut item = json!({
+                "Name":e.name,"Id":id(e.id),"ServerId":id(server),"Type":"Episode","IsFolder":false,
+                "LocationType":"FileSystem","MediaType":"Video","IndexNumber":e.number,
+                "SeriesId":id(e.series_id),"SeriesName":e.series_name,
+                "SeasonId":id(e.season_id),"SeasonName":e.season_name,
+                "ParentIndexNumber":e.season_number,"ProviderIds":{}
+            });
+            if let Some(tvdb) = e.tvdb {
+                item["ProviderIds"]["Tvdb"] = json!(tvdb);
+            }
+            (e.id, item)
+        })
+        .collect();
+    show_page(pool, key, &options, items, selection.fields.as_deref()).await
+}
+
+async fn show_page(
+    pool: &PgPool,
+    key: i64,
+    options: &Options,
+    results: Vec<(Uuid, Value)>,
+    fields: Option<&str>,
+) -> ApiResult<Response> {
+    let total_record_count =
+        i64::try_from(results.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let start_index = options.start_index;
+    let (ids, mut items): (Vec<_>, Vec<_>) = results
+        .into_iter()
+        .skip(start_index as usize)
+        .take(options.limit.unwrap_or(u32::MAX) as usize)
+        .unzip();
+    add_sources(pool, key, fields, &ids, &mut items).await?;
+    Ok(no_store(
+        Json(ItemPage {
+            items,
+            total_record_count,
+            start_index,
+        })
+        .into_response(),
+    )
+    .await)
 }

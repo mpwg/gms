@@ -13,7 +13,7 @@ GMS selects [translated titles and descriptions](docs/development.md#catalog-lan
 
 Direct Play supports [external subtitles](docs/development.md#external-subtitles) and [embedded tracks](docs/development.md#embedded-subtitles) in MKV and MP4. [Bazarr](docs/development.md#bazarr) can notify GMS when subtitles change.
 
-[Seerr](docs/development.md#seerr) can sign in and list explicitly shared libraries. Inventory scans are still in development.
+[Seerr](docs/development.md#seerr) can sign in and scan explicitly shared libraries. Its Jellyfin web links return 404 because GMS has no web player.
 
 ## Build and test
 

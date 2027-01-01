@@ -281,3 +281,122 @@ async fn inventory_detail_queries_recheck_library_access_by_item_id(pool: PgPool
         json!({"Items":[],"StartIndex":0,"TotalRecordCount":0})
     );
 }
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn requested_video_profiles_include_resolution_without_playback_urls(pool: PgPool) {
+    let reader = Reader::new(&pool).await;
+    let item = movie(&pool, &reader).await;
+    api_keys::set_catalog_libraries(&pool, reader.actor, reader.id, &[reader.movies])
+        .await
+        .unwrap();
+    let file = sqlx::query_scalar::<_, Uuid>("SELECT id FROM media_files WHERE library_id=$1")
+        .bind(reader.movies)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tracks(file_id,number,kind,codec,width,height) VALUES ($1,1,'video','h264',1920,1080)").bind(file).execute(&pool).await.unwrap();
+    let query =
+        format!("/Items?ids={item}&fields=ProviderIds,MediaSources,Width,Height,IsHD,DateCreated");
+    let page = reader.get(&query, StatusCode::OK).await;
+    let data = &page["Items"][0];
+    assert_eq!(data["Width"], 1920);
+    assert_eq!(data["Height"], 1080);
+    assert_eq!(data["IsHD"], true);
+    let source = &data["MediaSources"][0];
+    assert_eq!(source["Id"], file.simple().to_string());
+    assert_eq!(source["Container"], "mkv");
+    assert_eq!(
+        source["MediaStreams"][0],
+        json!({"Type":"Video","Codec":"h264","Width":1920,"Height":1080,"Index":0})
+    );
+    for key in [
+        "Path",
+        "DirectStreamUrl",
+        "TranscodingUrl",
+        "UserData",
+        "RequiredHttpHeaders",
+    ] {
+        assert!(source.get(key).is_none());
+    }
+    let summary = reader
+        .get(&format!("/Items?ids={item}"), StatusCode::OK)
+        .await;
+    assert!(summary["Items"][0].get("MediaSources").is_none());
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn inventory_follows_seasons_and_episodes_without_a_user_session(pool: PgPool) {
+    use gms_store::catalog::{self, Item};
+    let reader = Reader::new(&pool).await;
+    let library = reader.shows;
+    let mut db = pool.acquire().await.unwrap();
+    let series_id = catalog::create_item(&mut db, library, Item::Series, "Harbor")
+        .await
+        .unwrap();
+    let season_id = catalog::create_item(
+        &mut db,
+        library,
+        Item::Season {
+            series_id,
+            number: 2,
+        },
+        "Winter",
+    )
+    .await
+    .unwrap();
+    let ep = catalog::create_item(
+        &mut db,
+        library,
+        Item::Episode {
+            season_id,
+            number: 3,
+        },
+        "Ice",
+    )
+    .await
+    .unwrap();
+    let root = catalog::register_root(&mut db, library, "/shows")
+        .await
+        .unwrap();
+    let cut = catalog::edition(&mut db, ep, "Standard").await.unwrap();
+    let file = Uuid::new_v4();
+    catalog::save_file(&mut db, library, root, file, "sample.mp4")
+        .await
+        .unwrap();
+    catalog::link_file(&mut db, cut, file).await.unwrap();
+    drop(db);
+    api_keys::set_catalog_libraries(&pool, reader.actor, reader.id, &[library])
+        .await
+        .unwrap();
+    let season_route = format!("/Shows/{series_id}/Seasons");
+    let seasons = reader.get(&season_route, StatusCode::OK).await;
+    assert_eq!(seasons["TotalRecordCount"], 1);
+    let season = &seasons["Items"][0];
+    assert_eq!(season["Type"], "Season");
+    assert_eq!(season["Id"], season_id.simple().to_string());
+    assert_eq!(season["IndexNumber"], 2);
+    assert!(season.get("UserData").is_none());
+    let episode_route = format!("/Shows/{series_id}/Episodes?SeasonId={season_id}");
+    let episodes = reader.get(&episode_route, StatusCode::OK).await;
+    assert_eq!(episodes["TotalRecordCount"], 1);
+    let episode = &episodes["Items"][0];
+    assert_eq!(episode["Type"], "Episode");
+    assert_eq!(episode["IndexNumber"], 3);
+    assert_eq!(episode["ParentIndexNumber"], 2);
+    assert_eq!(episode["SeriesId"], series_id.simple().to_string());
+    assert_eq!(episode["SeasonId"], season_id.simple().to_string());
+    assert!(episode.get("UserData").is_none());
+    assert!(episode.get("Path").is_none());
+    api_keys::set_catalog_libraries(&pool, reader.actor, reader.id, &[reader.movies])
+        .await
+        .unwrap();
+    for route in [season_route, episode_route] {
+        let hidden = reader.get(&route, StatusCode::OK).await;
+        assert_eq!(
+            hidden,
+            json!({"Items":[],"StartIndex":0,"TotalRecordCount":0})
+        );
+    }
+}
