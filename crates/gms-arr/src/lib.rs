@@ -11,6 +11,7 @@ use serde::{
 
 pub mod hints;
 pub mod identify;
+pub mod nfo;
 pub mod paths;
 pub mod radarr;
 pub mod sonarr;

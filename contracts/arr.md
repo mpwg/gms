@@ -78,5 +78,14 @@ candidates. A managed association overrides weaker evidence. A manual
 selection must name a candidate. Otherwise explicit IDs, NFO evidence
 and Plex links must agree. Title and year serve as a fallback. Send
 incomplete lookups to review, even if a title matches. Reassigning a file
-does not authorize copying a user's watch history. These functions
-neither read sidecars nor persist decisions.
+does not authorize copying a user's watch history.
+
+The [NFO parser](../crates/gms-arr/src/nfo.rs) accepts one UTF-8 document
+of up to 1 MiB. It reads direct movie, TV show or episode fields using
+the [Jellyfin NFO conventions](https://jellyfin.org/docs/general/server/metadata/nfo/).
+Only the air date supplies an [episode's year](https://kodi.wiki/view/NFO_files/Episodes).
+IDs inside actor details do not describe the item. Conflicting provider
+IDs remain visible. Inconsistent titles or dates require review. The
+reader rejects DTDs, external entities and multi-episode documents.
+Automatic sidecar discovery and storing review decisions are separate
+from parsing.

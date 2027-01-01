@@ -69,7 +69,10 @@ fn collect<'a>(name: &'a str, source: Source, hints: &mut Vec<Hint<'a>>) {
             continue;
         }
         let tag = &rest[..end];
-        let value = if let Some(id) = provider_id(tag) {
+        let value = if let Some(id) = tag
+            .split_once('-')
+            .and_then(|(provider, id)| provider_id(provider, id))
+        {
             id
         } else if before_tags
             && open == "("
@@ -87,8 +90,7 @@ fn collect<'a>(name: &'a str, source: Source, hints: &mut Vec<Hint<'a>>) {
     }
 }
 
-fn provider_id(tag: &str) -> Option<Value<'_>> {
-    let (provider, id) = tag.split_once('-')?;
+pub(crate) fn provider_id<'a>(provider: &str, id: &'a str) -> Option<Value<'a>> {
     if provider.eq_ignore_ascii_case("imdb") || provider.eq_ignore_ascii_case("imdbid") {
         let digits = id.strip_prefix("tt")?;
         return (digits.len() >= 7 && positive_decimal(digits)).then_some(Value::Imdb(id));
