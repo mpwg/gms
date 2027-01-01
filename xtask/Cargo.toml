@@ -10,3 +10,6 @@ publish.workspace = true
 [[test]]
 name = "workspace"
 path = "tests/workspace.rs"
+
+[dependencies]
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
