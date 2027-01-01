@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// Apply pending migrations and return the identity shared by every server restart.
+pub async fn initialize(pool: &PgPool) -> Result<Uuid, sqlx::Error> {
+    sqlx::migrate!().run(pool).await?;
+    sqlx::query_scalar("SELECT id FROM server_identity")
+        .fetch_one(pool)
+        .await
+}

@@ -24,3 +24,27 @@ jobs:
         run: rustup show active-toolchain
       - name: Format, policies, Clippy, tests, docs and release builds
         run: cargo run --locked -p xtask --bin verify
+
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:19.0@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Database integration tests
+        env:
+          DATABASE_URL: postgresql://postgres:ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
+        run: cargo test --locked -p gms-store -- --ignored

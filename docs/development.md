@@ -47,3 +47,17 @@ Run `cargo test --locked -p xtask --test workspace` to verify separate builds
 with empty target directories and a locked dependency update in an isolated
 fixture. The [Jellyfin reference check](../contracts/README.md) requires a
 separate download.
+
+## Database tests
+
+Use a disposable PostgreSQL 19 cluster with UTF-8 encoding. Set `DATABASE_URL`
+to its maintenance database with a role that can create and drop databases.
+SQLx creates a separate database for each test. Never point this command at a
+production cluster.
+
+```sh
+cargo test --locked -p gms-store -- --ignored
+```
+
+The regular workspace tests skip these cases. The PostgreSQL job in CI runs
+them against a fresh service container.
