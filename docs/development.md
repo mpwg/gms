@@ -310,14 +310,25 @@ requests can select `Fields=Overview,OriginalTitle,Taglines`.
 The [catalog tests](../apps/gms-server/tests/metadata.rs) use synthetic
 provider inputs. Automatic provider downloads are still in development.
 
-## Posters
+## Artwork
 
-The [poster API](../crates/gms-store/src/posters.rs) accepts original
-PNG or JPEG data from trusted importers up to 8 MiB and 8192 pixels per
-axis. It checks headers and framing without decoding pixels or verifying
-checksums. Authenticated clients can GET or HEAD
-`/Items/{itemId}/Images/Primary` for accessible items. The endpoint
-returns the original without resizing. Scans do not collect artwork yet.
+Authenticated clients can GET or HEAD `/Items/{itemId}/Images/Primary`
+or `/Items/{itemId}/Images/Backdrop`, optionally with index `/0`. GMS
+checks library access and file availability on every read. GET returns
+the original bytes. HEAD returns the same type and length without a body.
+
+The [artwork API](../crates/gms-store/src/artwork.rs) accepts PNG and
+JPEG images up to 8 MiB and 8192 pixels per axis. It checks headers and
+framing without decoding pixels or verifying checksums. Trusted importers
+call `artwork::ingest` with the item, type, provider, asset ID and bytes.
+An invalid replacement leaves the stored image intact. Automatic image
+downloads are still in development.
+
+GMS stores each provider's latest image and the manual selection in
+separate PostgreSQL rows. Changing a backdrop leaves the poster tag
+unchanged. A manual selection takes precedence over every provider
+until an administrator unlocks that image type. Existing local posters
+retain their data and tags as manual selections on upgrade.
 
 ## Episodes
 
@@ -326,8 +337,9 @@ account. An explicit `seriesId` can start an unwatched series.
 `/Shows/Upcoming` lists available episodes with a future premiere in
 chronological order. Dates come from `premieres` in PostgreSQL. There
 is no automatic schedule import yet. Both endpoints apply library grants
-before pagination. Setting `enableImages=false`, `imageTypeLimit=0` or
-an `enableImageTypes` list without `Primary` omits poster tags.
+before pagination. Setting `enableImages=false` or `imageTypeLimit=0`
+omits artwork tags. Use `enableImageTypes=Primary,Backdrop` to select
+both types or just one name to limit the response.
 
 ## Direct Play
 

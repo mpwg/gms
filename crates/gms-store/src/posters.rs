@@ -28,19 +28,24 @@ pub struct Poster {
     pub data: Option<Vec<u8>>,
 }
 
+pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+pub fn validate(bytes: &[u8]) -> Result<Format, SaveError> {
+    if bytes.len() > MAX_BYTES {
+        return Err(SaveError::Invalid);
+    }
+    png(bytes).or_else(|| jpeg(bytes)).ok_or(SaveError::Invalid)
+}
+
 /// Replace the local poster from an authorized catalog import. A failed
 /// validation leaves the previous image untouched.
 pub async fn save(db: &mut PgConnection, item_id: Uuid, bytes: &[u8]) -> Result<(), SaveError> {
-    if bytes.len() > 8 * 1024 * 1024 {
-        return Err(SaveError::Invalid);
-    }
-    let format = png(bytes)
-        .or_else(|| jpeg(bytes))
-        .ok_or(SaveError::Invalid)?;
+    let format = validate(bytes)?;
     sqlx::query(
-        "INSERT INTO item_posters(item_id,format,data) VALUES ($1,$2,$3)
-         ON CONFLICT (item_id) DO UPDATE SET format=EXCLUDED.format, data=EXCLUDED.data,
-             tag=EXCLUDED.tag WHERE item_posters.data IS DISTINCT FROM EXCLUDED.data",
+        "INSERT INTO item_artwork(item_id,format,data) VALUES ($1,$2,$3)
+         ON CONFLICT (item_id,kind,source) DO UPDATE SET format=EXCLUDED.format, data=EXCLUDED.data,
+             tag=EXCLUDED.tag,updated_at=EXCLUDED.updated_at
+             WHERE item_artwork.data IS DISTINCT FROM EXCLUDED.data",
     )
     .bind(item_id)
     .bind(format)
@@ -58,17 +63,16 @@ pub async fn get(
     item_id: Uuid,
     include_data: bool,
 ) -> sqlx::Result<Option<Poster>> {
-    sqlx::query_as(
-        "SELECT p.format, octet_length(p.data) AS length,
-                CASE WHEN $3 THEN p.data END AS data
-         FROM gms_available_items($1) i JOIN item_posters p ON p.item_id=i.id
-         WHERE i.id=$2",
+    use crate::artwork::{self, Kind};
+    Ok(
+        artwork::get(pool, actor, item_id, Kind::Primary, include_data)
+            .await?
+            .map(|image| Poster {
+                format: image.format,
+                length: image.length,
+                data: image.data,
+            }),
     )
-    .bind(actor)
-    .bind(item_id)
-    .bind(include_data)
-    .fetch_optional(pool)
-    .await
 }
 
 // PNG (3rd edition) §§5, 11.2. Require a bounded IHDR, image data and IEND.

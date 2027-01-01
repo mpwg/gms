@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! #41 T3, #43. Local tests of GetItems, GetNextUp, GetResumeItems,
+//! #41 T3, #43, #52. Local tests of GetItems, GetNextUp, GetResumeItems,
 //! GetItemImage and HeadItemImage from Jellyfin
 //! OpenAPI 12.4.0 (https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json).
 //! GMS requires a session for both methods to enforce library grants.
 //! RFC 9110 §9.3.2 requires HEAD to omit the image body.
+
+#[path = "support/images.rs"]
+mod images;
 
 use axum::{
     Router,
@@ -13,11 +16,18 @@ use axum::{
 };
 use gms_store::{
     accounts,
+    artwork::{
+        self,
+        Kind::{Backdrop, Primary},
+        Provider::{Fanart, Tmdb, Tvdb},
+    },
     catalog::{self, Item},
+    metadata::{self, Field, Translation},
     posters::{self, SaveError},
     progress::{self, Event, Playback},
     sessions::{self, Device, Login},
 };
+use images::{gray, jpeg, png};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -69,29 +79,6 @@ async fn poster_lookup_requires_a_session_before_checking_the_item(pool: PgPool)
         let (_, body) = request(&app, None, method, &path, StatusCode::UNAUTHORIZED).await;
         assert!(body.is_empty());
     }
-}
-
-// Original 1x1 gray PNG. Uncompressed DEFLATE block with scanline [0, 128]
-// and Adler-32 0x00820081. PNG (3rd ed.) §§5, 11, RFCs 1950 and 1951.
-fn png() -> Vec<u8> {
-    let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
-    for chunk in [
-        b"IHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0".as_slice(),
-        b"IDAT\x78\x01\x01\x02\0\xfd\xff\0\x80\0\x82\0\x81",
-        b"IEND",
-    ] {
-        let mut crc = !0_u32;
-        for &byte in chunk {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                crc = (crc >> 1) ^ if crc & 1 == 1 { 0xedb88320 } else { 0 };
-            }
-        }
-        image.extend(((chunk.len() - 4) as u32).to_be_bytes());
-        image.extend(chunk);
-        image.extend((!crc).to_be_bytes());
-    }
-    image
 }
 
 struct Catalog {
@@ -162,6 +149,267 @@ impl Catalog {
 
     async fn read(&self, method: &str, path: &str, status: StatusCode) -> (HeaderMap, Vec<u8>) {
         request(&self.app, Some(&self.login.token), method, path, status).await
+    }
+
+    async fn json(&self, path: &str) -> Value {
+        let (_, body) = self.read("GET", path, StatusCode::OK).await;
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn refresh(&self, pool: &PgPool, poster: u8, backdrop: u8) {
+        for (kind, asset, pixel) in [
+            (Primary, "poster", poster),
+            (Backdrop, "landscape", backdrop),
+        ] {
+            artwork::ingest(
+                pool,
+                self.admin,
+                self.movie,
+                kind,
+                Tmdb,
+                asset,
+                &gray(pixel),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn image(&self, kind: &str, expected: &[u8]) {
+        for suffix in ["", "/0"] {
+            let path = format!("/Items/{}/Images/{kind}{suffix}", self.movie);
+            let (headers, body) = self.read("GET", &path, StatusCode::OK).await;
+            assert_eq!(body, expected, "{path}");
+            assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+            assert_eq!(headers[header::CONTENT_LENGTH], expected.len().to_string());
+            assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+            assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            let (head, _) = self.read("HEAD", &path, StatusCode::OK).await;
+            assert_eq!(head, headers);
+        }
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn t1_independent_text_and_image_sources_produce_separate_filterable_tags(pool: PgPool) {
+    let c = Catalog::new(&pool).await;
+    metadata::configure(
+        &pool,
+        c.admin,
+        c.library,
+        "en",
+        &[],
+        &[metadata::Provider::Tmdb, metadata::Provider::Tvdb],
+    )
+    .await
+    .unwrap();
+    for (provider, value) in [
+        (metadata::Provider::Tmdb, "Beacon"),
+        (metadata::Provider::Tvdb, "Lighthouse"),
+    ] {
+        metadata::ingest(
+            &pool,
+            c.admin,
+            c.movie,
+            provider,
+            &[Translation {
+                field: Field::Title,
+                language: "en",
+                value,
+            }],
+        )
+        .await
+        .unwrap();
+    }
+    artwork::configure(&pool, c.admin, c.library, &[Fanart, Tvdb, Tmdb])
+        .await
+        .unwrap();
+    for (kind, provider, asset, pixel) in [
+        (Primary, Tvdb, "cover", 10),
+        (Primary, Tmdb, "poster", 20),
+        (Backdrop, Fanart, "sky", 30),
+        (Backdrop, Tvdb, "sea", 40),
+    ] {
+        artwork::ingest(&pool, c.admin, c.movie, kind, provider, asset, &gray(pixel))
+            .await
+            .unwrap();
+    }
+    let response = c.json("/Search/Hints?searchTerm=Beacon").await;
+    let hint = &response["SearchHints"][0];
+    assert_eq!(hint["BackdropImageItemId"], c.movie.simple().to_string());
+    c.image("Backdrop", &gray(30)).await;
+    c.image("Primary", &gray(10)).await;
+    for kind in ["Backdrop", "Primary"] {
+        for method in ["GET", "HEAD"] {
+            c.read(
+                method,
+                &format!("/Items/{}/Images/{kind}/1", c.movie),
+                StatusCode::NOT_FOUND,
+            )
+            .await;
+        }
+    }
+    let detail = format!("/Items/{}", c.movie);
+    let item = c.json(&detail).await;
+    assert_eq!(item["Name"], "Beacon");
+    let primary = &item["ImageTags"]["Primary"];
+    let backdrop = &item["BackdropImageTags"][0];
+    for tag in [primary, backdrop] {
+        assert_eq!(tag.as_str().unwrap().len(), 32);
+    }
+    assert_ne!(primary, backdrop);
+    assert_eq!(hint["PrimaryImageTag"], *primary);
+    assert_eq!(hint["BackdropImageTag"], *backdrop);
+    let no_images = c
+        .json("/Search/Hints?searchTerm=Beacon&EnableImages=false")
+        .await;
+    for field in ["PrimaryImageTag", "BackdropImageTag", "BackdropImageItemId"] {
+        assert!(no_images["SearchHints"][0].get(field).is_none());
+    }
+    for (params, poster, background) in [
+        ("Recursive=true", true, true),
+        ("EnableImages=false", false, false),
+        ("EnableImageTypes=Primary", true, false),
+        ("EnableImageTypes=Backdrop", false, true),
+        (
+            "EnableImageTypes=Primary,Backdrop&ImageTypeLimit=1",
+            true,
+            true,
+        ),
+        ("ImageTypeLimit=0", false, false),
+    ] {
+        for path in [format!("{detail}?{params}"), format!("/Items?{params}")] {
+            let result = c.json(&path).await;
+            let row = result.get("Items").map_or(&result, |items| &items[0]);
+            assert_eq!(row["Id"], c.movie.simple().to_string(), "{path}");
+            assert_eq!(
+                row.get("ImageTags"),
+                poster.then(|| json!({"Primary":primary})).as_ref(),
+                "{path}"
+            );
+            assert_eq!(
+                row.get("BackdropImageTags"),
+                background.then(|| json!([backdrop])).as_ref(),
+                "{path}"
+            );
+        }
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn t2_refresh_and_restart_preserve_only_the_manual_poster_and_english_title(pool: PgPool) {
+    let mut c = Catalog::new(&pool).await;
+    let detail = format!("/Items/{}", c.movie);
+    metadata::configure(
+        &pool,
+        c.admin,
+        c.library,
+        "de",
+        &["en"],
+        &[metadata::Provider::Tmdb],
+    )
+    .await
+    .unwrap();
+    let title = |value| Translation {
+        language: "en",
+        field: Field::Title,
+        value,
+    };
+    let description = |value| Translation {
+        language: "de",
+        field: Field::Overview,
+        value,
+    };
+    metadata::ingest(
+        &pool,
+        c.admin,
+        c.movie,
+        metadata::Provider::Tmdb,
+        &[title("Amber"), description("Am Ufer.")],
+    )
+    .await
+    .unwrap();
+    c.refresh(&pool, 10, 20).await;
+    artwork::select(&pool, c.admin, c.movie, Primary, &gray(77))
+        .await
+        .unwrap();
+    metadata::correct(&pool, c.admin, c.movie, title("The Amber Coast"))
+        .await
+        .unwrap();
+    let before = c.json(&detail).await;
+    assert_eq!(before["Name"], "The Amber Coast");
+    assert_eq!(before["Overview"], "Am Ufer.");
+    assert!(before["ImageTags"]["Primary"].is_string());
+    assert!(before["BackdropImageTags"][0].is_string());
+    c.image("Primary", &gray(77)).await;
+    c.image("Backdrop", &gray(20)).await;
+
+    metadata::ingest(
+        &pool,
+        c.admin,
+        c.movie,
+        metadata::Provider::Tmdb,
+        &[title("Updated"), description("Am Meer.")],
+    )
+    .await
+    .unwrap();
+    c.refresh(&pool, 30, 40).await;
+    c.app = gms_server::router(pool.clone()).await.unwrap();
+    let after = c.json(&detail).await;
+    assert_eq!(after["Id"], before["Id"]);
+    assert_eq!(after["Name"], before["Name"]);
+    assert_eq!(after["Overview"], "Am Meer.");
+    assert_eq!(
+        after["ImageTags"]["Primary"],
+        before["ImageTags"]["Primary"]
+    );
+    assert!(after["BackdropImageTags"][0].is_string());
+    assert_ne!(
+        after["BackdropImageTags"][0],
+        before["BackdropImageTags"][0]
+    );
+    c.image("Primary", &gray(77)).await;
+    c.image("Backdrop", &gray(40)).await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn t3_bad_refresh_keeps_both_images_and_revocation_hides_them(pool: PgPool) {
+    let c = Catalog::new(&pool).await;
+    c.refresh(&pool, 11, 22).await;
+    let path = format!("/Items/{}", c.movie);
+    let before = c.json(&path).await;
+    assert!(before["ImageTags"]["Primary"].is_string());
+    assert!(before["BackdropImageTags"][0].is_string());
+    for kind in [Primary, Backdrop] {
+        assert_eq!(
+            artwork::ingest(&pool, c.admin, c.movie, kind, Tmdb, "broken", &png()[..33]).await,
+            Err(artwork::Error::Invalid)
+        );
+    }
+    let after = c.json(&path).await;
+    assert_eq!(after["ImageTags"], before["ImageTags"]);
+    assert_eq!(after["BackdropImageTags"], before["BackdropImageTags"]);
+    c.image("Primary", &gray(11)).await;
+    c.image("Backdrop", &gray(22)).await;
+    accounts::set_grant(&pool, c.admin, c.reader, c.library, false)
+        .await
+        .unwrap();
+    c.read("GET", &path, StatusCode::NOT_FOUND).await;
+    assert_eq!(c.json("/Items?Recursive=true").await["Items"], json!([]));
+    for kind in ["Primary", "Backdrop"] {
+        for method in ["GET", "HEAD"] {
+            for suffix in ["", "/0"] {
+                c.read(
+                    method,
+                    &format!("{path}/Images/{kind}{suffix}"),
+                    StatusCode::NOT_FOUND,
+                )
+                .await;
+            }
+        }
     }
 }
 
@@ -340,21 +588,6 @@ async fn original_poster_follows_the_movie_grant_for_both_methods(pool: PgPool) 
             expected
         );
     }
-}
-
-// Original grayscale baseline JPEG, 1x1 with all coefficients zero.
-// ITU-T T.81 Annexes B, C, F. One-bit codes for DC category 0 and EOB.
-fn jpeg() -> Vec<u8> {
-    let mut image = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
-    image.extend([1; 64]);
-    image.extend([0xff, 0xc0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
-    image.extend([0xff, 0xc4, 0, 38]);
-    for table in [0, 0x10] {
-        image.extend([table, 1]);
-        image.extend([0; 16]);
-    }
-    image.extend([0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0x3f, 0xff, 0xd9]);
-    image
 }
 
 #[sqlx::test(migrations = false)]

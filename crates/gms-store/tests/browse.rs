@@ -445,3 +445,54 @@ async fn changing_language_also_reorders_favorites_without_rewriting_them(
     assert_eq!(user_data::favorites(&pool, admin).await?, [second, first]);
     Ok(())
 }
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn upgrading_preserves_the_local_poster_and_only_the_backdrop_gets_a_new_tag(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use gms_store::artwork::{self, Kind, Provider};
+    let migrations = sqlx::migrate!();
+    migrations.run_to(27, &pool).await?;
+    let mut db = pool.acquire().await?;
+    let actor = user(&mut db, "admin").await?;
+    let movies = library(&mut db, "movies", None).await?;
+    let movie = create_item(&mut db, movies, Item::Movie, "Echo").await?;
+    attach(&mut db, movies, movie, 7).await?;
+    // Minimal old-schema bytes. A migration must not decode or re-encode them.
+    let bytes = b"\x89PNG\r\n\x1a\nlegacy";
+    let tag: Uuid = sqlx::query_scalar(
+        "INSERT INTO item_posters(item_id,format,data) VALUES($1,'png',$2) RETURNING tag",
+    )
+    .bind(movie)
+    .bind(bytes.as_slice())
+    .fetch_one(&mut *db)
+    .await?;
+    drop(db);
+    migrations.run_to(28, &pool).await?;
+    let after = artwork::get(&pool, actor, movie, Kind::Primary, true)
+        .await?
+        .expect("local poster");
+    assert_eq!(after.data.as_deref(), Some(bytes.as_slice()));
+    assert_eq!(after.source, "manual");
+    assert_eq!(after.tag, tag);
+    let alternative = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO item_artwork(item_id,kind,source,asset,format,data)
+         VALUES($1,'backdrop','fanart','sky','png',$2) RETURNING tag",
+    )
+    .bind(movie)
+    .bind(bytes.as_slice())
+    .fetch_one(&pool)
+    .await?;
+    artwork::configure(&pool, actor, movies, &[Provider::Fanart]).await?;
+    let current = detail(&pool, actor, movie).await?.unwrap();
+    assert_eq!(current.primary_tag, Some(tag));
+    assert_eq!(current.backdrop_tag, Some(alternative));
+    let visible = artwork::get(&pool, actor, movie, Kind::Backdrop, false)
+        .await?
+        .unwrap();
+    assert_eq!(visible.tag, alternative);
+    assert_ne!(visible.tag, tag);
+    assert!(visible.data.is_none());
+    Ok(())
+}

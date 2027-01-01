@@ -156,6 +156,7 @@ pub(super) struct Catalog {
     pub(super) options: Options,
     include_item_types: Option<String>,
     include_primary: bool,
+    include_backdrop: bool,
 }
 
 #[derive(Serialize)]
@@ -248,13 +249,15 @@ impl FromRequestParts<PgPool> for Catalog {
         {
             return Err(invalid_query(&parts.uri));
         }
-        let include_primary = options.enable_images != Some(false)
-            && options.image_type_limit != Some(0)
-            && options.enable_image_types.as_deref().is_none_or(|types| {
-                types
-                    .split(',')
-                    .any(|kind| kind.trim().eq_ignore_ascii_case("Primary"))
-            });
+        let show_image = |expected: &str| {
+            options.enable_images != Some(false)
+                && options.image_type_limit != Some(0)
+                && options.enable_image_types.as_deref().is_none_or(|types| {
+                    types
+                        .split(',')
+                        .any(|kind| kind.trim().eq_ignore_ascii_case(expected))
+                })
+        };
         Ok(Self {
             text_fields: TextFields::requested(parts.uri.query().unwrap_or_default()),
             pool: pool.clone(),
@@ -264,9 +267,10 @@ impl FromRequestParts<PgPool> for Catalog {
                 .await
                 .map_err(|error| account_status(error).into_response())?
                 .id,
-            options,
             include_item_types,
-            include_primary,
+            include_primary: show_image("Primary"),
+            include_backdrop: show_image("Backdrop"),
+            options,
         })
     }
 }
@@ -422,6 +426,11 @@ impl Catalog {
         {
             result["ImageTags"] = json!({"Primary":id(tag)});
         }
+        if self.include_backdrop
+            && let Some(tag) = entry.backdrop_tag
+        {
+            result["BackdropImageTags"] = json!([id(tag)]);
+        }
         result
     }
 
@@ -569,6 +578,17 @@ async fn hints(catalog: Catalog) -> HttpResult<Json<SearchResult>> {
             let mut hint = summary(&entry);
             hint["MatchedTerm"] = json!(term);
             hint["Series"] = json!(entry.series_name);
+            if catalog.include_primary
+                && let Some(tag) = entry.primary_tag
+            {
+                hint["PrimaryImageTag"] = json!(id(tag));
+            }
+            if catalog.include_backdrop
+                && let Some(tag) = entry.backdrop_tag
+            {
+                hint["BackdropImageItemId"] = json!(id(entry.id));
+                hint["BackdropImageTag"] = json!(id(tag));
+            }
             hint
         })
         .collect();

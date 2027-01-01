@@ -6,6 +6,7 @@ use uuid::Uuid;
 pub mod accounts;
 pub mod activation;
 pub mod api_keys;
+pub mod artwork;
 pub mod browse;
 mod candidates;
 pub mod catalog;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Access to an item's original local poster follows its library grant.
+//! Access to original artwork follows the item's current library grant.
 
 use axum::{
     Router,
@@ -10,28 +10,56 @@ use axum::{
     response::{Response, Result as HttpResult},
     routing::get,
 };
-use gms_store::posters::{self, Format};
+use gms_store::{
+    artwork::{self, Kind},
+    posters::Format,
+};
+use serde::Deserialize;
 use sqlx::PgPool;
 
 use crate::{sessions, validation};
 
 pub(super) fn routes() -> Router<PgPool> {
-    Router::new().route("/Items/{itemId}/Images/{imageType}", get(primary))
+    Router::new()
+        .route("/Items/{itemId}/Images/{imageType}", get(image))
+        .route(
+            "/Items/{itemId}/Images/{imageType}/{imageIndex}",
+            get(image),
+        )
 }
 
-async fn primary(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImagePath {
+    item_id: String,
+    image_type: String,
+    image_index: Option<String>,
+}
+
+async fn image(
     State(pool): State<PgPool>,
     headers: HeaderMap,
     method: Method,
-    path: Result<Path<(String, String)>, PathRejection>,
+    path: Result<Path<ImagePath>, PathRejection>,
 ) -> HttpResult<Response> {
     let session = sessions::current(&pool, &headers).await?;
-    let Path((item, kind)) = path.map_err(|_| StatusCode::BAD_REQUEST)?;
-    let item = validation::path_id("itemId", &item)?;
-    if !kind.eq_ignore_ascii_case("Primary") {
+    let Path(path) = path.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let item = validation::path_id("itemId", &path.item_id)?;
+    if path
+        .image_index
+        .as_deref()
+        .is_some_and(|index| index != "0")
+    {
         return Err(StatusCode::NOT_FOUND.into());
     }
-    let poster = posters::get(&pool, session.user_id, item, method == Method::GET)
+    let kind = if path.image_type.eq_ignore_ascii_case("Primary") {
+        Kind::Primary
+    } else if path.image_type.eq_ignore_ascii_case("Backdrop") {
+        Kind::Backdrop
+    } else {
+        return Err(StatusCode::NOT_FOUND.into());
+    };
+    let poster = artwork::get(&pool, session.user_id, item, kind, method == Method::GET)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
