@@ -25,6 +25,41 @@ pub struct Session {
     pub device_name: String,
 }
 
+#[derive(sqlx::FromRow)]
+pub struct Profile {
+    pub server_id: Uuid,
+    pub user_id: Uuid,
+    pub username: String,
+    pub role: Role,
+    pub libraries: Vec<Uuid>,
+    pub has_password: bool,
+    pub last_login: String,
+    pub last_activity: String,
+}
+
+/// Read the identity, grants and most recent login or playback activity
+/// from one snapshot. Recheck that the session is still valid.
+pub async fn profile(pool: &PgPool, session: &Session) -> Result<Profile, SessionError> {
+    sqlx::query_as(
+        r#"SELECT server.id AS server_id, u.id AS user_id, u.username, u.role,
+                  ARRAY(SELECT library_id FROM library_grants WHERE user_id=u.id ORDER BY library_id) AS libraries,
+                  EXISTS(SELECT FROM credentials WHERE user_id=u.id) AS has_password,
+                  to_char(logins.latest AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_login,
+                  to_char(greatest(logins.latest,
+                          (SELECT max(last_seen_at) FROM playback_sessions WHERE user_id=u.id))
+                          AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_activity
+           FROM users u JOIN sessions s ON s.user_id=u.id
+           CROSS JOIN server_identity server
+           CROSS JOIN LATERAL (SELECT max(created_at) AS latest FROM sessions WHERE user_id=u.id) logins
+           WHERE s.id=$1 AND u.id=$2 AND u.enabled AND s.revoked_at IS NULL AND s.expires_at>now()"#
+    )
+    .bind(session.id)
+    .bind(session.user_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(SessionError::Unauthorized)
+}
+
 /// Present the secret token to the client once and omit it from logs.
 pub struct Login {
     pub session: Session,

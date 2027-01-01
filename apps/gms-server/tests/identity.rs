@@ -262,6 +262,8 @@ async fn restarting_preserves_server_accounts_sessions_and_separate_grants(pool:
             .request("GET", "/System/Info/Public", None, None)
             .json();
         let server_id = id(&public["Id"]);
+        assert_eq!(public["LocalAddress"], format!("http://{}", server.address));
+        assert_eq!(public["OperatingSystem"], "");
         let profiles = [("Alex", movies), ("Lee", shows)].map(|(name, (user, library))| {
             let login = server.login(name);
             let profile = server.profile(&login);
@@ -294,6 +296,11 @@ async fn restarting_preserves_server_accounts_sessions_and_separate_grants(pool:
                 "profile changed after restart"
             );
             restarted.assert_library(&login, library);
+            let fresh = restarted.login(profile["Name"].as_str().unwrap());
+            assert_ne!(fresh.session, login.session);
+            assert_eq!(fresh.user, login.user);
+            assert_eq!(restarted.profile(&fresh)["Policy"], profile["Policy"]);
+            restarted.assert_library(&fresh, library);
         }
     })
     .await

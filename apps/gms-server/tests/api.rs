@@ -271,11 +271,29 @@ async fn device_login_profile_and_logout(pool: PgPool) {
     assert_eq!(data["SessionInfo"]["DeviceId"], "sample-1");
     assert_eq!(data["SessionInfo"]["DeviceName"], "Tablet");
     assert_eq!(data["SessionInfo"]["UserId"], data["User"]["Id"]);
+    assert_eq!(data["SessionInfo"]["PlayState"]["IsPaused"], false);
+    assert_eq!(
+        data["SessionInfo"]["Capabilities"]["SupportsPersistentIdentifier"],
+        true
+    );
+    assert_eq!(data["SessionInfo"]["NowPlayingQueue"], json!([]));
+    assert_eq!(data["SessionInfo"]["SupportedCommands"], json!([]));
     assert_eq!(data["ServerId"], data["User"]["ServerId"]);
     let (status, profile) = request(&app, "GET", "/Users/Me", Some(&auth), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(profile["Id"], data["User"]["Id"]);
     assert_eq!(profile["Policy"]["IsAdministrator"], true);
+    assert_eq!(profile["Configuration"]["SubtitleMode"], "Default");
+    assert_eq!(profile["Configuration"]["PlayDefaultAudioTrack"], true);
+    assert_eq!(profile["Configuration"]["EnableNextEpisodeAutoPlay"], true);
+    assert_eq!(profile["Configuration"], data["User"]["Configuration"]);
+    for field in ["LastActivityDate", "LastLoginDate"] {
+        let date = profile[field]
+            .as_str()
+            .expect("expected an account timestamp");
+        assert!(date.contains('T') && date.ends_with('Z'));
+        assert_eq!(date, data["User"][field]);
+    }
     assert!(profile.get("Password").is_none());
     assert!(profile.get("AccessToken").is_none());
     let wrong = auth.replace("sample-1", "sample-2");
@@ -300,6 +318,10 @@ async fn device_login_profile_and_logout(pool: PgPool) {
     assert_eq!(
         request(&app, "GET", "/Users/Me", Some(&auth), None).await.0,
         StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(&app, "POST", "/Sessions/Logout", Some(&auth), None).await,
+        (StatusCode::UNAUTHORIZED, Value::Null)
     );
 }
 

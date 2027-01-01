@@ -41,7 +41,7 @@ async fn run() -> Result<(), &'static str> {
         .local_addr()
         .map_err(|_| "could not read local address")?;
     eprintln!("{} listening on {address}", COMPONENT.binary_name());
-    axum::serve(listener, app)
+    axum::serve(listener, app.layer(axum::Extension(address)))
         .with_graceful_shutdown(shutdown())
         .await
         .map_err(|_| "HTTP server failed")

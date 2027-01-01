@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::{ApiResult, account_status, authorization};
+use crate::{ApiResult, authorization};
 use axum::{
     Json,
     extract::{State, rejection::JsonRejection},
@@ -8,9 +8,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use gms_store::{
-    accounts::{self, Role},
+    accounts::Role,
     sessions::{self, Device, Session, SessionError},
-    startup,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,7 +30,9 @@ pub struct User {
     name: String,
     id: String,
     server_id: String,
-    server_name: String,
+    last_login_date: String,
+    last_activity_date: String,
+    configuration: Value,
     has_password: bool,
     has_configured_password: bool,
     has_configured_easy_password: bool,
@@ -61,25 +62,38 @@ fn session_status(error: SessionError) -> StatusCode {
 }
 
 async fn user(pool: &PgPool, session: &Session) -> ApiResult<User> {
-    let settings = startup::settings(pool).await.map_err(account_status)?;
-    let admin = session.role == Role::Admin;
-    let libraries = accounts::grants(pool, session.user_id)
+    let profile = sessions::profile(pool, session)
         .await
-        .map_err(account_status)?;
+        .map_err(session_status)?;
+    let admin = profile.role == Role::Admin;
     Ok(User {
-        name: session.username.clone(),
-        id: session.user_id.simple().to_string(),
-        server_id: settings.id.simple().to_string(),
-        server_name: settings.server_name,
-        has_password: true,
-        has_configured_password: true,
+        name: profile.username,
+        id: profile.user_id.simple().to_string(),
+        server_id: profile.server_id.simple().to_string(),
+        last_login_date: profile.last_login,
+        last_activity_date: profile.last_activity,
+        configuration: json!({
+            "PlayDefaultAudioTrack":true,"SubtitleMode":"Default",
+            "SubtitleLanguagePreference":"","DisplayMissingEpisodes":false,
+            "GroupedFolders":[],"DisplayCollectionsView":false,
+            "EnableLocalPassword":false,"OrderedViews":[],
+            "LatestItemsExcludes":[],"MyMediaExcludes":[],
+            "HidePlayedInLatest":true,"RememberAudioSelections":true,
+            "RememberSubtitleSelections":true,"EnableNextEpisodeAutoPlay":true
+        }),
+        has_password: profile.has_password,
+        has_configured_password: profile.has_password,
         has_configured_easy_password: false,
         enable_auto_login: false,
         policy: Policy {
             is_administrator: admin,
             is_disabled: false,
             enable_all_folders: admin,
-            enabled_folders: libraries.iter().map(|id| id.simple().to_string()).collect(),
+            enabled_folders: profile
+                .libraries
+                .iter()
+                .map(|id| id.simple().to_string())
+                .collect(),
             enable_all_devices: true,
             authentication_provider_id: "Gms.Local",
             password_reset_provider_id: "Gms.Local",
@@ -132,6 +146,15 @@ async fn login(
             "Client":auth.client,
             "ApplicationVersion":auth.version,
             "IsActive":true,
+            "HasCustomDeviceName":false,
+            "LastActivityDate":current.last_activity_date,
+            "PlayState":{"CanSeek":false,"IsPaused":false,"IsMuted":false,
+                "RepeatMode":"RepeatNone","PlaybackOrder":"Default"},
+            "AdditionalUsers":[],"NowPlayingQueue":[],
+            "PlayableMediaTypes":[],"SupportedCommands":[],
+            "SupportsMediaControl":false,"SupportsRemoteControl":false,
+            "Capabilities":{"PlayableMediaTypes":[],"SupportedCommands":[],
+                "SupportsMediaControl":false,"SupportsPersistentIdentifier":true},
         },
         "ServerId":current.server_id,
         "AccessToken":login.token,

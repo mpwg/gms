@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use std::net::SocketAddr;
+
 use crate::{ApiResult, account_status, sessions};
 use axum::{
-    Json,
+    Extension, Json,
     extract::{State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
     response::Result as HttpResult,
@@ -18,15 +20,27 @@ use uuid::Uuid;
 
 type Input<T> = Result<Json<T>, JsonRejection>;
 
-pub async fn public(State(pool): State<PgPool>) -> ApiResult<Json<Value>> {
+pub async fn public(
+    State(pool): State<PgPool>,
+    listener: Option<Extension<SocketAddr>>,
+) -> ApiResult<Json<Value>> {
     let settings = startup::settings(&pool).await.map_err(account_status)?;
-    Ok(Json(json!({
+    let mut info = json!({
         "ServerName":settings.server_name,
         "Version":"12.4.0",
         "ProductName":"Géhri Media Server",
+        "OperatingSystem":"",
         "Id":settings.id.simple().to_string(),
         "StartupWizardCompleted":settings.wizard_finished
-    })))
+    });
+    // A wildcard bind has no single advertised address. Never derive a server
+    // URL from the client's Host or forwarding headers.
+    if let Some(Extension(address)) = listener
+        && !address.ip().is_unspecified()
+    {
+        info["LocalAddress"] = json!(format!("http://{address}"));
+    }
+    Ok(Json(info))
 }
 
 #[derive(Default, Deserialize, Serialize)]
