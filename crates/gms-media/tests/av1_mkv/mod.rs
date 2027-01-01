@@ -85,9 +85,12 @@ fn video() -> Vec<u8> {
     )
 }
 
-fn audio() -> Vec<u8> {
+fn audio(channels: u8) -> Vec<u8> {
     // RFC 7845 §5.1. The synthetic packets have no encoder priming to trim.
-    let head = b"OpusHead\x01\x01\x00\x00\x80\xbb\x00\x00\x00\x00\x00";
+    let mut head = b"OpusHead".to_vec();
+    head.extend([1, channels, 0, 0]); // version, output count, pre-skip
+    head.extend(48_000u32.to_le_bytes());
+    head.extend([0, 0, 0]); // gain, channel mapping family
     group(
         0xae,
         &[
@@ -98,12 +101,15 @@ fn audio() -> Vec<u8> {
             uint(0x23e383, 20_000_000),
             element(0x22b59c, b"und"),
             element(0x86, b"A_OPUS"),
-            element(0x63a2, head),
+            element(0x63a2, &head),
             uint(0x56aa, 0),          // CodecDelay matches OpusHead pre-skip
             uint(0x56bb, 80_000_000), // SeekPreRoll
             group(
                 0xe1,
-                &[uint(0x9f, 1), element(0xb5, &48_000f64.to_be_bytes())],
+                &[
+                    uint(0x9f, channels.into()),
+                    element(0xb5, &48_000f64.to_be_bytes()),
+                ],
             ),
         ],
     )
@@ -126,17 +132,27 @@ fn subtitle() -> Vec<u8> {
     )
 }
 
-/// Wrap three independent rav1e Main 8-bit limited BT.709 4K keyframes.
-/// The injected raw Opus silence packets use config 31, mono, one 20 ms
-/// frame (RFC 6716 §3.1 and Discord Voice Data Interpolation).
 pub fn movie() -> Vec<u8> {
-    const SILENCE: &[u8] = &[0xf8, 0xff, 0xfe];
+    panels(1)
+}
+
+pub fn stereo_movie() -> Vec<u8> {
+    panels(2)
+}
+
+/// Wrap three independent rav1e Main 8-bit limited BT.709 4K keyframes.
+fn panels(channels: u8) -> Vec<u8> {
+    // RFC 6716 §3.1 and Table 56. One 20 ms fullband frame, followed
+    // by the upper 1/32768 CELT range (15 one bits) and a zero tail bit.
+    let toc = (31 << 3) | (u8::from(channels == 2) << 2);
+    let [hi, lo] = (32_767u16 << 1).to_be_bytes();
+    let silence = &[toc, hi, lo][..];
     let pictures: [&[u8]; 3] = [
         include_bytes!("../../../../contracts/media/av1/0.obu"),
         include_bytes!("../../../../contracts/media/av1/1.obu"),
         include_bytes!("../../../../contracts/media/av1/2.obu"),
     ];
-    let tracks = group(0x1654ae6b, &[video(), audio(), subtitle()]);
+    let tracks = group(0x1654ae6b, &[video(), audio(channels), subtitle()]);
     let mut segment = [info(), tracks].concat();
     let mut cues = Vec::new();
     for (time, picture) in [0, 40, 80].into_iter().zip(pictures) {
@@ -147,7 +163,7 @@ pub fn movie() -> Vec<u8> {
         ];
         let mut cluster = uint(0xe7, time);
         cluster.extend(element(0xa3, &[&[0x81, 0, 0, 0x80], picture].concat()));
-        cluster.extend(element(0xa3, &[&[0x82, 0, 0, 0x80], SILENCE].concat()));
+        cluster.extend(element(0xa3, &[&[0x82, 0, 0, 0x80], silence].concat()));
         if time == 40 {
             let relative = u32::try_from(cluster.len()).unwrap();
             positions.push(group(
@@ -164,7 +180,7 @@ pub fn movie() -> Vec<u8> {
                 &[element(0xa1, b"\x83\x00\x00\x00Marker"), uint(0x9b, 40)],
             ));
         }
-        cluster.extend(element(0xa3, &[&[0x82, 0, 20, 0x80], SILENCE].concat()));
+        cluster.extend(element(0xa3, &[&[0x82, 0, 20, 0x80], silence].concat()));
         segment.extend(element(0x1f43b675, &cluster));
         cues.push(group(0xbb, &positions));
     }

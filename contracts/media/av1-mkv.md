@@ -39,14 +39,35 @@ signals this explicitly with `ChromaSitingHorz` (0x55B7) and
 
 ## Track 2 · Opus
 
-Every packet is the documented [Opus silence sequence](https://docs.discord.com/developers/topics/voice-connections#voice-data-interpolation)
-`f8 ff fe`. Under [RFC 6716 §3.1](https://www.rfc-editor.org/rfc/rfc6716#section-3.1),
-the first byte gives configuration 31, mono and one 20 ms frame.
+Both fixtures use one fullband 20 ms CELT frame per packet. Under
+[RFC 6716 §§3.1–3.2](https://www.rfc-editor.org/rfc/rfc6716#section-3.1),
+the TOC contains configuration 31, the stereo flag and packet code 0.
+Construct each packet from these fields and the CELT silence symbol.
+
+| Output | Channels | OpusHead channel count | Stereo flag | Packet |
+| --- | ---: | ---: | ---: | --- |
+| Mono | 1 | 1 | 0 | `f8 ff fe` |
+| Stereo, left and right | 2 | 2 | 1 | `fc ff fe` |
+
+The first CELT symbol in [RFC 6716, Table 56](https://www.rfc-editor.org/rfc/rfc6716#section-4.3)
+assigns silence the upper 1/32768 of the starting range. Fifteen one
+bits and a final zero produce `ff fe`. With zero extension, the
+[range decoder](https://www.rfc-editor.org/rfc/rfc6716#section-4.1.1)
+starts at range 2³¹ and value 65535. This selects symbol 32767 of
+32768. The resulting silence code is independent of the channel count.
+
 The [Opus identification header](https://www.rfc-editor.org/rfc/rfc7845#section-5.1)
-specifies 48 kHz, one channel, zero gain and mapping family zero.
+specifies 48 kHz, zero gain and mapping family zero.
 There is no captured audio or encoder priming. Pre-skip and
 `CodecDelay` are zero. The [Matroska Opus mapping](https://www.matroska.org/technical/codec_specs.html#a_opus)
 specifies a separate 80 ms seek pre-roll.
+
+The index checks that the container and header agree, and requires a
+constant coded channel count matching the output in all six packets.
+This last restriction is specific to the GMS copy profile.
+[RFC 7845 §5.1.1](https://www.rfc-editor.org/rfc/rfc7845#section-5.1.1)
+allows coded channels to differ from output channels. These tests cover
+framing, packet copying and timing. They do not decode Opus to PCM.
 
 ## Track 3 · Forced English WebVTT
 

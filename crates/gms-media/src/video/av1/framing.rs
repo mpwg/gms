@@ -2,10 +2,10 @@
 
 //! AV1 §§5.3, 5.5 and 5.9 through tile layout, without picture allocations.
 
-use super::{ChromaPosition, Layout, invalid};
+use super::{ChromaPosition, Layout, Signal, invalid};
 use std::io;
 
-fn unsupported() -> io::Error {
+pub(super) fn unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
         "unsupported AV1 keyframe profile",
@@ -62,9 +62,20 @@ pub(super) fn preflight(data: &[u8]) -> io::Result<Layout> {
         return Err(unsupported());
     }
     bits.read(2)?; // CDEF and restoration
-    // Main profile with 8-bit color implies 4:2:0. Require explicit
-    // primaries, transfer and matrix followed by limited range.
-    if bits.read(3)? != 0b001 || bits.read(24)? != 0x010101 || bits.read(1)? != 0 {
+    // Non-monochrome Main implies 4:2:0. Require explicit color fields.
+    let depth = if bits.read(1)? == 0 { 8 } else { 10 };
+    if bits.read(2)? != 0b01 {
+        return Err(unsupported());
+    }
+    let signal = Signal::identify(
+        depth,
+        bits.read(8)? as u8,
+        bits.read(8)? as u8,
+        bits.read(8)? as u8,
+    )
+    .ok_or_else(unsupported)?;
+    if bits.read(1)? != 0 {
+        // full range
         return Err(unsupported());
     }
     let chroma_position = match bits.read(2)? {
@@ -113,6 +124,7 @@ pub(super) fn preflight(data: &[u8]) -> io::Result<Layout> {
         width,
         height,
         chroma_position,
+        signal,
     })
 }
 

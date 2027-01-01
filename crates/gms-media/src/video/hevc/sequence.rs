@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! H.265 §§7.3.2.2, 7.3.3 and E.1.1. Read the subset needed to prove
-//! progressive Main 10, centered chroma, narrow range and PQ before decode.
+//! progressive coding, centered chroma, narrow range and colour before decode.
 
-use super::{incomplete, invalid, unsupported};
+use super::{Profile, incomplete, invalid, unsupported};
 use std::io;
 
-pub(super) fn validate(rbsp: &[u8]) -> io::Result<()> {
+pub(super) fn validate(rbsp: &[u8], expected: Profile) -> io::Result<()> {
+    let (profile_idc, depth_minus_8, colour) = match expected {
+        Profile::Hdr10 => (2, 2, 0x091009),
+        Profile::Sdr8 => (1, 0, 0x010101),
+        Profile::Sdr10 => (2, 2, 0x010101),
+    };
     let mut bits = Bits {
         bytes: rbsp,
         offset: 0,
@@ -22,7 +27,7 @@ pub(super) fn validate(rbsp: &[u8]) -> io::Result<()> {
     bits.read(32)?;
     bits.read(12)?;
     bits.read(8)?; // level
-    if profile & 0xdf != 2 || flags & 0b1100 != 0b1000 {
+    if profile & 0xdf != profile_idc || flags & 0b1100 != 0b1000 {
         return Err(unsupported());
     }
     bits.ue()?; // SPS identifier
@@ -39,7 +44,7 @@ pub(super) fn validate(rbsp: &[u8]) -> io::Result<()> {
             bits.ue()?;
         } // decoder applies the conformance window
     }
-    if bits.ue()? != 2 || bits.ue()? != 2 {
+    if bits.ue()? != depth_minus_8 || bits.ue()? != depth_minus_8 {
         return Err(unsupported());
     }
     bits.ue()?; // POC LSB length
@@ -79,7 +84,7 @@ pub(super) fn validate(rbsp: &[u8]) -> io::Result<()> {
         return Err(unsupported());
     }
     bits.read(3)?; // video format
-    if bits.read(1)? != 0 || bits.read(1)? == 0 || bits.read(24)? != 0x091009 {
+    if bits.read(1)? != 0 || bits.read(1)? == 0 || bits.read(24)? != colour {
         return Err(unsupported());
     }
     if bits.read(1)? == 0 || bits.ue()? != 1 || bits.ue()? != 1 {

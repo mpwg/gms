@@ -61,6 +61,8 @@ pub fn hevc_to_avc(
 pub enum Color {
     /// Narrow-range BT.2020 non-constant luminance with PQ transfer.
     Hdr10,
+    /// Narrow-range BT.709 SDR with 10-bit components.
+    Bt709Limited,
     UnknownTransfer,
 }
 

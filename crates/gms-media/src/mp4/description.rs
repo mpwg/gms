@@ -59,9 +59,29 @@ impl<R: Read + Seek> Source<'_, R> {
         video.width = (width > 0).then_some(u32::from(width));
         video.height = (height > 0).then_some(u32::from(height));
         body.take(50)?;
+        let mut av1_config = false;
         while let Some((kind, mut data)) = self.next(&mut body)? {
             match &kind {
-                b"avcC" => {
+                b"av1C" if track.codec.as_deref() == Some("av01") => {
+                    if av1_config {
+                        return Err(invalid("Duplicate AV1 configuration"));
+                    }
+                    av1_config = true;
+                    // AV1-ISOBMFF §2.3.4. Only report Main 4:2:0 when
+                    // both subsampling flags and the reserved bits agree.
+                    let [version, profile_level, color, delay] = self.read::<4>(&mut data)?;
+                    if version == 0x81
+                        && profile_level >> 5 == 0
+                        && color & 0x3c == 0x0c
+                        && color & 3 != 3
+                        && (profile_level > 7 || color & 0x80 == 0)
+                        && (delay == 0 || (0x10..=0x1f).contains(&delay))
+                    {
+                        track.profile = Some("Main".to_owned());
+                        video.bit_depth = Some(if color & 0x40 == 0 { 8 } else { 10 });
+                    }
+                }
+                b"avcC" if track.codec.as_deref() != Some("av01") => {
                     let [version, profile, ..] = self.read::<7>(&mut data)?;
                     track.profile = match (version, profile) {
                         (1, 66) => Some("Baseline"),
@@ -72,7 +92,7 @@ impl<R: Read + Seek> Source<'_, R> {
                     }
                     .map(str::to_owned);
                 }
-                b"hvcC" => {
+                b"hvcC" if track.codec.as_deref() != Some("av01") => {
                     let config = self.read::<23>(&mut data)?;
                     if config[0] == 1 {
                         video.bit_depth = Some(8 + (config[17] & 7));

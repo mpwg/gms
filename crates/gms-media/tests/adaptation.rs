@@ -23,7 +23,16 @@ const TARGET: Target = Target {
 
 #[test]
 fn lower_profile_preserves_the_picture_order_sound_and_subtitle_clock() {
-    let result = lower(&mut Cursor::new(av1_mkv::movie()), 1, 2, 3, TARGET).unwrap();
+    check_adaptation(av1_mkv::movie(), [0xf8, 0xff, 0xfe]);
+}
+
+#[test]
+fn lower_profile_preserves_stereo_opus_and_the_subtitle_clock() {
+    check_adaptation(av1_mkv::stereo_movie(), [0xfc, 0xff, 0xfe]);
+}
+
+fn check_adaptation(movie: Vec<u8>, opus: [u8; 3]) {
+    let result = lower(&mut Cursor::new(movie), 1, 2, 3, TARGET).unwrap();
     let mut decoder = OrderedDecoder::<i64>::new();
     let mut output = Vec::new();
     let mut avc = false;
@@ -73,7 +82,7 @@ fn lower_profile_preserves_the_picture_order_sound_and_subtitle_clock() {
     assert_eq!(result.opus.len(), 6);
     for (i, packet) in result.opus.iter().enumerate() {
         assert_eq!(packet.pts, i as i64 * 200_000);
-        assert_eq!(packet.data, [0xf8, 0xff, 0xfe]);
+        assert_eq!(packet.data, opus);
     }
     assert_eq!(
         result.webvtt,

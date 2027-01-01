@@ -315,7 +315,7 @@ impl Stream {
             _ => (),
         }
         if matches!(self.codec, Codec::Av1 | Codec::Opus) {
-            av1::check_sample(input, self.codec, size, keyframe)?;
+            av1::check_sample(input, self, size, keyframe)?;
         } else if self.codec == Codec::Avc {
             if size < 7 {
                 return Err(invalid("short AVC sample"));

@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! H.265 Main 10 pictures generated from independent source panel values.
+//! H.265 Main and Main 10 pictures generated from independent source panel values.
 
 mod hevc_vectors;
 
 #[path = "hevc/dynamic.rs"]
 mod dynamic;
+#[path = "hevc/sdr.rs"]
+mod sdr;
+
 use gms_media::video::{
     Color, Frame10,
     hevc::{Sample, decode},

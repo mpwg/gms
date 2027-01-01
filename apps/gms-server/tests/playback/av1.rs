@@ -10,8 +10,17 @@ mod av1_mkv;
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
 async fn av1_opus_and_forced_webvtt_share_the_original_timeline(pool: PgPool) {
-    let source = av1_mkv::movie();
-    let movie = Library::import(&pool, "Panels", "panels.mkv", &source).await;
+    check_delivery(&pool, av1_mkv::movie(), 1).await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn av1_stereo_opus_and_forced_webvtt_keep_the_original_bytes(pool: PgPool) {
+    check_delivery(&pool, av1_mkv::stereo_movie(), 2).await;
+}
+
+async fn check_delivery(pool: &PgPool, source: Vec<u8>, channels: u32) {
+    let movie = Library::import(pool, "Panels", "panels.mkv", &source).await;
     let profile = json!({
         "MediaSourceId":movie.source,
         "DeviceProfile":{
@@ -34,7 +43,7 @@ async fn av1_opus_and_forced_webvtt_share_the_original_timeline(pool: PgPool) {
     assert_eq!(tracks[0]["Height"], 2160);
     assert_eq!(tracks[1]["Codec"], "opus");
     assert_eq!(tracks[1]["SampleRate"], 48_000);
-    assert_eq!(tracks[1]["Channels"], 1);
+    assert_eq!(tracks[1]["Channels"], channels);
     let caption = &tracks[2];
     assert_eq!(caption["Codec"], "webvtt");
     assert_eq!(caption["IsForced"], true);

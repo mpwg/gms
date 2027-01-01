@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Original HEVC Main 10 test pictures. See contracts/media/hevc-vectors.md.
+//! Original HEVC Main and Main 10 pictures. See hevc-vectors.md and hevc-sdr.md.
 
 mod cabac;
 
@@ -13,17 +13,24 @@ struct Grid {
     columns: u32,
     rows: u32,
     crop_bottom: u32, // 4:2:0 conformance window in pairs of luma rows
+    depth: u32,
+    primaries: u8,
+    chroma_location: u32,
 }
 
 const UHD: Grid = Grid {
     columns: 120,
     rows: 68,
     crop_bottom: 8,
+    depth: 10,
+    primaries: 9,
+    chroma_location: 1,
 };
 const HD: Grid = Grid {
     columns: 60,
     rows: 34,
     crop_bottom: 4,
+    ..UHD
 };
 
 pub struct Picture {
@@ -46,14 +53,54 @@ pub fn main10_with_transfer(transfer: u8) -> Picture {
     idr(UHD, transfer)
 }
 
+pub enum Sdr {
+    MainHd,
+    MainUhd,
+    Main10Hd,
+    Main10Uhd,
+}
+
+pub fn sdr(profile: Sdr) -> [Picture; 3] {
+    let (geometry, depth) = match profile {
+        Sdr::MainHd => (HD, 8),
+        Sdr::MainUhd => (UHD, 8),
+        Sdr::Main10Hd => (HD, 10),
+        Sdr::Main10Uhd => (UHD, 10),
+    };
+    let grid = Grid {
+        depth,
+        primaries: 1,
+        ..geometry
+    };
+    [idr(grid, 1), future_reference(grid), bidirectional(grid)]
+}
+
+pub fn left_sited() -> Picture {
+    idr(
+        Grid {
+            depth: 8,
+            primaries: 1,
+            chroma_location: 0,
+            ..HD
+        },
+        1,
+    )
+}
+
+fn panels([y, cb, cr]: [u16; 3]) -> Panels {
+    std::array::from_fn(|i| {
+        let k = i as u16;
+        [y + k, cb + k, cr - k]
+    })
+}
+
 fn idr(grid: Grid, transfer: u8) -> Picture {
-    let panels = [
-        [400, 480, 523],
-        [401, 481, 522],
-        [402, 482, 521],
-        [403, 483, 520],
-    ];
-    pattern(grid, transfer, panels)
+    let left = if grid.depth == 8 {
+        [64, 96, 159]
+    } else {
+        [400, 480, 523]
+    };
+    pattern(grid, transfer, panels(left))
 }
 
 fn pattern(grid: Grid, transfer: u8, panels: Panels) -> Picture {
@@ -134,12 +181,11 @@ pub fn reordered_hd() -> [Picture; 3] {
 }
 
 fn future_reference(grid: Grid) -> Picture {
-    let panels = [
-        [720, 560, 427],
-        [721, 561, 426],
-        [722, 562, 425],
-        [723, 563, 424],
-    ];
+    let panels = panels(if grid.depth == 8 {
+        [192, 160, 95]
+    } else {
+        [720, 560, 427]
+    });
     let mut slice = Bits::default();
     slice.fixed(1, 1);
     slice.codes(&[0, 2]); // PPS 0, I
@@ -194,19 +240,23 @@ fn bidirectional(grid: Grid) -> Picture {
         annex_b,
         poc: 1,
         pts_ns: 160_000_000,
-        panels: [
-            [560, 520, 475],
-            [561, 521, 474],
-            [562, 522, 473],
-            [563, 523, 472],
-        ],
+        panels: panels(if grid.depth == 8 {
+            [128, 128, 127]
+        } else {
+            [560, 520, 475]
+        }),
     }
 }
 
 // H.265 §§7.3.2 and 7.3.3. VPS and SPS signal one temporal layer.
-fn profile(bits: &mut Bits) {
-    bits.fixed(8, 0x22); // High tier, Main 10
-    bits.fixed(32, 1 << 29); // general_profile_compatibility_flag[2]
+fn profile(bits: &mut Bits, depth: u32) {
+    if depth == 8 {
+        bits.fixed(8, 0x21); // High tier, Main
+        bits.fixed(32, 0x6000_0000); // Main and Main 10 compatibility
+    } else {
+        bits.fixed(8, 0x22); // High tier, Main 10
+        bits.fixed(32, 1 << 29); // general_profile_compatibility_flag[2]
+    }
     bits.fixed(4, 0b1011); // progressive, unpacked, frames only
     bits.fixed(44, 0);
     bits.fixed(8, 153); // Level 5.1
@@ -221,7 +271,7 @@ fn parameter_sets(out: &mut Vec<u8>, grid: Grid, transfer: u8) {
     let mut vps = Bits::default();
     vps.fixed(16, 0x0c01); // VPS 0, single base layer, temporal nesting
     vps.fixed(16, 0xffff);
-    profile(&mut vps);
+    profile(&mut vps, grid.depth);
     ordering(&mut vps);
     vps.fixed(6, 0); // max_layer_id
     vps.codes(&[0]);
@@ -231,25 +281,25 @@ fn parameter_sets(out: &mut Vec<u8>, grid: Grid, transfer: u8) {
 
     let mut sps = Bits::default();
     sps.fixed(8, 1);
-    profile(&mut sps);
+    profile(&mut sps, grid.depth);
     sps.codes(&[0, 1, 32 * grid.columns, 32 * grid.rows]); // SPS 0, 4:2:0
     sps.fixed(1, 1);
     sps.codes(&[0, 0, 0, grid.crop_bottom]);
-    sps.codes(&[2, 2, 0]); // ten bits per component, four POC bits
+    sps.codes(&[grid.depth - 8, grid.depth - 8, 0]); // four POC bits
     ordering(&mut sps);
     sps.codes(&[2, 0, 0, 3, 0, 0]); // CU 32, TU 4..32, no recursion
     sps.fixed(4, 1); // disable scaling, AMP, SAO and enable PCM
-    sps.fixed(8, 0x99); // 10-bit luma and chroma
+    sps.fixed(8, u64::from(grid.depth - 1) * 0x11); // PCM luma and chroma
     sps.codes(&[2, 0]); // 32×32 PCM blocks
     sps.fixed(1, 1); // disable PCM loop filter
     sps.codes(&[0]); // short-term sets carried in the slice headers
     sps.fixed(4, 1); // no long-term refs, TMVP or smoothing, VUI present
     sps.fixed(8, 0b00110101); // video signal, unspecified format, limited range
-    sps.fixed(8, 9); // BT.2020 primaries
+    sps.fixed(8, u64::from(grid.primaries));
     sps.fixed(8, u64::from(transfer));
-    sps.fixed(8, 9); // BT.2020 non-constant luminance
+    sps.fixed(8, u64::from(grid.primaries)); // matching NCL matrix
     sps.fixed(1, 1); // chroma_loc_info_present_flag
-    sps.codes(&[1, 1]); // centered 4:2:0 in both fields (table E.6)
+    sps.codes(&[grid.chroma_location; 2]); // both fields (table E.6)
     sps.fixed(5, 1); // timing present
     sps.fixed(32, 1);
     sps.fixed(32, 25);
@@ -286,7 +336,7 @@ fn intra(slice: &mut Bits, grid: Grid, panels: Panels) {
             bins.finish(slice); // pcm_flag = 1
             for (value, count) in color.into_iter().zip([1024, 256, 256]) {
                 for _ in 0..count {
-                    slice.fixed(10, u64::from(value));
+                    slice.fixed(grid.depth, u64::from(value));
                 }
             }
             bins.more(); // end_of_slice_segment_flag = 0

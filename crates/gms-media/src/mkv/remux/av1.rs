@@ -3,13 +3,13 @@
 //! The 4K marker profile. The index reads packet prefixes only. The video
 //! decoder separately validates complete AV1 temporal units before playback.
 
-use super::{Codec, Kind, Reader, Sample, invalid, on_track, open, set_once};
+use super::{Codec, Kind, Reader, Sample, Stream, invalid, on_track, open, set_once};
 use std::{
     io::{self, Read, Seek},
     ops::Range,
 };
 
-/// Index independent 3840×2160 AV1 pictures and mono 48 kHz Opus packets.
+/// Index independent 3840×2160 AV1 pictures and mono or stereo 48 kHz Opus.
 /// Require both tracks to span the declared duration without gaps.
 pub fn av1_opus<R: Read + Seek>(
     source: &mut R,
@@ -31,20 +31,26 @@ pub fn av1_opus<R: Read + Seek>(
     {
         return Err(on_track(video, invalid("expected 25 fps AV1 Main video")));
     }
-    // RFC 7845 §5.1. Version 1, mono, pre-skip 0, input rate 48000,
-    // zero output gain and channel mapping family 0.
+    // RFC 7845 §5.1. Family 0 has exactly one mono or stereo stream.
+    // Require pre-skip and gain zero, and the same output count as Matroska.
+    let Some(crate::Audio {
+        channels: Some(channels @ (1 | 2)),
+        sample_rate: Some(48_000),
+    }) = pair.sound.track.audio
+    else {
+        return Err(on_track(
+            audio,
+            invalid("expected 48 kHz mono or stereo Opus audio"),
+        ));
+    };
+    let mut head = *b"OpusHead\x01\x00\x00\x00\x80\xbb\x00\x00\x00\x00\x00";
+    head[9] = channels as u8;
     if pair.sound.track.kind != Kind::Audio
         || pair.sound.track.codec.as_deref() != Some("A_OPUS")
-        || !pair
-            .sound
-            .track
-            .audio
-            .as_ref()
-            .is_some_and(|a| a.channels == Some(1) && a.sample_rate == Some(48_000))
         || pair.sound.duration_ns != 20_000_000
-        || pair.sound.private != b"OpusHead\x01\x01\x00\x00\x80\xbb\x00\x00\x00\x00\x00"
+        || pair.sound.private != head
     {
-        return Err(on_track(audio, invalid("expected 48 kHz mono Opus audio")));
+        return Err(on_track(audio, invalid("inconsistent Opus track settings")));
     }
     let (picture, sound) = pair.collect()?;
     for stream in [&picture, &sound] {
@@ -110,14 +116,14 @@ pub(super) fn presentation<R: Read + Seek>(
 
 pub(super) fn check_sample<R: Read + Seek>(
     input: &mut Reader<'_, R>,
-    codec: Codec,
+    stream: &Stream,
     size: u32,
     keyframe: bool,
 ) -> io::Result<()> {
     if !keyframe {
         return Err(invalid("expected independent AV1 or Opus packet"));
     }
-    if codec == Codec::Av1 {
+    if stream.codec == Codec::Av1 {
         if !(8..=4 * 1024 * 1024).contains(&size) {
             return Err(invalid("invalid AV1 temporal unit size"));
         }
@@ -134,9 +140,13 @@ pub(super) fn check_sample<R: Read + Seek>(
     } else {
         let mut toc = [0];
         input.read(&mut toc)?;
-        // RFC 6716 §§3.1–3.2. One fullband 20 ms mono frame, code 0.
-        if !(2..=1276).contains(&size) || toc[0] != 0xf8 {
-            return Err(invalid("expected one 20 ms Opus frame"));
+        // RFC 6716 §§3.1–3.2. One fullband 20 ms frame, code 0.
+        // This copy profile requires a constant coded channel count.
+        let channels = stream.track.audio.as_ref().and_then(|a| a.channels);
+        if !(2..=1276).contains(&size)
+            || !matches!((channels, toc[0]), (Some(1), 0xf8) | (Some(2), 0xfc))
+        {
+            return Err(invalid("expected one matching 20 ms Opus frame"));
         }
     }
     Ok(())
@@ -148,13 +158,24 @@ mod fixture;
 
 #[cfg(test)]
 mod tests {
-    use super::{av1_opus, fixture::movie};
+    use super::{
+        av1_opus,
+        fixture::{movie, stereo_movie},
+    };
     use crate::mkv::remux::index;
     use std::io::{self, Cursor};
 
     #[test]
     fn indexes_exact_av1_and_opus_bytes_on_the_shared_timeline() {
-        let bytes = movie();
+        check_index(movie(), &[0xf8, 0xff, 0xfe]);
+    }
+
+    #[test]
+    fn indexes_exact_stereo_opus_packets_on_the_av1_timeline() {
+        check_index(stereo_movie(), &[0xfc, 0xff, 0xfe]);
+    }
+
+    fn check_index(bytes: Vec<u8>, packet: &[u8]) {
         let pictures: [&[u8]; 3] = [
             include_bytes!("../../../../../contracts/media/av1/0.obu"),
             include_bytes!("../../../../../contracts/media/av1/1.obu"),
@@ -165,12 +186,7 @@ mod tests {
         assert_eq!((video.len(), audio.len()), (3, 6));
         for (samples, times, duration, expected) in [
             (&video, &[0, 40, 80][..], 40, &pictures[..]),
-            (
-                &audio,
-                &[0, 20, 40, 60, 80, 100][..],
-                20,
-                &[&[0xf8, 0xff, 0xfe][..]; 6][..],
-            ),
+            (&audio, &[0, 20, 40, 60, 80, 100][..], 20, &[packet; 6][..]),
         ] {
             for ((sample, time), payload) in samples.iter().zip(times).zip(expected) {
                 assert_eq!(
@@ -184,6 +200,32 @@ mod tests {
         assert!(index(&mut reader, 1, 2).is_err());
         for (v, a) in [(1, 3), (2, 1), (3, 2), (1, 1), (1, 9)] {
             assert!(av1_opus(&mut reader, v, a).is_err());
+        }
+    }
+
+    #[test]
+    fn channel_counts_and_every_packet_must_match_the_selected_profile() {
+        for (original, channels, toc, wrong_toc) in
+            [(movie(), 1, 0xf8, 0xfc), (stereo_movie(), 2, 0xfc, 0xf8)]
+        {
+            for (pattern, offset, wrong) in [
+                (b"OpusHead".as_slice(), 9, 3 - channels),
+                (&[0x9f, 0x81, channels], 2, 3 - channels),
+                (&[0x82, 0, 20, 0x80, toc], 4, wrong_toc),
+                (&[0x82, 0, 20, 0x80, toc], 4, toc | 1),
+                (&[0x82, 0, 20, 0x80, toc], 4, toc ^ 8),
+                (&[0x82, 0, 20, 0x80, toc], 2, 19),
+            ] {
+                let mut data = original.clone();
+                let at = data
+                    .windows(pattern.len())
+                    .rposition(|w| w == pattern)
+                    .unwrap();
+                data[at + offset] = wrong;
+                let err = av1_opus(&mut Cursor::new(data), 1, 2).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(err.to_string().contains("track 2"), "{err}");
+            }
         }
     }
 

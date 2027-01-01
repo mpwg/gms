@@ -7,6 +7,29 @@ use super::{ChromaPosition, preflight};
 const UNIT: &[u8] = include_bytes!("../../../../../contracts/media/av1/0.obu");
 
 #[test]
+fn hdr10_requires_ten_bit_limited_pq_and_bt2020_before_decode() {
+    let unit = include_bytes!("../../../../../contracts/media/av1-hdr/0.obu");
+    assert_eq!(
+        preflight(unit).unwrap().chroma_position,
+        ChromaPosition::Colocated
+    );
+    for (offset, mask, change) in [
+        (14, 0x40, "8-bit PQ"),
+        (14, 0x20, "monochrome"),
+        (14, 0x10, "implicit color"),
+        (15, 0x80, "BT.709 primaries"),
+        (16, 0x20, "HLG"),
+        (17, 0x30, "constant luminance"),
+        (17, 0x08, "full range"),
+        (17, 0x02, "reserved chroma position"),
+    ] {
+        let mut changed = *unit;
+        changed[offset] ^= mask;
+        assert!(preflight(&changed).is_err(), "{change}");
+    }
+}
+
+#[test]
 fn framing_requires_one_complete_sequence_and_frame_with_no_extra_units() {
     assert!(preflight(UNIT).is_ok());
     assert!(preflight(&UNIT[2..]).is_ok());
@@ -83,6 +106,46 @@ fn chroma_siting_follows_the_sequence_header() {
 }
 
 #[test]
+fn hdr10_output_must_match_the_header_and_fit_ten_bits() {
+    let mut output = filmcraft_av1::Picture {
+        width: 2,
+        height: 2,
+        pts: 7,
+        bit_depth: 10,
+        subsampling_x: 1,
+        subsampling_y: 1,
+        mono_chrome: false,
+        planes: [vec![97; 4], vec![497], vec![1023]],
+        color_primaries: 9,
+        transfer_characteristics: 16,
+        matrix_coefficients: 9,
+        full_range: false,
+        draft: false,
+    };
+    let convert = |frame| {
+        super::finish(
+            frame,
+            super::Layout {
+                width: 2,
+                height: 2,
+                chroma_position: ChromaPosition::Colocated,
+                signal: super::Signal::Hdr10,
+            },
+            7,
+        )
+    };
+    assert!(convert(output.clone()).is_ok());
+    output.planes[2][0] = 1024;
+    assert!(convert(output.clone()).is_err());
+    output.planes[2][0] = 514;
+    output.transfer_characteristics = 18;
+    assert!(convert(output.clone()).is_err());
+    output.transfer_characteristics = 16;
+    output.bit_depth = 12;
+    assert!(convert(output).is_err());
+}
+
+#[test]
 fn incomplete_or_incompatible_decoder_output_never_becomes_a_picture() {
     let output = filmcraft_av1::Picture {
         width: 2,
@@ -106,6 +169,7 @@ fn incomplete_or_incompatible_decoder_output_never_becomes_a_picture() {
                 width: 2,
                 height: 2,
                 chroma_position: ChromaPosition::Unknown,
+                signal: super::Signal::Bt709,
             },
             7,
         )
