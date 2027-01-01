@@ -11,6 +11,7 @@ mod playback;
 mod policy;
 mod posters;
 mod progress;
+mod quick_connect;
 mod sessions;
 mod startup;
 mod user_data;
@@ -54,6 +55,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .merge(playback::routes())
         .merge(policy::routes())
         .merge(progress::routes())
+        .merge(quick_connect::routes())
         .merge(user_data::routes())
         .layer(map_response(jellyfin_content_type))
         .with_state(pool))

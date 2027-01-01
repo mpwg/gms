@@ -149,6 +149,20 @@ pub async fn authenticate(
         return Err(SessionError::Forbidden);
     }
 
+    let login = issue_login(&mut tx, user_id, account.username, account.role, device).await?;
+    tx.commit().await?;
+    Ok(login)
+}
+
+/// Issue a session in the caller's transaction after it has verified and
+/// locked the active account and its sign-in method.
+pub(crate) async fn issue_login(
+    db: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    username: String,
+    role: Role,
+    device: Device<'_>,
+) -> Result<Login, SessionError> {
     let device_id: Uuid = sqlx::query_scalar(
         "INSERT INTO devices (user_id, external_id, name) VALUES ($1, $2, $3)
          ON CONFLICT (user_id, external_id) DO UPDATE SET name = EXCLUDED.name RETURNING id",
@@ -156,7 +170,7 @@ pub async fn authenticate(
     .bind(user_id)
     .bind(device.id)
     .bind(device.name)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *db)
     .await?;
     // The device upsert holds the row lock until commit. Concurrent logins for
     // this account and device replace each other in that same order.
@@ -166,7 +180,7 @@ pub async fn authenticate(
     )
     .bind(user_id)
     .bind(device_id)
-    .execute(&mut *tx)
+    .execute(&mut *db)
     .await?;
     let token = issue_token()?;
     let id = sqlx::query_scalar(
@@ -176,14 +190,13 @@ pub async fn authenticate(
     .bind(user_id)
     .bind(device_id)
     .bind(token_digest(&token).as_slice())
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *db)
     .await?;
-    tx.commit().await?;
     let session = Session {
         id,
         user_id,
-        username: account.username,
-        role: account.role,
+        username,
+        role,
         device_id,
         external_id: device.id.to_owned(),
         device_name: device.name.to_owned(),

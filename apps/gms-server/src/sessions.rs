@@ -167,8 +167,16 @@ async fn login(
     let login = sessions::authenticate(&pool, &dto.username, dto.pw, device)
         .await
         .map_err(session_status)?;
+    login_response(&pool, &auth, login).await
+}
+
+pub(super) async fn login_response(
+    pool: &PgPool,
+    auth: &authorization::Authorization,
+    login: sessions::Login,
+) -> ApiResult<Json<Value>> {
     let session = login.session;
-    let current = user(&pool, &session).await?;
+    let current = user(pool, &session).await?;
     Ok(Json(json!({
         "User":current,
         "SessionInfo":{

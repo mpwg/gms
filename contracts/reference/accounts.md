@@ -88,3 +88,32 @@ reference returned true for `EnableAllFolders`, `HasPassword` and
 `HasConfiguredPassword` in the same response. The
 [one-time link and QR flow](../../docs/development.md#account-activation)
 is specific to GMS.
+
+## Quick Connect
+
+Use the [Jellyfin flow](https://jellyfin.org/docs/general/server/quick-connect/)
+with a new device and a separate, signed-in test account. On the unmodified
+12.4.0 reference the following requests used JSON with a UTF-8 charset
+unless stated otherwise. Omit codes, secrets and tokens from reports.
+
+| Request | Observation |
+| --- | --- |
+| GET /QuickConnect/Enabled | Anonymous 200 with true. No input required. |
+| POST /QuickConnect/Initiate | With app name, version, device and device ID, 200 returned a pending request, six-digit code, 64-character secret, client fields and UTC time. Missing or partial client headers returned plain text 400. |
+| GET /QuickConnect/Connect | Polling with the secret returned 200. The same code and secret were present before and after confirmation. The flag changed to true and the date advanced. Omitting the secret returned 400. |
+| POST /QuickConnect/Authorize | Anonymous approval returned an empty 401 and the request remained pending. A signed-in viewer supplied the code and received 200 with true. Omitting the code returned 400. |
+| POST /Users/AuthenticateWithQuickConnect | The pending exchange returned plain text 404. The confirmed exchange returned 200 with the account, device session, server ID and token. The new session read its profile and logged out. Missing JSON and a missing Secret field each returned 400 with different validation details. |
+
+GMS binds each grant to the original app and device. An authenticated
+viewer can confirm access only to their own account. The confirming
+session must remain valid at exchange. GMS consumes the grant in the same
+transaction that opens the session. A later poll returns 404. A poll on
+the reference still showed a confirmed request after sign-in.
+
+GMS allows up to 256 outstanding grants. Each expires five minutes after
+creation. Five failed confirmations within one minute temporarily block
+further attempts by that account. The [store tests](../../crates/gms-store/tests/quick_connect.rs)
+exercise concurrent use, expiry, revocation and rollback. The
+[HTTP tests](../../apps/gms-server/tests/quick_connect.rs) cover the
+two-device flow. Initiation and approval in the actual player apps and
+Seerr still require version-specific checks.
