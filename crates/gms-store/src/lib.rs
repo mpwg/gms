@@ -26,6 +26,7 @@ pub mod managed_lookup;
 pub mod metadata;
 pub mod migration;
 pub mod next_up;
+pub mod oidc;
 pub mod overview;
 pub mod playlists;
 pub mod policy;

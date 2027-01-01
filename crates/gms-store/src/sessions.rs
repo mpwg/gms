@@ -4,13 +4,22 @@
 
 use crate::accounts::{AccountError, Role, admin_transaction};
 use gms_auth::{AuthError, issue_token, token_digest, verify_password};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 /// Device information supplied by a client during login.
 pub struct Device<'a> {
     pub id: &'a str,
     pub name: &'a str,
+}
+
+impl Device<'_> {
+    pub(crate) fn validate(&self) -> Result<(), SessionError> {
+        if self.id.trim().is_empty() || self.id.contains('\0') || self.name.contains('\0') {
+            return Err(SessionError::InvalidDevice);
+        }
+        Ok(())
+    }
 }
 
 /// Current account and device information for an active session.
@@ -91,7 +100,8 @@ impl From<AuthError> for SessionError {
 }
 
 #[derive(sqlx::FromRow)]
-struct VerifiedAccount {
+pub(crate) struct VerifiedAccount {
+    pub(crate) user_id: Uuid,
     username: String,
     role: Role,
     enabled: bool,
@@ -149,9 +159,31 @@ async fn password_login(
     device: Device<'_>,
     channel: Channel,
 ) -> Result<Login, SessionError> {
-    if device.id.trim().is_empty() || device.id.contains('\0') || device.name.contains('\0') {
-        return Err(SessionError::InvalidDevice);
+    device.validate()?;
+    let (mut tx, account) = password_transaction(pool, username, password).await?;
+    if channel == Channel::AdminBrowser && account.role != Role::Admin {
+        return Err(SessionError::Forbidden);
     }
+    let login = issue(
+        &mut tx,
+        account.user_id,
+        account.username,
+        account.role,
+        device,
+        channel,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(login)
+}
+
+/// Verify the local password and keep the enabled account and its credential
+/// locked until the caller commits the login or identity link.
+pub(crate) async fn password_transaction(
+    pool: &PgPool,
+    username: &str,
+    password: String,
+) -> Result<(Transaction<'static, Postgres>, VerifiedAccount), SessionError> {
     let username = username.trim();
     let account: Option<(Uuid, String)> = if username.contains('\0') {
         None
@@ -175,7 +207,7 @@ async fn password_login(
 
     let mut tx = pool.begin().await?;
     let account: VerifiedAccount = sqlx::query_as(
-        "SELECT u.username, u.role, u.enabled FROM users u JOIN credentials c ON c.user_id = u.id
+        "SELECT c.user_id, u.username, u.role, u.enabled FROM users u JOIN credentials c ON c.user_id = u.id
          WHERE u.id = $1 AND u.login_key = gms_login_key($2)
            AND c.password_hash = $3 FOR SHARE",
     )
@@ -186,23 +218,11 @@ async fn password_login(
     .await?
     .ok_or(SessionError::Unauthorized)?;
 
-    // Check eligibility under the account lock before changing the device
-    // or replacing any session. Wrong passwords never reveal account status.
-    if !account.enabled || (channel == Channel::AdminBrowser && account.role != Role::Admin) {
+    // Wrong passwords never reveal account status.
+    if !account.enabled {
         return Err(SessionError::Forbidden);
     }
-
-    let login = issue(
-        &mut tx,
-        user_id,
-        account.username,
-        account.role,
-        device,
-        channel,
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(login)
+    Ok((tx, account))
 }
 
 /// Issue an API session in the caller's transaction after it has verified and
