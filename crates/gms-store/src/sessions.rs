@@ -70,7 +70,7 @@ pub struct Login {
 pub enum SessionError {
     #[error("invalid credentials or session")]
     Unauthorized,
-    #[error("administrator access required")]
+    #[error("account is not permitted to perform this action")]
     Forbidden,
     #[error("invalid device information")]
     InvalidDevice,
@@ -88,6 +88,13 @@ impl From<AuthError> for SessionError {
     fn from(_: AuthError) -> Self {
         Self::Unavailable
     }
+}
+
+#[derive(sqlx::FromRow)]
+struct VerifiedAccount {
+    username: String,
+    role: Role,
+    enabled: bool,
 }
 
 /// Replaces the account's session on this device with a new 30-day session.
@@ -109,7 +116,7 @@ pub async fn authenticate(
     } else {
         sqlx::query_as(
             "SELECT u.id, c.password_hash FROM users u JOIN credentials c ON c.user_id = u.id
-             WHERE u.login_key = gms_login_key($1) AND u.enabled",
+             WHERE u.login_key = gms_login_key($1)",
         )
         .bind(username)
         .fetch_optional(pool)
@@ -125,9 +132,9 @@ pub async fn authenticate(
         .ok_or(SessionError::Unauthorized)?;
 
     let mut tx = pool.begin().await?;
-    let (username, role): (String, Role) = sqlx::query_as(
-        "SELECT u.username, u.role FROM users u JOIN credentials c ON c.user_id = u.id
-         WHERE u.id = $1 AND u.login_key = gms_login_key($2) AND u.enabled
+    let account: VerifiedAccount = sqlx::query_as(
+        "SELECT u.username, u.role, u.enabled FROM users u JOIN credentials c ON c.user_id = u.id
+         WHERE u.id = $1 AND u.login_key = gms_login_key($2)
            AND c.password_hash = $3 FOR SHARE",
     )
     .bind(user_id)
@@ -136,6 +143,11 @@ pub async fn authenticate(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(SessionError::Unauthorized)?;
+
+    // Reveal the disabled status only after verifying the current password.
+    if !account.enabled {
+        return Err(SessionError::Forbidden);
+    }
 
     let device_id: Uuid = sqlx::query_scalar(
         "INSERT INTO devices (user_id, external_id, name) VALUES ($1, $2, $3)
@@ -170,8 +182,8 @@ pub async fn authenticate(
     let session = Session {
         id,
         user_id,
-        username,
-        role,
+        username: account.username,
+        role: account.role,
         device_id,
         external_id: device.id.to_owned(),
         device_name: device.name.to_owned(),

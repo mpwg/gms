@@ -340,13 +340,15 @@ async fn login_denies_bad_password_or_disabled_account(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    for (name, pw) in [
-        ("Robin", "incorrect"),
-        ("Lee", "fixture"),
-        ("Other", "fixture"),
+    for (name, pw, expected) in [
+        ("Robin", "incorrect", StatusCode::UNAUTHORIZED),
+        ("Lee", "fixture", StatusCode::FORBIDDEN),
+        ("Lee", "incorrect", StatusCode::UNAUTHORIZED),
+        ("Other", "fixture", StatusCode::UNAUTHORIZED),
     ] {
         let (status, response) = login(&app, name, pw).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(status, expected);
+        assert_eq!(response, "Error processing request.");
         assert!(response.get("AccessToken").is_none());
     }
     assert_eq!(

@@ -108,7 +108,9 @@ pub async fn authenticate(
 ) -> Response {
     match login(pool, headers, body).await {
         Ok(response) => response.into_response(),
-        Err(status @ (StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED)) => (
+        Err(
+            status @ (StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+        ) => (
             status,
             [(CONTENT_TYPE, "text/plain")],
             "Error processing request.",

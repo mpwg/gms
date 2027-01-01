@@ -38,6 +38,9 @@ and settings. Regenerate the clips if the build directory has been cleaned.
 
 ## Recorded observations
 
+The [setup and sign-in matrix](accounts.md) covers the wizard, two roles,
+disabled accounts and logout. It lists remaining differences by operation.
+
 The [reference trace](jellyfin-12.4.json) combines selected JSON fields and
 headers from repeated HTTP observations of the unmodified Linux arm64
 container, API version 12.4.0. IDs were replaced with consistent aliases

@@ -231,6 +231,10 @@ async fn disabled_accounts_cannot_login_use_sessions_or_act_as_admin(pool: PgPoo
         .unwrap();
     assert!(matches!(
         authenticate(&pool, "Renée", PASSWORD.into(), DEVICE).await,
+        Err(SessionError::Forbidden)
+    ));
+    assert!(matches!(
+        authenticate(&pool, "Renée", "invalid".into(), DEVICE).await,
         Err(SessionError::Unauthorized)
     ));
     assert!(matches!(
