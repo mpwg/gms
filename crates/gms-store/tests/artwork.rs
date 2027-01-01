@@ -6,11 +6,12 @@
 use gms_store::{
     accounts,
     artwork::{
-        self, Error, Image,
+        self, Error, Image, Import,
         Kind::{self, Backdrop, Primary},
         Provider::{Fanart, Tmdb, Tvdb},
     },
-    catalog, metadata,
+    catalog::{self, Item, ItemKind},
+    metadata,
     posters::Format,
 };
 use sqlx::PgPool;
@@ -102,6 +103,148 @@ fn check(image: &Image, source: &str, asset: Option<&str>, gray: u8) {
     assert_eq!(image.data.as_deref(), Some(png(gray).as_slice()));
     assert!(image.updated_at.ends_with('Z'));
     assert!(!image.tag.is_nil());
+}
+
+async fn identify(
+    pool: &PgPool,
+    item: Uuid,
+    kind: ItemKind,
+    source: &str,
+    value: &str,
+) -> sqlx::Result<()> {
+    catalog::save_external_id(
+        &mut *pool.acquire().await?,
+        item,
+        catalog::ExternalId {
+            source,
+            instance: "local",
+            kind,
+            value,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn identified_image_refresh_rechecks_the_current_id_and_preserves_the_previous_image(
+    pool: PgPool,
+) -> TestResult {
+    let c = Catalog::new(&pool).await?;
+    let import = async |actor, provider, id, gray| {
+        artwork::ingest_identified(
+            &pool,
+            actor,
+            c.movie,
+            provider,
+            id,
+            Import {
+                kind: Primary,
+                asset: "cover",
+                bytes: &png(gray),
+            },
+        )
+        .await
+    };
+    identify(&pool, c.movie, ItemKind::Movie, "tvdb", "80").await?;
+    assert_eq!(import(c.admin, Fanart, 80, 10).await, Err(Error::Invalid));
+    assert_eq!(import(c.admin, Tmdb, 80, 10).await, Err(Error::Invalid));
+    identify(&pool, c.movie, ItemKind::Movie, "TmDb", "42").await?;
+    assert_eq!(import(c.viewer, Tmdb, 42, 10).await, Err(Error::Forbidden));
+    import(c.admin, Tmdb, 42, 20).await?;
+    check(&c.read(&pool, Primary).await, "tmdb", Some("cover"), 20);
+    import(c.admin, Tvdb, 80, 30).await?;
+    check(&c.read(&pool, Primary).await, "tvdb", Some("cover"), 30);
+    let lookup = metadata::target(&pool, c.admin, c.movie, metadata::Provider::Tmdb).await?;
+    import(c.admin, Fanart, lookup.id, 40).await?;
+    let first = c.read(&pool, Primary).await;
+    check(&first, "fanart", Some("cover"), 40);
+    sqlx::query("UPDATE external_ids SET external_id='43' WHERE item_id=$1 AND source='TmDb'")
+        .bind(c.movie)
+        .execute(&pool)
+        .await?;
+    for (provider, id) in [
+        (Tmdb, lookup.id),
+        (Fanart, lookup.id),
+        (Fanart, 80),
+        (Tvdb, 43),
+    ] {
+        assert_eq!(import(c.admin, provider, id, 50).await, Err(Error::Invalid));
+    }
+    identify(&pool, c.movie, ItemKind::Movie, "tmdb", "44").await?;
+    for id in [43, 44] {
+        assert_eq!(import(c.admin, Fanart, id, 50).await, Err(Error::Invalid));
+    }
+    let after = c.read(&pool, Primary).await;
+    check(&after, "fanart", Some("cover"), 40);
+    assert_eq!(after.tag, first.tag);
+    assert_eq!(after.updated_at, first.updated_at);
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn identified_fanart_for_shows_accepts_only_the_series_tvdb_id(pool: PgPool) -> TestResult {
+    let c = Catalog::new(&pool).await?;
+    let library = sqlx::query_scalar(
+        "INSERT INTO libraries(kind,name) VALUES('shows','Series') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let mut db = pool.acquire().await?;
+    let show = catalog::create_item(&mut db, library, Item::Series, "Wave").await?;
+    let season = catalog::create_item(
+        &mut db,
+        library,
+        Item::Season {
+            series_id: show,
+            number: 1,
+        },
+        "First",
+    )
+    .await?;
+    let episode = catalog::create_item(
+        &mut db,
+        library,
+        Item::Episode {
+            season_id: season,
+            number: 1,
+        },
+        "Pilot",
+    )
+    .await?;
+    drop(db);
+    let import = async |item, id| {
+        artwork::ingest_identified(
+            &pool,
+            c.admin,
+            item,
+            Fanart,
+            id,
+            Import {
+                kind: Backdrop,
+                asset: "sea",
+                bytes: &png(25),
+            },
+        )
+        .await
+    };
+    identify(&pool, show, ItemKind::Series, "tmdb", "50").await?;
+    assert_eq!(import(show, 50).await, Err(Error::Invalid));
+    identify(&pool, show, ItemKind::Series, "tvdb", "51").await?;
+    import(show, 51).await?;
+    for (item, kind, value) in [
+        (season, ItemKind::Season, "52"),
+        (episode, ItemKind::Episode, "53"),
+    ] {
+        identify(&pool, item, kind, "tvdb", value).await?;
+        let target = metadata::target(&pool, c.admin, item, metadata::Provider::Tvdb).await?;
+        assert_eq!(target.kind, kind);
+        assert_eq!(import(item, target.id).await, Err(Error::Invalid));
+        assert_eq!(import(item, 51).await, Err(Error::Invalid));
+    }
+    Ok(())
 }
 
 #[sqlx::test]

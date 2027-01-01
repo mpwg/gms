@@ -671,3 +671,90 @@ async fn only_the_primary_of_an_available_movie_can_be_read(pool: PgPool) {
         catalog.read(method, &path, StatusCode::NOT_FOUND).await;
     }
 }
+
+// Synthetic TMDB v3, TheTVDB v4 and Fanart.tv v3.2 responses. Metadata
+// and image hosts use different requests. No provider keys are needed.
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn provider_lists_fetch_only_the_requested_image_and_preserve_it_on_outage(pool: PgPool) {
+    use gms_server::providers::{Error, Request as Fetch, Unavailable, refresh_image};
+    use gms_store::catalog::{ExternalId, ItemKind};
+    let c = Catalog::new(&pool).await;
+    for (source, value) in [("tmdb", "41"), ("tvdb", "42")] {
+        catalog::save_external_id(
+            &mut pool.acquire().await.unwrap(),
+            c.movie,
+            ExternalId {
+                source,
+                instance: "import",
+                kind: ItemKind::Movie,
+                value,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let response = async |request| {
+        let data=match request {
+            Fetch::Tmdb(path) if path=="/3/movie/41/images" => br#"{"id":41,"posters":[
+                {"file_path":"/english.jpg","iso_639_1":"en"},{"file_path":"/cover.jpg","iso_639_1":"de"}
+            ],"backdrops":[]}"#.to_vec(),
+            Fetch::Fanart(path) if path=="/v3.2/movies/41" => br#"{"tmdb_id":"41","movieposter":[
+                {"id":"3","url":"https://assets.fanart.tv/fanart/movies/41/movieposter/cover.jpg","lang":"00"}
+            ]}"#.to_vec(),
+            Fetch::Tvdb(path) if path=="/v4/artwork/types" => br#"{"status":"success","data":[{"id":63,"recordType":"movie","name":"Background"}]}"#.to_vec(),
+            Fetch::Tvdb(path) if path=="/v4/movies/42/extended" => br#"{"status":"success","data":{"id":42,"artworks":[
+                {"type":63,"id":5,"image":"https://artworks.thetvdb.com/banners/v4/movie/42/backgrounds/sky.jpg","includesText":false}
+            ]}}"#.to_vec(),
+            Fetch::TmdbImage(path) if path=="/t/p/original/cover.jpg" => gray(33),
+            Fetch::TvdbImage(path) if path=="/banners/v4/movie/42/backgrounds/sky.jpg" => gray(44),
+            Fetch::FanartImage(path) if path=="/fanart/movies/41/movieposter/cover.jpg" => gray(55),
+            other => panic!("unexpected fetch {other:?}"),
+        };
+        Ok(data)
+    };
+    artwork::configure(&pool, c.admin, c.library, &[Fanart, Tvdb, Tmdb])
+        .await
+        .unwrap();
+    for (provider, kind, name, pixel) in [
+        (Tmdb, Primary, "Primary", 33),
+        (Tvdb, Backdrop, "Backdrop", 44),
+        (Fanart, Primary, "Primary", 55),
+    ] {
+        refresh_image(
+            &pool,
+            c.admin,
+            c.movie,
+            provider,
+            kind,
+            Some("de"),
+            response,
+        )
+        .await
+        .unwrap();
+        c.image(name, &gray(pixel)).await;
+    }
+    let item = format!("/Items/{}", c.movie);
+    let initial = c.json(&item).await;
+    let missing = refresh_image(&pool, c.admin, c.movie, Tmdb, Backdrop, None, response).await;
+    assert_eq!(missing, Err(Error::Missing));
+    for (provider, kind) in [(Tvdb, Backdrop), (Fanart, Primary)] {
+        let failed = refresh_image(
+            &pool,
+            c.admin,
+            c.movie,
+            provider,
+            kind,
+            None,
+            async |request| match request {
+                Fetch::TvdbImage(_) | Fetch::FanartImage(_) => Err(Unavailable),
+                other => response(other).await,
+            },
+        )
+        .await;
+        assert_eq!(failed, Err(Error::Unavailable));
+    }
+    assert_eq!(c.json(&item).await, initial);
+    c.image("Primary", &gray(55)).await;
+    c.image("Backdrop", &gray(44)).await;
+}

@@ -7,6 +7,8 @@ use uuid::Uuid;
 
 use crate::{
     accounts::{AccountError, admin_transaction},
+    catalog::ItemKind,
+    metadata,
     posters::{self, Format, SaveError},
 };
 
@@ -23,6 +25,13 @@ pub enum Provider {
     Tmdb,
     Tvdb,
     Fanart,
+}
+
+#[derive(Clone, Copy)]
+pub struct Import<'a> {
+    pub kind: Kind,
+    pub asset: &'a str,
+    pub bytes: &'a [u8],
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -51,6 +60,16 @@ impl From<AccountError> for Error {
         match error {
             AccountError::Forbidden => Self::Forbidden,
             _ => Self::Database,
+        }
+    }
+}
+
+impl From<metadata::Error> for Error {
+    fn from(error: metadata::Error) -> Self {
+        match error {
+            metadata::Error::Forbidden => Self::Forbidden,
+            metadata::Error::Invalid => Self::Invalid,
+            metadata::Error::Database => Self::Database,
         }
     }
 }
@@ -128,7 +147,50 @@ pub async fn ingest(
     asset: &str,
     bytes: &[u8],
 ) -> Result<(), Error> {
-    save(pool, actor, item, kind, Some((provider, asset)), bytes).await
+    let tx = edit(pool, actor, item).await?;
+    save(tx, item, kind, Some((provider, asset)), bytes).await
+}
+
+fn identity(provider: Provider, kind: ItemKind) -> Result<metadata::Provider, Error> {
+    match (provider, kind) {
+        (Provider::Tmdb, _) | (Provider::Fanart, ItemKind::Movie) => Ok(metadata::Provider::Tmdb),
+        (Provider::Tvdb, _) | (Provider::Fanart, ItemKind::Series) => Ok(metadata::Provider::Tvdb),
+        (Provider::Fanart, ItemKind::Season | ItemKind::Episode) => Err(Error::Invalid),
+    }
+}
+
+/// Fanart identifies movies by TMDB and series by TVDB.
+pub async fn target(
+    pool: &PgPool,
+    actor: Uuid,
+    item: Uuid,
+    provider: Provider,
+) -> Result<metadata::Target, Error> {
+    let (mut tx, kind) = metadata::edit(pool, actor, item).await?;
+    let id = metadata::provider_id(&mut tx, item, identity(provider, kind)?).await?;
+    tx.commit().await?;
+    Ok(metadata::Target { id, kind })
+}
+
+/// Recheck the provider ID under the item lock before publishing a response.
+pub async fn ingest_identified(
+    pool: &PgPool,
+    actor: Uuid,
+    item: Uuid,
+    provider: Provider,
+    expected_id: i32,
+    image: Import<'_>,
+) -> Result<(), Error> {
+    let (mut tx, kind) = metadata::edit(pool, actor, item).await?;
+    metadata::verify_id(&mut tx, item, identity(provider, kind)?, expected_id).await?;
+    save(
+        tx,
+        item,
+        image.kind,
+        Some((provider, image.asset)),
+        image.bytes,
+    )
+    .await
 }
 
 /// Override the selected image until this kind is unlocked.
@@ -139,18 +201,17 @@ pub async fn select(
     kind: Kind,
     bytes: &[u8],
 ) -> Result<(), Error> {
-    save(pool, actor, item, kind, None, bytes).await
+    let tx = edit(pool, actor, item).await?;
+    save(tx, item, kind, None, bytes).await
 }
 
 async fn save(
-    pool: &PgPool,
-    actor: Uuid,
+    mut tx: Transaction<'_, Postgres>,
     item: Uuid,
     kind: Kind,
     origin: Option<(Provider, &str)>,
     bytes: &[u8],
 ) -> Result<(), Error> {
-    let mut tx = edit(pool, actor, item).await?;
     let (provider, asset) = origin.unzip();
     if asset.is_some_and(|id| !valid_asset(id)) {
         return Err(Error::Invalid);

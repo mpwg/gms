@@ -403,3 +403,127 @@ async fn series_season_and_episode_keep_their_ids_and_numbers_across_languages(p
         }
     }
 }
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn tvdb_translation_uses_the_episode_id_and_never_renumbers_it(pool: PgPool) {
+    use gms_server::providers::{Request, TextSource, refresh_text};
+    use gms_store::catalog::{ExternalId, ItemKind};
+    let library = Library::new(&pool, "shows").await;
+    let german = library.viewer("Jan", None).await;
+    let english = library.viewer("Sam", Some("en")).await;
+    let series = library.item(Item::Series, "Harbor").await;
+    let season = library
+        .item(
+            Item::Season {
+                series_id: series,
+                number: 1,
+            },
+            "Winter",
+        )
+        .await;
+    let episode = library
+        .item(
+            Item::Episode {
+                season_id: season,
+                number: 3,
+            },
+            "Three",
+        )
+        .await;
+    catalog::save_external_id(
+        &mut pool.acquire().await.unwrap(),
+        episode,
+        ExternalId {
+            source: "tvdb",
+            instance: "sonarr:test",
+            kind: ItemKind::Episode,
+            value: "7003",
+        },
+    )
+    .await
+    .unwrap();
+    let mut paths = Vec::new();
+    refresh_text(&pool,library.admin,episode,TextSource::Tvdb{language:"de"},async |request| {
+        let bytes = match &request {
+            Request::Tvdb(path) if path=="/v4/languages" => br#"{"status":"success","data":[{"id":"eng","shortCode":"en"},{"id":"deu","shortCode":"de"}]}"#.as_slice(),
+            Request::Tvdb(path) if path=="/v4/episodes/7003/translations/deu" => br#"{"status":"success","data":{"language":"deu","name":"Flut","episodeNumber":4}}"#,
+            _ => panic!("wrong provider route: {request:?}"),
+        };
+        paths.push(request);
+        Ok(bytes.to_vec())
+    }).await.unwrap();
+    assert_eq!(paths.len(), 2);
+    for (viewer, title) in [(&german, "Flut"), (&english, "Three")] {
+        let page = viewer
+            .get(&format!("/Shows/{series}/Episodes?SeasonId={season}"))
+            .await;
+        assert_eq!(page["TotalRecordCount"], 1);
+        let row = &page["Items"][0];
+        assert_eq!(row["Id"], episode.simple().to_string());
+        assert_eq!(row["Name"], title);
+        assert_eq!(row["IndexNumber"], 3);
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn tmdb_refresh_verifies_the_provider_id_after_the_network_read(pool: PgPool) {
+    use gms_server::providers::{Request, TextSource, Unavailable, refresh_text};
+    use gms_store::catalog::{ExternalId, ItemKind};
+    let library = Library::new(&pool, "movies").await;
+    let viewer = library.viewer("Leslie", None).await;
+    let movie = library.item(Item::Movie, "Original").await;
+    let actor = library.admin;
+    assert!(
+        refresh_text(&pool, actor, movie, TextSource::Tmdb, async |_| panic!(
+            "no mapping"
+        ))
+        .await
+        .is_err()
+    );
+    let id = catalog::save_external_id(
+        &mut pool.acquire().await.unwrap(),
+        movie,
+        ExternalId {
+            source: "tmdb",
+            instance: "test",
+            kind: ItemKind::Movie,
+            value: "8123",
+        },
+    )
+    .await
+    .unwrap();
+    let good = br#"{"id":8123,"translations":[{"iso_639_1":"de","iso_3166_1":"DE","data":{"title":"Welle"}}]}"#;
+    assert!(
+        refresh_text(
+            &pool,
+            viewer.login.session.user_id,
+            movie,
+            TextSource::Tmdb,
+            async |_| panic!("viewer")
+        )
+        .await
+        .is_err()
+    );
+    refresh_text(&pool, actor, movie, TextSource::Tmdb, async |request| {
+        assert_eq!(request, Request::Tmdb("/3/movie/8123/translations".into()));
+        Ok(good.to_vec())
+    })
+    .await
+    .unwrap();
+    assert_eq!(viewer.detail(movie).await["Name"], "Welle");
+    assert!(
+        refresh_text(&pool, actor, movie, TextSource::Tmdb, async |_| Err(
+            Unavailable
+        ))
+        .await
+        .is_err()
+    );
+    let stale = refresh_text(&pool,actor,movie,TextSource::Tmdb,async |_| {
+        sqlx::query("UPDATE external_ids SET external_id='8124' WHERE id=$1").bind(id).execute(&pool).await.unwrap();
+        Ok(br#"{"id":8123,"translations":[{"iso_639_1":"de","iso_3166_1":"DE","data":{"title":"Mirage"}}]}"#.to_vec())
+    }).await;
+    assert!(stale.is_err());
+    assert_eq!(viewer.detail(movie).await["Name"], "Welle");
+}

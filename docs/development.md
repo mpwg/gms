@@ -308,7 +308,14 @@ These settings endpoints are specific to GMS.
 For Jellyfin clients, item details include the available text. List
 requests can select `Fields=Overview,OriginalTitle,Taglines`.
 The [catalog tests](../apps/gms-server/tests/metadata.rs) use synthetic
-provider inputs. Automatic provider downloads are still in development.
+provider inputs. The [refresh API](../apps/gms-server/src/providers.rs)
+accepts a Rust transport for TMDB v3 movie and series translations, and
+TheTVDB v4 movie, series and episode translations. It reads a unique
+provider ID, releases the database lock for the request, then checks
+the current administrator and ID again on import. TheTVDB language codes
+come from `/languages`. TMDB translations keep regional variants. Only
+fields that agree across regions supply a language-wide fallback.
+Automatic provider downloads are still in development.
 
 ## Artwork
 
@@ -322,7 +329,11 @@ JPEG images up to 8 MiB and 8192 pixels per axis. It checks headers and
 framing without decoding pixels or verifying checksums. Trusted importers
 call `artwork::ingest` with the item, type, provider, asset ID and bytes.
 An invalid replacement leaves the stored image intact. Automatic image
-downloads are still in development.
+downloads are still in development. The [provider tests](../apps/gms-server/tests/posters.rs)
+supply synthetic movie responses through the same Rust transport interface
+used for translations. The image refresh selects one original for a
+specific type. It prefers the requested language, then a neutral image,
+then provider order. A failed request never clears an existing selection.
 
 GMS stores each provider's latest image and the manual selection in
 separate PostgreSQL rows. Changing a backdrop leaves the poster tag

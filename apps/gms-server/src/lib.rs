@@ -18,9 +18,13 @@ mod playback;
 mod policy;
 mod posters;
 mod progress;
+mod provider_art;
+mod provider_text;
+pub mod providers;
 mod quick_connect;
 mod sessions;
 mod startup;
+mod tvdb_art;
 mod user_data;
 mod validation;
 
