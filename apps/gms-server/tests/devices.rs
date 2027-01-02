@@ -14,6 +14,8 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "devices/commands.rs"]
+mod commands;
 #[path = "devices/sessions.rs"]
 mod sessions;
 

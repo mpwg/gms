@@ -2,10 +2,10 @@
 
 //! Session visibility and client reports are scoped to active API logins.
 
-use super::{capabilities, current, initial_capabilities, session_status};
+use super::{capabilities, control, current, initial_capabilities, session_status, socket};
 use crate::{admin, validation};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, RawQuery, State},
     http::HeaderMap,
     middleware::map_response,
@@ -23,10 +23,13 @@ pub(crate) fn routes() -> Router<PgPool> {
         .route("/Sessions/Capabilities", post(capabilities::query))
         .route("/Sessions/Capabilities/Full", post(capabilities::full))
         .route_layer(DefaultBodyLimit::max(64 * 1024))
+        .merge(control::routes())
+        .route("/socket", get(socket::upgrade))
+        .layer(Extension(socket::Connections::default()))
         .route_layer(map_response(admin::no_store))
 }
 
-fn describe(row: Active) -> Value {
+fn describe(row: Active, control: bool) -> Value {
     let capabilities = row.capabilities.unwrap_or_else(initial_capabilities);
     let mut info = json!({
         "Id": row.id.as_simple(),
@@ -47,8 +50,8 @@ fn describe(row: Active) -> Value {
         "NowPlayingQueue": [],
         "PlayableMediaTypes": capabilities["PlayableMediaTypes"],
         "SupportedCommands": capabilities["SupportedCommands"],
-        "SupportsMediaControl": false,
-        "SupportsRemoteControl": false,
+        "SupportsMediaControl": control,
+        "SupportsRemoteControl": control,
     });
     info["Capabilities"] = capabilities;
     info
@@ -56,6 +59,7 @@ fn describe(row: Active) -> Value {
 
 async fn list(
     State(pool): State<PgPool>,
+    Extension(sockets): Extension<socket::Connections>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> HttpResult<Json<Vec<Value>>> {
@@ -63,7 +67,7 @@ async fn list(
     let mut errors = Map::new();
     let mut device = None;
     let mut seconds = 0;
-    let mut controllable = false;
+    let mut controller = None;
     for (key, value) in url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes())
     {
         if value.trim().is_empty() {
@@ -84,8 +88,8 @@ async fn list(
                 );
             }
         } else if key.eq_ignore_ascii_case("controllableByUserId") {
-            if Uuid::parse_str(value.trim()).is_ok() {
-                controllable = true;
+            if let Ok(user) = Uuid::parse_str(value.trim()) {
+                controller = Some(user);
             } else {
                 errors.insert(
                     "controllableByUserId".into(),
@@ -97,12 +101,22 @@ async fn list(
     if !errors.is_empty() {
         return Err(validation::invalid(errors.into()).into());
     }
-    // A media-control declaration alone does not establish a command channel.
-    if controllable {
+    if controller.is_some_and(|user| user != actor.user_id) {
         return Ok(Json(Vec::new()));
     }
     let rows = active_sessions::list(&pool, &actor, device.as_deref(), seconds)
         .await
         .map_err(session_status)?;
-    Ok(Json(rows.into_iter().map(describe).collect()))
+    let mut result = Vec::new();
+    for row in rows {
+        let control = row
+            .capabilities
+            .as_ref()
+            .is_some_and(|caps| caps["SupportsMediaControl"] == true)
+            && sockets.contains(row.id);
+        if controller.is_none() || control {
+            result.push(describe(row, control));
+        }
+    }
+    Ok(Json(result))
 }

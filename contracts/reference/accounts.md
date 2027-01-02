@@ -281,6 +281,48 @@ See the [HTTP cases](../../apps/gms-server/tests/devices/sessions.rs),
 [profile cases](../../crates/gms-store/src/client_profile.rs) and
 [database cases](../../crates/gms-store/tests/active_sessions.rs).
 
+## Remote commands
+
+On both servers, connect two synthetic clients to `/socket` with separate
+MediaBrowser credentials for the same regular account. Each upgrade
+returned 101. Each connection received `ForceKeepAlive` with data 60,
+then `KeepAlive` without data after the client's JSON heartbeat. Each
+message had a distinct 32-character hexadecimal ID on that socket.
+
+A reported `SupportsMediaControl=true`. While connected, both control
+flags became true. A was the sole result for the user's
+`controllableByUserId` query. B remained connected with both flags false.
+Using A's session ID, send the following POST requests from B unless
+otherwise indicated. Each returned 204. A received the six events in
+order. B received no copy.
+
+| Suffix under /Sessions/{sessionId} | Event and selected data |
+| --- | --- |
+| Playing/Pause | Playstate, Pause, authenticated controller |
+| Command/Select | GeneralCommand, Select, empty arguments |
+| Playing/Seek from the administrator | Playstate, Seek, 123400000 ticks, administrator ID |
+| Message | GeneralCommand, DisplayMessage, header and text, string timeout 2000, zero controller ID |
+| Command | GeneralCommand, SetVolume, string volume 40 |
+| System/GoHome | GeneralCommand, GoHome, empty arguments |
+
+A third, unrelated user received plain text 403 on Playing/Stop. Neither
+socket received Stop. For 13 requests in this sequence and 28 separate
+command checks, status and content type or absence matched. The latter
+include anonymous 401s, unknown session IDs, missing JSON, invalid names
+and malformed seek positions. Message comparisons normalized generated
+IDs and checked the controller's identity.
+
+GMS accepts one active command channel per login with up to 16 queued
+events. It rechecks session access before delivery. A disconnect removes
+the channel. GMS still lists the valid login, while the reference removed
+both closed connections from this session list. GMS rejects mismatched
+controller IDs and limits command bodies to 16 KiB. Starting a new item,
+viewing and additional session users are separate operations.
+
+See the [socket tests](../../apps/gms-server/tests/session_socket.rs),
+[command errors](../../apps/gms-server/tests/devices/commands.rs) and
+[database checks](../../crates/gms-store/tests/session_control.rs).
+
 ## Quick Connect
 
 Use the [Jellyfin flow](https://jellyfin.org/docs/general/server/quick-connect/)

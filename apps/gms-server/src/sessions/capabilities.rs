@@ -92,7 +92,7 @@ struct Capabilities {
     device_profile: Option<DeviceProfile>,
 }
 
-fn canonical<'a>(input: &str, allowed: &'a [&str]) -> Option<&'a str> {
+pub(super) fn canonical<'a>(input: &str, allowed: &'a [&str]) -> Option<&'a str> {
     allowed
         .iter()
         .copied()

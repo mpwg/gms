@@ -70,8 +70,21 @@ to `/Sessions/Capabilities/Full`. Omit `id` to replace the current login's
 report. An explicit session ID must identify a live login on the same
 account. GMS stores up to 64 KiB of normalized JSON per session. A
 reported profile grants no permissions and cannot enable a server codec.
-Remote commands are still in development. See the
-[two-device comparison](../contracts/reference/accounts.md#session-capabilities).
+See the [two-device comparison](../contracts/reference/accounts.md#session-capabilities).
+
+To receive commands, open `/socket` with the client's MediaBrowser
+authorization header. Forward the WebSocket upgrade through the proxy.
+Send `{"MessageType":"KeepAlive"}` every 60 seconds. The server closes
+an idle connection after 90 seconds. A new connection on the same API
+login replaces its predecessor. Run one GMS server for this feature.
+The socket registry belongs to that process.
+
+Use the target's session ID for playback controls, general commands,
+messages and system commands. Users can address their own sessions.
+Administrators can also address other users. A 204 acknowledges receipt.
+Commands for an offline device are never queued for reconnection.
+The client must report playback changes. See the
+[remote command comparison](../contracts/reference/accounts.md#remote-commands).
 
 ### Account directory
 

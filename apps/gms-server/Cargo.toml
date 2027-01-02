@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
 base64ct = { version = "1.8.3", features = ["alloc"] }
-futures-util = { version = "0.3.34", default-features = false }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 getrandom = "0.4.4"
 gms-auth.workspace = true
 gms-files = { path = "../../crates/gms-files" }
@@ -34,6 +34,7 @@ serde_path_to_error = "0.1.20"
 sha2 = "0.11.3"
 sqlx.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "signal", "time"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
 url = "2.5.9"
 uuid.workspace = true

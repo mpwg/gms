@@ -21,9 +21,12 @@ use uuid::Uuid;
 
 pub(super) mod active;
 mod capabilities;
+mod command_input;
+mod control;
 pub(super) mod directory;
 mod manage;
 pub(super) mod password;
+mod socket;
 
 pub(super) const LOCAL_PROVIDER: &str = "Gms.Local";
 
