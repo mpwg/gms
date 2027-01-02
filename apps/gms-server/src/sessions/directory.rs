@@ -2,7 +2,7 @@
 
 //! Account and local provider discovery for Jellyfin clients.
 
-use super::{LOCAL_PROVIDER, User, current, session_status};
+use super::{LOCAL_PROVIDER, User, current, manage, session_status};
 use crate::{ApiResult, admin, validation};
 use axum::{
     Json, Router,
@@ -10,7 +10,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     middleware::map_response,
     response::Result as HttpResult,
-    routing::get,
+    routing::{get, post},
 };
 use gms_store::{accounts::Role, sessions};
 use serde::Serialize;
@@ -19,8 +19,9 @@ use sqlx::PgPool;
 
 pub(crate) fn routes() -> Router<PgPool> {
     Router::new()
-        .route("/Users", get(list))
-        .route("/Users/{userId}", get(by_id))
+        .route("/Users", get(list).post(manage::update))
+        .route("/Users/{userId}", get(by_id).delete(manage::delete))
+        .route("/Users/Configuration", post(manage::configuration))
         .route("/Users/Public", get(public))
         .route("/Auth/Providers", get(auth_providers))
         .route("/Auth/PasswordResetProviders", get(reset_providers))

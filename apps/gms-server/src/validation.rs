@@ -48,12 +48,24 @@ pub(crate) fn object<T: DeserializeOwned>(
     if bytes.is_empty() || bytes == b"null" {
         return Err(missing(field, true));
     }
-    if bytes.starts_with(b"{")
-        && let Ok(dto) = serde_json::from_slice(bytes)
-    {
-        return Ok(dto);
+    let mut path = String::from("$");
+    if bytes.starts_with(b"{") {
+        let mut decoder = serde_json::Deserializer::from_slice(bytes);
+        match serde_path_to_error::deserialize(&mut decoder) {
+            Ok(dto) if decoder.end().is_ok() => return Ok(dto),
+            Err(error) => {
+                // Include only the field path. The decoder's message can
+                // contain a submitted password or other private value.
+                let key = error.path().to_string();
+                if key != "." && key.len() <= 128 {
+                    path.push('.');
+                    path.push_str(&key);
+                }
+            }
+            Ok(_) => {}
+        }
     }
-    Err(invalid(json!({ "$": ["Expected a valid JSON object."],
+    Err(invalid(json!({ (path): ["Expected a valid JSON object."],
         (field): [format!("The {field} field is required.")] })))
 }
 

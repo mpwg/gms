@@ -7,6 +7,8 @@ use gms_auth::{AuthError, hash_password};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::sessions::Session;
+
 #[derive(Debug, thiserror::Error)]
 pub enum AccountError {
     #[error("setup has already been completed")]
@@ -75,6 +77,14 @@ pub async fn setup_admin(
     insert_account(tx, username, Role::Admin, Some(hash)).await
 }
 
+fn account_write_error(error: sqlx::Error) -> AccountError {
+    match error.as_database_error() {
+        Some(e) if e.is_unique_violation() => AccountError::Duplicate,
+        Some(e) if e.is_check_violation() => AccountError::Invalid,
+        _ => AccountError::Database(error),
+    }
+}
+
 async fn insert_account(
     mut tx: Transaction<'_, Postgres>,
     username: &str,
@@ -88,11 +98,7 @@ async fn insert_account(
     .bind(role)
     .fetch_one(&mut *tx)
     .await
-    .map_err(|error| match error.as_database_error() {
-        Some(e) if e.is_unique_violation() => AccountError::Duplicate,
-        Some(e) if e.is_check_violation() => AccountError::Invalid,
-        _ => AccountError::Database(error),
-    })?;
+    .map_err(account_write_error)?;
     if let Some(hash) = hash {
         sqlx::query("INSERT INTO credentials (user_id,password_hash) VALUES ($1,$2)")
             .bind(user)
@@ -155,6 +161,93 @@ pub async fn create_pending_user(
 ) -> Result<Uuid, AccountError> {
     let tx = admin_transaction(pool, actor).await?;
     insert_account(tx, account_name(username)?, Role::User, None).await
+}
+
+async fn self_or_admin_transaction(
+    pool: &PgPool,
+    actor: &Session,
+    user: Uuid,
+) -> Result<Transaction<'static, Postgres>, AccountError> {
+    let mut tx = pool.begin().await?;
+    // Two administrators acting on each other must lock both accounts in
+    // the same order, before either takes a lock on a session.
+    let accounts: Vec<(Uuid, Role, bool)> = sqlx::query_as(
+        "SELECT id,role,enabled FROM users WHERE id IN ($1,$2) ORDER BY id FOR UPDATE",
+    )
+    .bind(actor.user_id)
+    .bind(user)
+    .fetch_all(&mut *tx)
+    .await?;
+    if !accounts.iter().any(|&(id, role, enabled)| {
+        id == actor.user_id && enabled && (id == user || role == Role::Admin)
+    }) {
+        return Err(AccountError::Forbidden);
+    }
+    sqlx::query(
+        "SELECT id FROM sessions WHERE id=$1 AND user_id=$2 AND device_id=$3
+         AND NOT admin_browser AND revoked_at IS NULL AND expires_at>clock_timestamp() FOR SHARE",
+    )
+    .bind(actor.id)
+    .bind(actor.user_id)
+    .bind(actor.device_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(AccountError::Forbidden)?;
+    if !accounts.iter().any(|(id, _, _)| *id == user) {
+        return Err(AccountError::NotFound);
+    }
+    Ok(tx)
+}
+
+/// Update the caller's name and replace their configuration atomically.
+/// Administrators may also update other accounts. Omitted parts stay unchanged.
+///
+/// # Errors
+/// Requires a live API session and an existing, authorized target.
+/// Rejects empty updates, invalid settings and invalid or duplicate names.
+pub async fn update_user(
+    pool: &PgPool,
+    actor: &Session,
+    user: Uuid,
+    username: Option<&str>,
+    configuration: Option<&crate::user_configuration::Configuration>,
+) -> Result<(), AccountError> {
+    let mut tx = self_or_admin_transaction(pool, actor, user).await?;
+    if username.is_none() && configuration.is_none() {
+        return Err(AccountError::Invalid);
+    }
+    if let Some(username) = username {
+        sqlx::query("UPDATE users SET username=$2 WHERE id=$1")
+            .bind(user)
+            .bind(account_name(username)?)
+            .execute(&mut *tx)
+            .await
+            .map_err(account_write_error)?;
+    }
+    if let Some(configuration) = configuration {
+        configuration.replace(&mut tx, user).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Delete another account and its dependent data. The locked, enabled
+/// administrator performing the deletion must remain on the server.
+///
+/// # Errors
+/// Requires a live administrator API session. Rejects self-deletion and
+/// unknown accounts.
+pub async fn delete_user(pool: &PgPool, actor: &Session, user: Uuid) -> Result<(), AccountError> {
+    if actor.user_id == user {
+        return Err(AccountError::Forbidden);
+    }
+    let mut tx = self_or_admin_transaction(pool, actor, user).await?;
+    sqlx::query("DELETE FROM users WHERE id=$1")
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn can_read(pool: &PgPool, user: Uuid, library: Uuid) -> Result<bool, AccountError> {

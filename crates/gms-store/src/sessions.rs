@@ -41,6 +41,8 @@ pub struct Profile {
     pub username: String,
     pub role: Role,
     pub enabled: bool,
+    #[sqlx(json)]
+    pub configuration: crate::user_configuration::Configuration,
     pub libraries: Vec<Uuid>,
     pub enable_content_downloading: bool,
     pub enable_video_playback_transcoding: bool,
@@ -71,6 +73,7 @@ pub async fn directory(
 ) -> Result<Vec<Profile>, SessionError> {
     let rows = sqlx::query(
         r#"SELECT server.id AS server_id, u.id AS user_id, u.username, u.role, u.enabled,
+                  COALESCE(config.settings, '{}'::jsonb) AS configuration,
                   u.enable_content_downloading, u.enable_video_playback_transcoding,
                   ARRAY(SELECT library_id FROM library_grants WHERE user_id=u.id ORDER BY library_id) AS libraries,
                   EXISTS(SELECT FROM credentials WHERE user_id=u.id) AS has_password,
@@ -83,6 +86,7 @@ pub async fn directory(
            LEFT JOIN users u ON (actor.role='admin' OR u.id=actor.id)
                AND ($3::uuid IS NULL OR u.id=$3)
                AND ($4::boolean IS NULL OR u.enabled<>$4)
+           LEFT JOIN user_configuration config ON config.user_id=u.id
            CROSS JOIN LATERAL (SELECT max(created_at) AS latest FROM sessions WHERE user_id=u.id) logins
            WHERE s.id=$1 AND actor.id=$2 AND actor.enabled AND NOT s.admin_browser
                AND s.revoked_at IS NULL AND s.expires_at>now()

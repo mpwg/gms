@@ -54,6 +54,30 @@ revokes its sessions. Omit a setting to preserve it. `EnableAllFolders`
 grants the libraries present at the time of the request. New libraries
 need separate grants. Unknown restrictions return 400.
 
+### Account changes
+
+POST the profile from `GET /Users/Me` to `/Users` with an updated `Name`
+or `Configuration`. For another account, administrators use
+`GET /Users/{userId}` and `POST /Users?userId={userId}`. These operations
+preserve the account ID, password and grants. Profile changes never
+change permissions. The query and profile IDs must agree.
+
+Use `POST /Users/Configuration` to replace only the account preferences.
+Omitted fields resume their defaults. Set up to 256 IDs per view list
+and 256 characters per text field. GMS reports the saved settings to
+clients. Individual playback and catalog features may ignore preferences
+they do not yet support.
+
+To change a password, send `CurrentPw` and `NewPw` to
+`POST /Users/Password` over HTTPS. This ends every other session and
+invalidates any invitation. Administrators may set another user's
+password with `?userId={userId}` and `NewPw`, ending all target sessions.
+For a lost password use [account activation](#account-activation).
+
+**Deleting an account removes its saved data.** Only administrators can
+call `DELETE /Users/{userId}`, and only on another account. Disable the
+account to preserve its history instead.
+
 ## Browser administration
 
 Set `GMS_PUBLIC_ORIGIN=http://127.0.0.1:8096` for local development and

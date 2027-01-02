@@ -65,8 +65,8 @@ The [playback policy comparison](playback.md#video-playback-policy)
 separates account readback from actual media delivery.
 
 The product and authentication provider names identify GMS. The local
-address is advertised for a concrete listen address only. Profile
-preferences are defaults. Full policy fields and device capabilities
+address is advertised for a concrete listen address only. Account
+preferences start with defaults. Full policy fields and device capabilities
 remain incomplete. Expiry and explicit administrator revocation have
 [local tests](../../crates/gms-store/tests/sessions.rs). The GMS store revokes
 sessions directly. The HTTP device management routes are tracked in
@@ -147,6 +147,69 @@ reference returned true for `EnableAllFolders`, `HasPassword` and
 `HasConfiguredPassword` in the same response. The
 [one-time link and QR flow](../../docs/development.md#account-activation)
 is specific to GMS.
+
+## Editing and deleting accounts
+
+The [profile tests](../../apps/gms-server/tests/new_user/profile.rs) cover
+the following cases on GMS. The same operations were exercised on two
+synthetic accounts on Jellyfin 12.4.0 and GMS 0.1.0 in OrbStack.
+
+| Request | Successful operation and follow-up | Denial and bad input |
+| --- | --- | --- |
+| POST /Users | The owner and an administrator could each rename the account with a full UserDto. The 204 left the same ID. GET /Users/Me showed the new name and configuration. | Anonymous 401. A different regular account received a JSON string with 403. A duplicate name produced plain text 400. A name without the required policy provider IDs gave validation errors for both IDs. |
+| POST /Users/Configuration | An owner submitted German audio, French subtitles, disabled autoplay and disabled hiding of played titles. A 204 and profile read confirmed all four fields. Sending just Smart subtitle mode restored the other defaults. The administrator restored the original settings with userId. | Anonymous 401. A different regular account received a JSON string with 403. Unknown mode or null body gave 400. Missing content type gave 415. |
+| DELETE /Users/{userId} | Administrator deletion returned 204. The deleted user's profile request returned 401 and the other account remained usable. | Anonymous 401 and non-administrator 403 were empty. A malformed ID gave 400. Repeating deletion gave JSON 404. |
+
+Both POST routes accept the current account by default. A malformed
+query ID gave 400, an absent account gave 404. GMS rejects multiple
+target IDs and inconsistent profile IDs. Only the policy route changes
+permissions. Self-deletion is disabled. See the [transaction tests](../../crates/gms-store/tests/manage_accounts.rs)
+for rollback and simultaneous deletions.
+
+GMS preserved the changed name, ID, configuration and policy across a
+server restart. The two servers agreed on all returned configuration
+fields in the full and minimal updates except CastReceiverId. Jellyfin
+reported a default receiver ID. GMS has no default Cast receiver.
+Persisting a preference does not verify its effect in every player.
+
+## Password changes and recovery
+
+On both servers, use two devices and change the local password on one
+with `POST /Users/Password`. A 204 kept that session valid. The other
+device got 401 from `GET /Users/Me`. After signing in again, an
+administrator assigned a password with `?userId=...` and `NewPw`.
+Both devices then received 401 and a fresh sign-in succeeded. A wrong
+current password and an attempt on a different account by an ordinary
+user gave distinct 403 JSON strings. Anonymous submission returned 401.
+A malformed ID or a null body gave 400. An absent account gave 404.
+
+The [password tests](../../apps/gms-server/tests/new_user/password.rs)
+also verify unused invitations and non-disclosure of submitted values.
+The [store tests](../../crates/gms-store/tests/change_password.rs) cover
+concurrent changes and failure to revoke a session. GMS requires a new
+nonempty password. Clearing credentials with ResetPassword and legacy
+hashed input are unsupported.
+
+The two recovery routes accept anonymous requests. A null body, missing
+field or blank string gave JSON 400. On the local reference,
+`POST /Users/ForgotPassword` returned 200 with PinCode, an expiry and
+a file location. Submitting the fixture's server-issued PIN to
+`POST /Users/ForgotPassword/Pin` returned 200 with Success true and
+one account in UsersReset. An invalid test PIN gave plain text 404.
+
+GMS returns ContactAdmin for every nonblank name without looking up an
+account. An administrator can issue a one-time invitation or assign a
+password. GMS creates no PIN files. A nonblank PIN gives plain text 404
+and cannot consume an invitation. This provider difference is intentional.
+
+The live comparison covered 65 paired responses including setup of
+the two accounts, library changes, edits, password changes, recovery
+and deletion. All 65 status codes and Content-Type values or omissions
+agreed. This includes the different recovery actions returned with 200.
+The successful PIN submission was specific to the reference. The check
+compared selected profile fields and outcomes, not complete responses.
+GMS subsequently added validation field paths for invalid mode and
+administrator flag values. Diagnostic text can still differ.
 
 ## Quick Connect
 

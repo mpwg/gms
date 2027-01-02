@@ -12,6 +12,7 @@ use gms_store::{
     accounts::{self, AccountError, Role},
     sessions::{self, Device, Session, SessionError},
     startup,
+    user_configuration::Configuration,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,8 +20,25 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 pub(super) mod directory;
+mod manage;
+pub(super) mod password;
 
 pub(super) const LOCAL_PROVIDER: &str = "Gms.Local";
+
+// Account mutation routes default to the caller. Never select one of
+// several conflicting target parameters for an administrative write.
+fn target_user(query: Option<&str>, caller: Uuid) -> HttpResult<Uuid> {
+    let mut target = None;
+    for (key, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        if key.eq_ignore_ascii_case("userId") {
+            if target.is_some() {
+                return Err(validation::invalid(json!({"userId":["Specify one user ID."]})).into());
+            }
+            target = Some(validation::path_id("userId", &value)?);
+        }
+    }
+    Ok(target.unwrap_or(caller))
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -50,7 +68,7 @@ pub struct User {
     last_login_date: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_activity_date: Option<String>,
-    configuration: Value,
+    configuration: Configuration,
     has_password: bool,
     has_configured_password: bool,
     has_configured_easy_password: bool,
@@ -101,6 +119,7 @@ impl From<sessions::Profile> for User {
         );
         dto.last_login_date = profile.last_login;
         dto.last_activity_date = profile.last_activity;
+        dto.configuration = profile.configuration;
         dto.policy.is_disabled = !profile.enabled;
         dto.policy.enable_content_downloading = profile.enable_content_downloading;
         dto.policy.enable_video_playback_transcoding = profile.enable_video_playback_transcoding;
@@ -124,15 +143,7 @@ impl User {
             server_id: server.simple().to_string(),
             last_login_date: None,
             last_activity_date: None,
-            configuration: json!({
-                "PlayDefaultAudioTrack":true,"SubtitleMode":"Default",
-                "SubtitleLanguagePreference":"","DisplayMissingEpisodes":false,
-                "GroupedFolders":[],"DisplayCollectionsView":false,
-                "EnableLocalPassword":false,"OrderedViews":[],
-                "LatestItemsExcludes":[],"MyMediaExcludes":[],
-                "HidePlayedInLatest":true,"RememberAudioSelections":true,
-                "RememberSubtitleSelections":true,"EnableNextEpisodeAutoPlay":true
-            }),
+            configuration: Configuration::default(),
             has_password,
             has_configured_password: has_password,
             has_configured_easy_password: false,

@@ -39,7 +39,8 @@ and settings. Regenerate the clips if the build directory has been cleaned.
 ## Recorded observations
 
 The [setup and sign-in matrix](accounts.md) covers the wizard, two roles,
-disabled accounts and logout. It lists remaining differences by operation.
+profile changes, password recovery, account removal and logout.
+It lists remaining differences by operation.
 The [long movie test](resume.md) uses a separate library for playback
 position checks after a restart.
 The [collections and playlists comparison](lists.md) covers ordering,

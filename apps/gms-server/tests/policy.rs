@@ -534,6 +534,17 @@ async fn policy_requires_auth_a_known_user_and_a_valid_body(pool: PgPool) {
             "status":404, "title":"Not Found"
         })
     );
+    let invalid_flag = request(
+        &f.app,
+        Some(&f.admin),
+        "POST",
+        &path,
+        Some(json!({"IsAdministrator":"bad"})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(invalid_flag["errors"]["$.IsAdministrator"].is_array());
+    assert!(invalid_flag["errors"]["newPolicy"].is_array());
     for body in [
         Some(json!({})),
         Some(json!({"IsAdministrator":"true"})),

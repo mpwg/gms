@@ -43,6 +43,7 @@ pub mod sidecars;
 pub mod slots;
 pub mod sources;
 pub mod startup;
+pub mod user_configuration;
 pub mod user_data;
 pub mod user_images;
 

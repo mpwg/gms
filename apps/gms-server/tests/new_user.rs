@@ -6,6 +6,11 @@
 //! responses, a plain-text duplicate error, and JSON for a missing name.
 //! GMS requires a local password before login and starts with no grants.
 
+#[path = "new_user/password.rs"]
+mod password;
+#[path = "new_user/profile.rs"]
+mod profile;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -50,10 +55,18 @@ async fn request(
         return Value::Null;
     }
     if parts.headers[header::CONTENT_TYPE] == "text/plain" {
+        assert!(
+            matches!(expected, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND)
+                || path == "/Users/AuthenticateByName"
+        );
         return Value::String(String::from_utf8(bytes.to_vec()).unwrap());
     }
     assert_eq!(parts.headers[header::CONTENT_TYPE], JSON_UTF8);
-    serde_json::from_slice(&bytes).unwrap()
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    if path == "/Users" && expected == StatusCode::BAD_REQUEST {
+        assert!(value.is_object());
+    }
+    value
 }
 
 async fn login(app: &Router, name: &str, password: &str, status: StatusCode) -> Value {
