@@ -3,6 +3,10 @@
 //! SyncPlay groups live in one server process. A membership identifies a
 //! login, even when two devices in the same group share an account.
 
+mod control;
+mod input;
+mod queue;
+
 use crate::{
     ApiResult, admin,
     sessions::{self, Connections},
@@ -42,7 +46,7 @@ pub(crate) fn routes() -> Router<PgPool> {
         .route("/SyncPlay/Join", post(join))
         .route("/SyncPlay/Leave", post(leave))
         .route("/SyncPlay/List", get(list))
-        .route("/SyncPlay/{id}", get(details))
+        .route("/SyncPlay/{id}", get(details).post(control::handle))
         .route_layer(DefaultBodyLimit::max(16 * 1024))
         .layer(Extension(Groups::default()))
         .route_layer(map_response(admin::no_store))
@@ -55,11 +59,13 @@ fn now() -> String {
 pub(crate) struct Update {
     pub(crate) kind: &'static str,
     pub(crate) data: Value,
+    items: Vec<Uuid>,
 }
 
 impl Update {
     fn group(id: Uuid, kind: &str, data: Value) -> Self {
         Self {
+            items: Vec::new(),
             kind: "SyncPlayGroupUpdate",
             data: json!({"GroupId":id.as_simple(),"Type":kind,"Data":data}),
         }
@@ -67,6 +73,7 @@ impl Update {
 
     fn stopped(id: Uuid) -> Self {
         Self {
+            items: Vec::new(),
             kind: "SyncPlayCommand",
             data: json!({
                 "GroupId":id.as_simple(), "PlaylistItemId":Uuid::nil().as_simple(), "Command":"Stop",
@@ -76,7 +83,7 @@ impl Update {
     }
 
     pub(crate) async fn visible(&self, pool: &PgPool, actor: &Session) -> bool {
-        sync_play::participants(pool, &[actor.id], &[])
+        sync_play::participants(pool, &[actor.id], &self.items)
             .await
             .is_ok_and(|rows| rows.iter().any(|row| row.user_id == actor.user_id))
     }
@@ -89,6 +96,7 @@ struct Group {
     id: Uuid,
     name: String,
     members: Vec<Uuid>,
+    playback: control::Playback,
 }
 
 type Accounts = HashMap<Uuid, Participant>;
@@ -103,7 +111,7 @@ impl Group {
             .filter(|user| seen.insert(user.user_id))
             .map(|user| &user.username)
             .collect();
-        json!({"GroupId":self.id.as_simple(), "GroupName":self.name, "State":"Idle",
+        json!({"GroupId":self.id.as_simple(), "GroupName":self.name, "State":self.playback.state,
                "Participants":participants,"LastUpdatedAt":now()})
     }
 
@@ -119,7 +127,7 @@ impl Group {
         client
             .sockets
             .sync(&[id], Update::group(self.id, "GroupJoined", info.clone()));
-        client.sockets.sync(&[id], Update::stopped(self.id));
+        self.welcome(client);
         info
     }
 }
@@ -156,23 +164,54 @@ struct Meeting<'a> {
 }
 
 impl Client {
+    async fn current(&self) -> ApiResult<Meeting<'_>> {
+        self.refresh(|_| true).await
+    }
+
     // Serialize membership changes while refreshing the participating
     // logins in one PostgreSQL snapshot. Never wait here for client I/O.
-    async fn current(&self) -> ApiResult<Meeting<'_>> {
+    async fn refresh(&self, selected: impl Fn(&Group) -> bool) -> ApiResult<Meeting<'_>> {
         let mut groups = self.groups.0.lock().await;
-        let mut ids = vec![self.actor.id];
-        for group in groups.iter() {
-            ids.extend_from_slice(&group.members);
+        let queues: Vec<_> = groups
+            .iter()
+            .filter(|g| selected(g))
+            .map(|g| (&g.members, g.playback.items()))
+            .collect();
+        let mut rooms: Vec<_> = queues
+            .iter()
+            .map(|(logins, items)| sync_play::Audience { logins, items })
+            .collect();
+        if !rooms
+            .iter()
+            .any(|room| room.logins.contains(&self.actor.id))
+        {
+            rooms.push(sync_play::Audience {
+                logins: std::slice::from_ref(&self.actor.id),
+                items: &[],
+            });
         }
-        let live: Accounts = sync_play::participants(&self.pool, &ids, &[])
+        let live: Accounts = sync_play::audiences(&self.pool, &rooms)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
             .into_iter()
             .map(|user| (user.id, user))
             .collect();
         groups.retain_mut(|group| {
-            group.members.retain(|id| live.contains_key(id));
-            !group.members.is_empty()
+            if !selected(group) {
+                return true;
+            }
+            let count = group.members.len();
+            group
+                .members
+                .retain(|id| live.get(id).is_some_and(|user| user.queue_allowed));
+            if group.members.is_empty() {
+                return false;
+            }
+            if group.members.len() != count {
+                group.playback.retain(&group.members);
+                group.departed(&self.sockets);
+            }
+            true
         });
         if !live
             .get(&self.actor.id)
@@ -192,6 +231,7 @@ impl Meeting<'_> {
         };
         let group = &mut self.groups[index];
         group.members.retain(|id| *id != login);
+        group.playback.retain(&group.members);
         client.sockets.sync(
             &[login],
             Update::group(group.id, "GroupLeft", json!(group.id)),
@@ -202,6 +242,8 @@ impl Meeting<'_> {
         );
         if group.members.is_empty() {
             self.groups.remove(index);
+        } else {
+            group.departed(&client.sockets);
         }
         true
     }
@@ -247,17 +289,22 @@ async fn create(
         id: Uuid::new_v4(),
         name,
         members: Vec::new(),
+        playback: control::Playback::default(),
     };
     let info = group.add(&client, &meeting.live);
     meeting.groups.push(group);
     Ok(Json(info))
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "PascalCase")]
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
 struct Join {
-    #[serde(alias = "groupId")]
-    group_id: Uuid,
+    #[serde(default = "missing_group_id", alias = "groupId")]
+    group_id: String,
+}
+
+fn missing_group_id() -> String {
+    Uuid::nil().to_string()
 }
 
 async fn join(
@@ -266,6 +313,10 @@ async fn join(
     body: Result<Bytes, BytesRejection>,
 ) -> HttpResult<StatusCode> {
     let Join { group_id } = validation::object(&headers, body, "requestData")?;
+    let group_id = Uuid::parse_str(&group_id).map_err(|_| {
+        validation::invalid(json!({"": ["The supplied value is invalid."],
+            "requestData": ["The requestData field is required."]}))
+    })?;
     let mut meeting = client.current().await?;
     let Some(group) = meeting.groups.iter().find(|g| g.id == group_id) else {
         client.sockets.sync(
@@ -275,6 +326,7 @@ async fn join(
         return Ok(StatusCode::NO_CONTENT);
     };
     if !group.members.contains(&client.actor.id) {
+        group.allow_join(&client).await?;
         if group.members.len() >= MAX_MEMBERS {
             return Err(StatusCode::SERVICE_UNAVAILABLE.into());
         }

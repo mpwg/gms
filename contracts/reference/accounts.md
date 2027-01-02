@@ -456,14 +456,60 @@ List and Leave take no document or path argument.
 
 All five membership routes returned 401 anonymously. With JoinGroups
 the second account could join but could not create a group. With None
-it received 403 on all five. The 61 status and content-type checks
-also include policy updates, account reads and repeat joins. GMS caps
+it received 403 on all five. The 63 status and content-type checks
+also include policy updates, account reads, two denied Pause requests
+and repeat joins. GMS caps
 groups at 128 and members per group at 64. The server discards a
 membership on the next access check if a login or permission expires.
 
 See the [membership tests](../../apps/gms-server/tests/session_socket/groups.rs),
 [policy and error cases](../../apps/gms-server/tests/devices/sync_play.rs)
 and [login and library checks](../../crates/gms-store/tests/sync_play.rs).
+
+### Queue and clock
+
+The same two regular logins used a dedicated socket each. A third
+login stayed outside the group. These 17 operations are POSTs under
+`/SyncPlay`. The accepted commands below returned an empty 204 on
+Jellyfin 12.4.0 and GMS 0.1.0.
+
+| Input | Observed state and events |
+| --- | --- |
+| SetNewQueue with movies A and B at index zero | Both devices received PlayQueue with the same two distinct playlist IDs. The group entered Waiting. |
+| Ready at zero, paused, first from one device and then the other | The first device received Pause. Both received Unpause for the same UTC instant about one second after emission, then StateUpdate with Playing. |
+| Pause from the outside login | Empty 403. No Pause event on either socket. Both group and selection stayed unchanged. |
+| NextItem with the first playlist ID, then Ready from both devices for the second ID | Both received index one for B, saw Waiting on separate reads, then resumed together on B. |
+| Ping with 32 ms, Pause by a member, Seek to 15,000,000 ticks, Unpause | Paused, then Waiting at 1.5 s. Unpause left both waiting for readiness. |
+| SetIgnoreWait on the first device, Buffering and then Ready from the second | The group reported Buffer and stayed Waiting until the second device was ready, then resumed. Stop returned the group to Idle. |
+| Queue another A and insert another B using QueueNext, MovePlaylistItem to index three, RemoveFromPlaylist by ID | The two devices saw the same order. Only the addressed occurrence moved or disappeared. |
+| SetRepeatMode to RepeatAll, SetShuffleMode to Shuffle and back to Sorted, SetPlaylistItem to the first occurrence and PreviousItem | The current occurrence survived shuffling. Sorted restored the original order. Previous wrapped to the last entry. |
+| RepeatOne then NextItem, clear with and without the playing entry | Next selected the same occurrence. Clearing everything emitted RemoveItems followed by Stop. |
+| RepeatNone and PreviousItem before the first or NextItem after the last | Idle without Stop. Selecting a retained occurrence worked. When one member left while waiting for the new selection, the other received UserLeft, Unpause and Playing. |
+
+All 17 returned 401 anonymously. A signed-in nonmember received 403
+before body parsing except on Ping, which accepted an empty JSON object.
+For each of the 14 commands with input, members received 415 without
+a media type and 400 with a null JSON document. Pause, Unpause and
+Stop have no input fields. Error comparisons check status, media type
+and field names where applicable. Validation text can differ.
+
+The control runs matched 185 HTTP status and content-type pairs,
+30 group reads or creation responses on state, name and participants,
+and 132 ordered socket events in five paired runs. Compare queue
+entries by movie and occurrence, and compare the selected occurrence
+and the set of entries during random shuffle. Check UTC timing within
+each run. Generated IDs, absolute dates and random order vary. A
+separate four-second seek on a two-second clip stopped at the clip's
+duration. The Rust tests use two-second fixtures for this boundary.
+
+GMS limits a queue to 256 entries and request bodies to 16 KiB.
+It rechecks grants for the full queue and rejects an edit that would
+expose a title to another participant. The readiness check allows
+half a second of position error. The server schedules a shared start
+one to five seconds ahead using reported latency. These are local
+policies. The runs used API clients. They do not measure display
+alignment, long-term clock drift, packet loss or physical player
+behaviour. GMS does not time out a member that never reports ready.
 
 ## Quick Connect
 

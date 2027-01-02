@@ -113,8 +113,12 @@ For [SyncPlay groups](../contracts/reference/accounts.md#syncplay-groups),
 set the account's `SyncPlayAccess` to `CreateAndJoinGroups` (the default),
 `JoinGroups` or `None` with the user policy API. Each API login belongs
 to at most one group. Groups live in memory on a single server until
-the last participant leaves or the server restarts. GMS rechecks
-membership when handling group requests.
+the last participant leaves or the server restarts. Each member needs
+access to every queued item. GMS checks those grants when processing
+requests and again before sending playback data. Connect each player's
+socket before joining, use the playlist occurrence ID from the latest
+`PlayQueue` event when reporting readiness and wait for the shared
+`Unpause` time. See the [clock and queue examples](../contracts/reference/accounts.md#queue-and-clock).
 
 ### Account directory
 

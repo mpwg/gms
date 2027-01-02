@@ -6,7 +6,7 @@ use gms_store::{
     accounts, catalog,
     policy::SyncPlayAccess,
     sessions::{self, Device, Session},
-    sync_play::participants,
+    sync_play::{duration_ticks, participants},
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -159,5 +159,94 @@ async fn each_login_must_still_see_every_distinct_queued_item(pool: PgPool) -> s
         .execute(&pool)
         .await?;
     assert!(participants(&pool, &logins, &queue).await?.is_empty());
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn seek_limit_requires_a_visible_source_with_positive_runtime(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let (owner, viewer) = setup(&pool).await;
+    let file = Uuid::from_u128(1);
+    let (library, item) = movie(&pool, "Cinema", file).await?;
+    sqlx::query(
+        "UPDATE media_files SET fs_device=1,fs_inode=2,byte_length=3,modified_ns=4,
+                duration_ns=60000000099 WHERE id=$1",
+    )
+    .bind(file)
+    .execute(&pool)
+    .await?;
+
+    assert_eq!(duration_ticks(&pool, viewer.user_id, item).await?, None);
+    accounts::set_grant(&pool, owner.user_id, viewer.user_id, library, true)
+        .await
+        .unwrap();
+    let limit = || duration_ticks(&pool, viewer.user_id, item);
+    assert_eq!(limit().await?, Some(600_000_000));
+
+    sqlx::query("UPDATE media_files SET available=false WHERE id=$1")
+        .bind(file)
+        .execute(&pool)
+        .await?;
+    assert_eq!(limit().await?, None);
+
+    // The chosen cut supplies the limit even when another edition has a known duration.
+    let mut db = pool.acquire().await?;
+    let edition = catalog::edition(&mut db, item, "Other").await?;
+    let other = sqlx::query_scalar(
+        "INSERT INTO media_files(library_id, root_id, relative_path, fs_device, fs_inode,
+                                 byte_length, modified_ns, duration_ns)
+         SELECT library_id, root_id, 'other.mp4', 1, 5, 6, 7, 90000000000
+         FROM media_files WHERE id=$1 RETURNING id",
+    )
+    .bind(file)
+    .fetch_one(&mut *db)
+    .await?;
+    catalog::link_file(&mut db, edition, other).await?;
+    drop(db);
+    assert_eq!(limit().await?, Some(900_000_000));
+
+    for ns in [None, Some(0_i64), Some(99)] {
+        sqlx::query("UPDATE media_files SET available=true,duration_ns=$2 WHERE id=$1")
+            .bind(file)
+            .bind(ns)
+            .execute(&pool)
+            .await?;
+        assert_eq!(limit().await?, None, "duration in ns: {ns:?}");
+    }
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn simultaneous_groups_check_each_device_against_its_own_queue(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    use gms_store::sync_play::{Audience, audiences};
+
+    let (owner, phone) = setup(&pool).await;
+    let tv = login(&pool, "Lee", "tv").await;
+    let (library, shared) = movie(&pool, "Shared", Uuid::from_u128(1)).await?;
+    let (_, private) = movie(&pool, "Private", Uuid::from_u128(2)).await?;
+    accounts::set_grant(&pool, owner.user_id, phone.user_id, library, true)
+        .await
+        .unwrap();
+    let rooms = [
+        Audience {
+            logins: &[phone.id],
+            items: &[shared, shared],
+        },
+        Audience {
+            logins: &[owner.id, tv.id],
+            items: &[shared, private],
+        },
+    ];
+    let rows = audiences(&pool, &rooms).await?;
+    assert_eq!(rows.len(), 3);
+    for login in [phone.id, tv.id, owner.id] {
+        let row = rows.iter().find(|r| r.id == login).unwrap();
+        assert_eq!(row.queue_allowed, login != tv.id);
+    }
     Ok(())
 }

@@ -116,7 +116,7 @@ async fn missing_groups_and_invalid_documents_create_no_membership(pool: PgPool)
     )
     .await;
     assert!(problem["errors"]["GroupName"].is_array());
-    call(
+    let join_error = call(
         &f.app,
         Request::post("/SyncPlay/Join"),
         auth,
@@ -124,6 +124,11 @@ async fn missing_groups_and_invalid_documents_create_no_membership(pool: PgPool)
         StatusCode::BAD_REQUEST,
     )
     .await;
+    assert_eq!(
+        join_error["errors"],
+        json!({"": ["The supplied value is invalid."],
+               "requestData": ["The requestData field is required."]})
+    );
     for body in [json!({}), json!({"GroupId":Uuid::new_v4()})] {
         call(
             &f.app,
@@ -179,4 +184,90 @@ async fn missing_groups_and_invalid_documents_create_no_membership(pool: PgPool)
     )
     .await;
     assert_eq!(visible, json!([]));
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn control_requires_membership_before_parsing_except_for_ping(pool: PgPool) {
+    let f = Fixture::new(&pool).await;
+    let viewer = Some(f.viewer.as_str());
+    let owner = Some(f.admin.as_str());
+    call(
+        &f.app,
+        Request::post("/SyncPlay/New"),
+        owner,
+        Some(json!({"GroupName":"Screen"})),
+        StatusCode::OK,
+    )
+    .await;
+    for action in [
+        "Pause",
+        "Unpause",
+        "Stop",
+        "Buffering",
+        "MovePlaylistItem",
+        "NextItem",
+        "Ping",
+        "PreviousItem",
+        "Queue",
+        "Ready",
+        "RemoveFromPlaylist",
+        "Seek",
+        "SetIgnoreWait",
+        "SetNewQueue",
+        "SetPlaylistItem",
+        "SetRepeatMode",
+        "SetShuffleMode",
+    ] {
+        let path = format!("/SyncPlay/{action}");
+        call(
+            &f.app,
+            Request::post(&path),
+            None,
+            None,
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+        let outside = if action == "Ping" {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        call(
+            &f.app,
+            Request::post(&path),
+            viewer,
+            Some(json!({})),
+            outside,
+        )
+        .await;
+        if !matches!(action, "Pause" | "Unpause" | "Stop") {
+            call(
+                &f.app,
+                Request::post(&path),
+                owner,
+                None,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            )
+            .await;
+            let bad = call(
+                &f.app,
+                Request::post(&path),
+                owner,
+                Some(Value::Null),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+            assert!(bad["errors"]["requestData"].is_array(), "{action}");
+        }
+    }
+    let groups = call(
+        &f.app,
+        Request::get("/SyncPlay/List"),
+        owner,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(groups[0]["State"], "Idle");
 }
