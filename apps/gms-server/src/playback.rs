@@ -2,7 +2,7 @@
 
 //! Jellyfin playback negotiation and delivery of the original stream.
 
-use crate::{ApiResult, authorization, direct, sessions, validation};
+use crate::{ApiResult, authorization, sessions, validation};
 use axum::{
     Json, Router,
     extract::{FromRequestParts, Path, Query, rejection::JsonRejection},
@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 mod admission;
 mod fragments;
+mod original;
 mod profile;
 mod segments;
 mod subtitles;
@@ -35,6 +36,7 @@ pub fn routes() -> Router<PgPool> {
     Router::new()
         .merge(fragments::routes())
         .merge(subtitles::routes())
+        .merge(original::routes())
         .route(
             "/MediaSegments/{itemId}",
             get(segments::get).layer(axum::middleware::map_response(crate::browse::catalog_error)),
@@ -495,67 +497,7 @@ async fn video(
     headers: HeaderMap,
     method: Method,
 ) -> ApiResult<Response> {
-    let Target {
-        access,
-        pool,
-        session,
-        item,
-        route,
-        options,
-        ..
-    } = target;
-    let extension = match route.as_deref().ok_or(StatusCode::NOT_FOUND)? {
-        "stream" => None,
-        "stream.mp4" => Some("mp4"),
-        "stream.mkv" => Some("mkv"),
-        _ => return Err(StatusCode::NOT_FOUND),
-    };
-    let file = sources::available(&pool, session.user_id, item, options.media_source_id)
-        .await
-        .map_err(database)?
-        .into_iter()
-        .next()
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let format = container(&file.relative_path).ok_or(StatusCode::NOT_FOUND)?;
-    // Plezy echoes the full container field from PlaybackInfo for MP4.
-    // The URL extension still names a single format.
-    if extension.is_some_and(|ext| ext != format)
-        || options.container.as_deref().is_some_and(|name| {
-            !(name.eq_ignore_ascii_case(format)
-                || (format == "mp4" && name.eq_ignore_ascii_case(MP4_CONTAINERS)))
-        })
-    {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let limit = ceiling(
-        &pool,
-        session.user_id,
-        access,
-        options.max_streaming_bitrate,
-        None,
-    )
-    .await?;
-    if exceeds_limit(source_rate(&file), limit) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let length = file.byte_length as u64;
-    let request = gms_store::slots::Request {
-        actor: session.user_id,
-        session_id: session.id,
-        item_id: item,
-        file_id: file.id,
-        play_session_id: options.play_session_id,
-    };
-    let handle = tokio::task::spawn_blocking(move || verified_open(&file))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let response = direct::stream(handle, length, format, &method, &headers).await?;
-    if method == Method::GET && response.status().is_success() && length > 0 {
-        admission::serve(pool, request, response).await
-    } else {
-        Ok(response)
-    }
+    original::serve(target, headers, method, original::Route::Stream).await
 }
 
 // Check the same handle that will be served. Never reopen by pathname.

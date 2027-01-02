@@ -344,3 +344,70 @@ async fn a_valid_ping_keeps_a_paused_presentation_available(pool: PgPool) {
     pass_time(91).await;
     play.denied(&movie).await;
 }
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn user_policy_cannot_override_the_server_video_ceiling(pool: PgPool) {
+    use gms_store::server_settings;
+    use std::{io::ErrorKind, os::unix::net::UnixListener};
+
+    let mut movie = Library::new(&pool, "mp4").await;
+    let root = movie.dir.path().canonicalize().unwrap();
+    let socket = root.join("probe.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    movie.app = movie.app.layer(Extension(Hls::new(root, socket)));
+    server_settings::set_video(&pool, movie.admin, false)
+        .await
+        .unwrap();
+    let admin = Library::login(&pool, "Robin", "console").await;
+    let regular = std::mem::replace(&mut movie.login, admin);
+    let path = format!("/Users/{}/Policy", movie.user);
+    let (status, _, bytes) = movie
+        .read(
+            "POST",
+            &path,
+            None,
+            Some(json!({
+                "EnableVideoPlaybackTranscoding":true
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(bytes.is_empty());
+    movie.login = regular;
+    let profile = movie.get_json("/Users/Me").await;
+    assert_eq!(profile["Policy"]["EnableVideoPlaybackTranscoding"], true);
+    assert!(
+        !server_settings::load(&pool, movie.admin)
+            .await
+            .unwrap()
+            .allow_video_transcoding
+    );
+
+    // Mirror the forced HLS request for the generated AVC movie in Jellyfin
+    // 12.4.0. No video copy, Direct Play or Direct Stream can satisfy it.
+    let request = json!({
+        "EnableDirectPlay":false, "EnableDirectStream":false,"EnableTranscoding":true,
+        "AllowVideoStreamCopy":false,"AllowAudioStreamCopy":true,
+        "DeviceProfile":{"Name":"GMS test", "MaxStreamingBitrate":1000000, "DirectPlayProfiles":[],
+            "TranscodingProfiles":[{"Type":"Video","Context":"Streaming","Protocol":"hls",
+                "Container":"mp4","VideoCodec":"h264","AudioCodec":"aac"}]}
+    });
+    let (status, _, reply) = movie.read("POST", &movie.info(), None, Some(request)).await;
+    assert_eq!(status, StatusCode::OK);
+    let info: Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(
+        info,
+        json!({"MediaSources":[],"ErrorCode":"NoCompatibleStream"})
+    );
+    assert_eq!(slots(&pool).await, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM playback_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}

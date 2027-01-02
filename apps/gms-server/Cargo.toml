@@ -17,6 +17,7 @@ gms-files = { path = "../../crates/gms-files" }
 gms-store = { path = "../../crates/gms-store" }
 gms-types.workspace = true
 http-body-util = "0.1.5"
+httpdate = "1.0.4"
 hyper = { version = "1.13.1", features = ["client","http1"] }
 hyper-rustls = { version = "0.27.11", default-features = false, features = ["http1"] }
 hyper-util = { version = "0.1.23", features = ["client-legacy", "http1", "tokio"] }

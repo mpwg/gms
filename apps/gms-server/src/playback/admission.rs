@@ -63,6 +63,7 @@ pub(super) async fn serve(
     pool: PgPool,
     request: Request,
     response: Response,
+    delivery: super::original::Route,
 ) -> ApiResult<Response> {
     if request.play_session_id.is_some_and(|id| id.is_nil()) {
         return Err(StatusCode::BAD_REQUEST);
@@ -73,10 +74,13 @@ pub(super) async fn serve(
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse().ok())
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    let lease = slots::admit(&pool, request)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .ok_or(StatusCode::TOO_MANY_REQUESTS)?;
+    use super::original::Route;
+    let lease = match delivery {
+        Route::Stream => slots::admit(&pool, request).await,
+        Route::Download | Route::File => slots::admit_download(&pool, request).await,
+    }
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .ok_or(StatusCode::TOO_MANY_REQUESTS)?;
     let transfer = Transfer {
         pool,
         lease,

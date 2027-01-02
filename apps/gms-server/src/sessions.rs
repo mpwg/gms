@@ -59,6 +59,8 @@ pub struct User {
 struct Policy {
     is_administrator: bool,
     is_disabled: bool,
+    enable_content_downloading: bool,
+    enable_video_playback_transcoding: bool,
     enable_all_folders: bool,
     enabled_folders: Vec<String>,
     enable_all_devices: bool,
@@ -89,6 +91,8 @@ async fn user(pool: &PgPool, session: &Session) -> ApiResult<User> {
     );
     dto.last_login_date = Some(profile.last_login);
     dto.last_activity_date = Some(profile.last_activity);
+    dto.policy.enable_content_downloading = profile.enable_content_downloading;
+    dto.policy.enable_video_playback_transcoding = profile.enable_video_playback_transcoding;
     Ok(dto)
 }
 
@@ -124,6 +128,8 @@ impl User {
             policy: Policy {
                 is_administrator: admin,
                 is_disabled: false,
+                enable_content_downloading: true,
+                enable_video_playback_transcoding: false,
                 enable_all_folders: admin,
                 enabled_folders: libraries.iter().map(|id| id.simple().to_string()).collect(),
                 enable_all_devices: true,

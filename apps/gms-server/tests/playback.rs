@@ -50,6 +50,8 @@ mod long_episode;
 mod long_movie;
 #[path = "playback/media_urls.rs"]
 mod media_urls;
+#[path = "playback/original.rs"]
+mod original;
 #[path = "playback/segments.rs"]
 mod segments;
 #[path = "playback/slots.rs"]

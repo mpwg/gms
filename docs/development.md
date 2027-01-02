@@ -780,6 +780,26 @@ The [playback tests](../apps/gms-server/tests/playback.rs) show how to scan
 the [generated media](../contracts/reference/README.md), assign editions,
 log in and read the original bytes with a disposable database.
 
+## Original file downloads
+
+`GET /Items/{itemId}/File` returns the original video. Use
+`GET /Items/{itemId}/Download` for an attachment with the original
+basename. Both require a user session in the authorization header.
+Each request checks library access, download permission, bitrate and
+file identity. Downloads count toward the account's streaming limit.
+Repeated ranges for the same file and session share one download slot.
+A simultaneous player has its own slot. Removing download access stops
+the transfer at its next 30-second renewal without stopping the player.
+
+Administrators can post `{"EnableContentDownloading":false}` to
+`/Users/{userId}/Policy` to turn off both routes. The default is true.
+This setting leaves Direct Play available. A client with Direct Play
+access can still save the original stream.
+
+`EnableVideoPlaybackTranscoding` is a separate account flag, initially
+false. It cannot override the server setting or enable an unavailable
+encoder. See [policy and transfer checks](../contracts/reference/playback.md).
+
 ## Media segments and bandwidth probes
 
 Clients can read intro, credits and other timed ranges from

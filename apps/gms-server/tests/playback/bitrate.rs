@@ -51,6 +51,13 @@ async fn one_bit_below_the_file_rate_denies_remote_play_without_consuming_a_slot
     let (status, _, data) = movie.read("GET", &path, Some("bytes=0-9"), None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(data.is_empty());
+    for endpoint in ["Download", "File"] {
+        let url = format!("/Items/{}/{endpoint}", movie.item);
+        let (status, headers, body) = movie.read("GET", &url, Some("bytes=0-9"), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.is_empty());
+        assert!(!headers.contains_key("content-disposition"));
+    }
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM playback_slots WHERE user_id=$1")
         .bind(movie.user)
         .fetch_one(&pool)

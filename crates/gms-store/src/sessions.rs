@@ -41,6 +41,8 @@ pub struct Profile {
     pub username: String,
     pub role: Role,
     pub libraries: Vec<Uuid>,
+    pub enable_content_downloading: bool,
+    pub enable_video_playback_transcoding: bool,
     pub has_password: bool,
     pub last_login: String,
     pub last_activity: String,
@@ -51,6 +53,7 @@ pub struct Profile {
 pub async fn profile(pool: &PgPool, session: &Session) -> Result<Profile, SessionError> {
     sqlx::query_as(
         r#"SELECT server.id AS server_id, u.id AS user_id, u.username, u.role,
+                  u.enable_content_downloading, u.enable_video_playback_transcoding,
                   ARRAY(SELECT library_id FROM library_grants WHERE user_id=u.id ORDER BY library_id) AS libraries,
                   EXISTS(SELECT FROM credentials WHERE user_id=u.id) AS has_password,
                   to_char(logins.latest AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_login,

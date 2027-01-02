@@ -61,6 +61,8 @@ database. The [upgrade tests](../../crates/gms-store/tests/setup_owner.rs)
 preserve the server and account IDs with zero, one or several administrators.
 The [policy tests](../../apps/gms-server/tests/policy.rs) exercise changes
 to roles and grants, rejected self-promotion and disabled sessions.
+The [playback policy comparison](playback.md#video-playback-policy)
+separates account readback from actual media delivery.
 
 The product and authentication provider names identify GMS. The local
 address is advertised for a concrete listen address only. Profile

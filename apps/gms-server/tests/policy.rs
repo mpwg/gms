@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Local policy checks for #3 and #102. Jellyfin OpenAPI 12.4.0
+//! Local policy checks for #3, #92 and #102. Jellyfin OpenAPI 12.4.0
 //! UpdateUserPolicy: https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json.
 //! The reference accepted a restricted folder list with 204.
+//! Downloading starts enabled as observed for a regular reference user.
+//! GMS starts video transcoding disabled and stores the account preference
+//! independently of the server's restrictions.
 
 use axum::{
     Router,
@@ -240,6 +243,67 @@ async fn ordinary_user_cannot_modify_a_second_account_even_after_relogin(pool: P
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
+async fn playback_permissions_persist_independently_for_one_account(pool: PgPool) {
+    let f = Fixture::new(&pool).await;
+    let target = f.a.session.user_id;
+    f.change(
+        &f.admin,
+        target,
+        json!({"EnableContentDownloading":false}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let restricted = f.profile(&f.a).await;
+    assert_eq!(restricted["Policy"]["EnableContentDownloading"], false);
+    assert_eq!(
+        restricted["Policy"]["EnableVideoPlaybackTranscoding"],
+        false
+    );
+
+    f.change(
+        &f.a,
+        target,
+        json!({"EnableContentDownloading":true,"EnableVideoPlaybackTranscoding":true}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(f.profile(&f.a).await["Policy"], restricted["Policy"]);
+    f.change(
+        &f.admin,
+        target,
+        json!({"enableVideoPlaybackTranscoding":true}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    f.change(
+        &f.admin,
+        target,
+        json!({"IsDisabled":false}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let changed = f.profile(&login(&pool, "Alex", "Tablet").await).await;
+    assert_eq!(changed["Policy"]["EnableContentDownloading"], false);
+    assert_eq!(changed["Policy"]["EnableVideoPlaybackTranscoding"], true);
+    f.check_library(&f.a, f.movies).await;
+    let other = f.profile(&f.b).await;
+    assert_eq!(other["Policy"]["EnableContentDownloading"], true);
+    assert_eq!(other["Policy"]["EnableVideoPlaybackTranscoding"], false);
+
+    f.change(
+        &f.admin,
+        target,
+        json!({"enableContentDownloading":true,"EnableVideoPlaybackTranscoding":false}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let restored = f.profile(&f.a).await;
+    assert_eq!(restored["Policy"]["EnableContentDownloading"], true);
+    assert_eq!(restored["Policy"]["EnableVideoPlaybackTranscoding"], false);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
 async fn unknown_library_rolls_back_role_disable_grants_and_session_revocation(pool: PgPool) {
     let f = Fixture::new(&pool).await;
     for all in [false, true] {
@@ -248,12 +312,16 @@ async fn unknown_library_rolls_back_role_disable_grants_and_session_revocation(p
             f.a.session.user_id,
             json!({
                 "IsAdministrator":true, "IsDisabled":true,
+                "EnableContentDownloading":false, "EnableVideoPlaybackTranscoding":true,
                 "EnableAllFolders":all, "EnabledFolders":[f.shows, Uuid::nil()]
             }),
             StatusCode::BAD_REQUEST,
         )
         .await;
         f.check_library(&f.a, f.movies).await;
+        let unchanged = f.profile(&f.a).await;
+        assert_eq!(unchanged["Policy"]["EnableContentDownloading"], true);
+        assert_eq!(unchanged["Policy"]["EnableVideoPlaybackTranscoding"], false);
     }
     f.check_library(&f.b, f.shows).await;
 }
@@ -398,6 +466,8 @@ async fn policy_requires_auth_a_known_user_and_a_valid_body(pool: PgPool) {
         None,
         Some(json!({})),
         Some(json!({"IsAdministrator":"true"})),
+        Some(json!({"EnableContentDownloading":false,"EnableVideoPlaybackTranscoding":"yes"})),
+        Some(json!({"enableContentDownloading":true,"EnableContentDownloading":false})),
         Some(json!({"EnableAllFolders":true,"BlockedMediaFolders":[f.movies]})),
         Some(json!({"EnabledFolders":["not-an-id"]})),
         Some(json!({"IsDisabled":true,"AuthenticationProviderId":"Unknown"})),

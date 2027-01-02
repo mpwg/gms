@@ -172,11 +172,6 @@ async fn upgrade_preserves_prior_radarr_ownership_without_claiming_unmanaged_fil
     scan_root(&pool, admin, root).await.unwrap();
     assert_eq!(resolve(retired).await, Outcome::Managed { items: vec![] });
     assert!(choices(amber).await?.is_empty());
-    assert!(
-        sources::available(&pool, admin, amber, Some(retired))
-            .await?
-            .is_empty()
-    );
     assert_eq!(
         resolve(active).await,
         Outcome::Managed { items: vec![blue] }
@@ -209,5 +204,17 @@ async fn upgrade_preserves_prior_radarr_ownership_without_claiming_unmanaged_fil
         (assigned[0].file_id, assigned[0].edition_id),
         (loose, edition)
     );
+    // Keep ownership assertions on 0026. Today's playback query also
+    // reads the download policy, so exercise it after the full upgrade.
+    MIGRATIONS.run(&pool).await?;
+    assert!(
+        sources::available(&pool, admin, amber, Some(retired))
+            .await?
+            .is_empty()
+    );
+    let remaining = sources::available(&pool, admin, blue, Some(active)).await?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, active);
+    assert!(remaining[0].can_download);
     Ok(())
 }

@@ -34,6 +34,8 @@ async fn policy_writes_recheck_the_current_administrator_in_the_store(
             Update {
                 role: Some(Role::Admin),
                 enabled: Some(false),
+                enable_content_downloading: Some(false),
+                enable_video_playback_transcoding: Some(true),
                 grants: Some(Grants {
                     all_current: true,
                     ids: Vec::new(),
@@ -49,14 +51,15 @@ async fn policy_writes_recheck_the_current_administrator_in_the_store(
             .execute(&pool)
             .await?;
         assert!(matches!(changed().await, Err(AccountError::Forbidden)));
-        let flags: (Role, bool, bool) = sqlx::query_as(
-            "SELECT role, enabled, EXISTS (SELECT FROM library_grants WHERE user_id = $1)
+        let flags: (Role, bool, bool, bool, bool) = sqlx::query_as(
+            "SELECT role, enabled, enable_content_downloading, enable_video_playback_transcoding,
+                    EXISTS (SELECT FROM library_grants WHERE user_id = $1)
              FROM users WHERE id=$1",
         )
         .bind(target)
         .fetch_one(&pool)
         .await?;
-        assert_eq!(flags, (Role::User, true, false));
+        assert_eq!(flags, (Role::User, true, true, false, false));
     }
     sqlx::query("UPDATE users SET role='admin' WHERE id=$1")
         .bind(actor)

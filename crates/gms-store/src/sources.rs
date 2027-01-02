@@ -8,6 +8,8 @@ use uuid::Uuid;
 #[derive(Clone, sqlx::FromRow)]
 pub struct Source {
     pub id: Uuid,
+    /// Account permission read in the same snapshot as the library grant.
+    pub can_download: bool,
     pub name: String,
     pub root: String,
     pub relative_path: String,
@@ -45,7 +47,8 @@ pub async fn available(
 ) -> sqlx::Result<Vec<Source>> {
     sqlx::query_as(
         "SELECT f.id,e.name,r.path AS root,f.relative_path,f.fs_device,f.fs_inode,
-                f.byte_length,f.modified_ns,f.duration_ns
+                f.byte_length,f.modified_ns,f.duration_ns,
+                (SELECT enable_content_downloading FROM users WHERE id=$1) AS can_download
          FROM gms_readable_libraries($1) l
          JOIN editions e ON e.library_id=l.id
          JOIN gms_active_files m ON m.edition_id=e.id

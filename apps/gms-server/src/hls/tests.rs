@@ -51,6 +51,7 @@ async fn overview_observes_ready_generations_without_starting_or_extending_them(
     let file = path.metadata().unwrap();
     let source = Source {
         id: Uuid::new_v4(),
+        can_download: false,
         name: "Original".into(),
         root: root.to_str().unwrap().into(),
         relative_path: "pulses.mkv".into(),

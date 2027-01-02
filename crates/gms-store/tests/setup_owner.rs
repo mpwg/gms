@@ -77,6 +77,17 @@ async fn promotion_and_owner_deletion_do_not_transfer_or_reopen_setup(
     let user = accounts::create_user(&pool, owner, "Alex", "fixture".into())
         .await
         .unwrap();
+    // The setup owner comes from 0011. Promote through the current policy
+    // API only after migrating this existing account to today's schema.
+    assert_eq!(
+        startup::settings(&pool)
+            .await
+            .unwrap()
+            .owner_name
+            .as_deref(),
+        Some("Robin")
+    );
+    MIGRATIONS.run(&pool).await?;
     accounts::set_role(&pool, owner, user, Role::Admin)
         .await
         .unwrap();

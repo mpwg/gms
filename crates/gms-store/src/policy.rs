@@ -11,6 +11,9 @@ use crate::accounts::{AccountError, Role, admin_transaction};
 pub struct Update {
     pub role: Option<Role>,
     pub enabled: Option<bool>,
+    pub enable_content_downloading: Option<bool>,
+    /// Account permission only. Server restrictions and codec availability still apply.
+    pub enable_video_playback_transcoding: Option<bool>,
     /// Omit this to preserve the account's existing grants.
     pub grants: Option<Grants>,
 }
@@ -37,17 +40,26 @@ pub async fn update(
     if actor == target && (changes.role == Some(Role::User) || changes.enabled == Some(false)) {
         return Err(AccountError::Forbidden);
     }
-    if changes.role.is_none() && changes.enabled.is_none() && changes.grants.is_none() {
+    if changes.role.is_none()
+        && changes.enabled.is_none()
+        && changes.enable_content_downloading.is_none()
+        && changes.enable_video_playback_transcoding.is_none()
+        && changes.grants.is_none()
+    {
         return Err(AccountError::Invalid);
     }
 
     let updated = sqlx::query(
-        "UPDATE users SET role = coalesce($2, role), enabled = coalesce($3, enabled)
+        "UPDATE users SET role = coalesce($2, role), enabled = coalesce($3, enabled),
+             enable_content_downloading = coalesce($4, enable_content_downloading),
+             enable_video_playback_transcoding = coalesce($5, enable_video_playback_transcoding)
          WHERE id = $1",
     )
     .bind(target)
     .bind(changes.role)
     .bind(changes.enabled)
+    .bind(changes.enable_content_downloading)
+    .bind(changes.enable_video_playback_transcoding)
     .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {

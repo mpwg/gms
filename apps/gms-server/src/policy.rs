@@ -51,6 +51,10 @@ struct Policy {
     is_administrator: Option<bool>,
     #[serde(alias = "isDisabled")]
     is_disabled: Option<bool>,
+    #[serde(alias = "enableContentDownloading")]
+    enable_content_downloading: Option<bool>,
+    #[serde(alias = "enableVideoPlaybackTranscoding")]
+    enable_video_playback_transcoding: Option<bool>,
     #[serde(alias = "enableAllFolders")]
     enable_all_folders: Option<bool>,
     #[serde(alias = "enabledFolders")]
@@ -88,6 +92,8 @@ impl Policy {
                 .is_administrator
                 .map(|admin| if admin { Role::Admin } else { Role::User }),
             enabled: self.is_disabled.map(|disabled| !disabled),
+            enable_content_downloading: self.enable_content_downloading,
+            enable_video_playback_transcoding: self.enable_video_playback_transcoding,
             grants,
         })
     }

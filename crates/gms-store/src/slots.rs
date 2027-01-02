@@ -108,7 +108,11 @@ async fn prune(db: &mut PgConnection, actor: Uuid) -> sqlx::Result<()> {
         "WITH invalid AS (
            SELECT p.id, p.play_session_id FROM playback_slots p
            WHERE p.user_id=$1 AND p.expires_at IS NOT NULL AND
-             (p.expires_at <= clock_timestamp() OR NOT EXISTS (
+             (p.expires_at <= clock_timestamp()
+              OR (p.downloading AND NOT EXISTS (
+                  SELECT FROM users u WHERE u.id=p.user_id AND u.enable_content_downloading
+              ))
+              OR NOT EXISTS (
                SELECT FROM sessions s JOIN gms_readable_libraries($1) l ON true
                JOIN gms_active_files a ON a.library_id=l.id
                JOIN media_files f ON f.id=a.file_id
@@ -136,6 +140,7 @@ struct Existing {
 }
 
 enum Admission {
+    Download,
     StartReport,
     Get,
     ExistingGet,
@@ -163,7 +168,7 @@ pub(crate) async fn implicit_id(
     let rows: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
         "SELECT id, play_session_id FROM playback_slots
          WHERE user_id=$1 AND session_id=$2 AND item_id=$3 AND edition_id=$4 AND file_id=$5
-           AND expires_at>clock_timestamp() LIMIT 2 FOR UPDATE",
+           AND NOT downloading AND expires_at>clock_timestamp() LIMIT 2 FOR UPDATE",
     )
     .bind(request.actor)
     .bind(request.session_id)
@@ -184,7 +189,7 @@ pub(crate) async fn adopt(db: &mut PgConnection, id: Uuid) -> sqlx::Result<bool>
     let change = sqlx::query(
         "UPDATE playback_slots SET play_session_id=id,
              expires_at=clock_timestamp()+interval '90 seconds'
-         WHERE id=$1 AND play_session_id IS NULL AND expires_at>clock_timestamp()",
+         WHERE id=$1 AND NOT downloading AND play_session_id IS NULL AND expires_at>clock_timestamp()",
     )
     .bind(id)
     .execute(db)
@@ -201,12 +206,13 @@ async fn claim(
 ) -> sqlx::Result<Option<Lease>> {
     prune(db, request.actor).await?;
     let may_start = !matches!(admission, Admission::ExistingGet);
+    let downloading = matches!(admission, Admission::Download);
     // Prefer the exact ID even if terminal or bound to a different file.
     // Only an anonymous, unambiguous GET can be adopted by a new start.
     let existing: Vec<Existing> = sqlx::query_as(
         "SELECT id, play_session_id, (session_id=$3 AND edition_id=$4 AND file_id=$5
              AND expires_at IS NOT NULL) AS matches
-         FROM playback_slots WHERE user_id=$1 AND (
+         FROM playback_slots WHERE user_id=$1 AND downloading=$6 AND (
            play_session_id=$2 OR ((play_session_id IS NULL OR $2 IS NULL)
               AND session_id=$3 AND edition_id=$4 AND file_id=$5 AND expires_at IS NOT NULL))
          ORDER BY (play_session_id IS NOT DISTINCT FROM $2) DESC LIMIT 2",
@@ -216,6 +222,7 @@ async fn claim(
     .bind(request.session_id)
     .bind(edition)
     .bind(request.file_id)
+    .bind(downloading)
     .fetch_all(&mut *db)
     .await?;
     let result: Option<(Uuid, Uuid)> = if let Some(slot) = existing.first() {
@@ -240,8 +247,8 @@ async fn claim(
         .await?
     } else if may_start {
         sqlx::query_as(
-            "INSERT INTO playback_slots(user_id,session_id,item_id,edition_id,file_id,play_session_id)
-             SELECT id,$2,$3,$4,$5,$6 FROM users WHERE id=$1 AND enabled AND
+            "INSERT INTO playback_slots(user_id,session_id,item_id,edition_id,file_id,play_session_id,downloading)
+             SELECT id,$2,$3,$4,$5,$6,$7 FROM users WHERE id=$1 AND enabled AND
                (max_streams IS NULL OR max_streams >
                  (SELECT count(*) FROM playback_slots WHERE user_id=$1 AND expires_at IS NOT NULL))
              RETURNING id,generation",
@@ -252,6 +259,7 @@ async fn claim(
         .bind(edition)
         .bind(request.file_id)
         .bind(request.play_session_id)
+        .bind(downloading)
         .fetch_optional(db)
         .await?
     } else {
@@ -268,6 +276,33 @@ async fn claim(
 pub async fn admit(pool: &PgPool, request: Request) -> sqlx::Result<Option<Lease>> {
     let mut tx = pool.begin().await?;
     let lease = admit_in(&mut tx, request).await?;
+    if lease.is_some() {
+        tx.commit().await?;
+    }
+    Ok(lease)
+}
+
+/// A download is a separate transfer, even on the same device and file.
+/// Hold the permission row until the current library and file are checked.
+pub async fn admit_download(pool: &PgPool, request: Request) -> sqlx::Result<Option<Lease>> {
+    if request.play_session_id.is_some() {
+        return Ok(None);
+    }
+    let mut tx = pool.begin().await?;
+    lock(&mut tx, request.actor).await?;
+    let permitted = sqlx::query(
+        "SELECT FROM users WHERE id=$1 AND enabled AND enable_content_downloading FOR SHARE",
+    )
+    .bind(request.actor)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if permitted.is_none() {
+        return Ok(None);
+    }
+    let Some(cut) = authorize(&mut tx, request, false).await? else {
+        return Ok(None);
+    };
+    let lease = claim(&mut tx, request, cut.id, Admission::Download).await?;
     if lease.is_some() {
         tx.commit().await?;
     }
