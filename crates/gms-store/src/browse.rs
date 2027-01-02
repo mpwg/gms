@@ -110,6 +110,28 @@ pub async fn libraries(pool: &PgPool, actor: Uuid) -> sqlx::Result<Vec<Library>>
         .await
 }
 
+/// Apply personal menu settings to the current grants, keeping unranked
+/// libraries in name order. Including a hidden view never confers access.
+pub async fn views(pool: &PgPool, actor: Uuid, include_hidden: bool) -> sqlx::Result<Vec<Library>> {
+    sqlx::query_as(
+        r#"WITH preferences AS (
+               SELECT settings FROM user_configuration WHERE user_id=$1
+           )
+           SELECT id,name,kind FROM gms_readable_libraries($1)
+           WHERE $2 OR NOT EXISTS (
+               SELECT FROM preferences
+               WHERE settings->'MyMediaExcludes' ? replace(id::text,'-','')
+           )
+           ORDER BY array_position(ARRAY(
+               SELECT jsonb_array_elements_text(settings->'OrderedViews')::uuid FROM preferences
+           ),id), name, id"#,
+    )
+    .bind(actor)
+    .bind(include_hidden)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn detail(pool: &PgPool, actor: Uuid, item_id: Uuid) -> sqlx::Result<Option<Entry>> {
     let filter = Filter {
         ids: &[item_id],

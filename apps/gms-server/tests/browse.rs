@@ -39,6 +39,8 @@ mod playlists;
 mod selection;
 #[path = "browse/suggestions.rs"]
 mod suggestions;
+#[path = "browse/views.rs"]
+mod views;
 
 async fn send(app: &Router, path: &str, token: Option<&str>) -> Response {
     let mut request = Request::get(path);
@@ -289,9 +291,10 @@ async fn plezy_views_match_the_readers_granted_user_views(pool: PgPool) {
     let page = c
         .read(&format!("{path}?UserId={}&startIndex=1&limit=1", c.reader))
         .await;
-    assert_eq!(page["StartIndex"], 1);
-    assert_eq!(page["Items"].as_array().unwrap().len(), 1);
-    assert_eq!(page["Items"][0]["Id"], shows.simple().to_string());
+    // Both Jellyfin 12.4.0 views routes ignore pagination parameters.
+    assert_eq!(page["StartIndex"], 0);
+    assert_eq!(page["Items"].as_array().unwrap().len(), 2);
+    assert_eq!(page["Items"][1]["Id"], shows.simple().to_string());
 }
 
 #[sqlx::test(migrations = false)]

@@ -15,7 +15,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     Json, Router,
-    extract::{FromRequestParts, Path, Query, Request, State, rejection::PathRejection},
+    extract::{FromRequestParts, Path, Query, RawQuery, Request, State, rejection::PathRejection},
     http::{StatusCode, Uri, request::Parts},
     middleware::{Next, from_fn_with_state, map_response},
     response::{IntoResponse, Response, Result as HttpResult},
@@ -409,28 +409,58 @@ async fn root(catalog: Catalog) -> Json<Value> {
     }))
 }
 
-async fn views(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
+async fn all_folders(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
     let libraries = catalog.libraries().await?;
-    folders_page(libraries, catalog.server, &catalog.options)
+    folders_page(
+        libraries,
+        catalog.server,
+        catalog.options.start_index,
+        catalog.options.limit,
+    )
 }
 
-async fn user_views(catalog: Catalog, requested: RequestedId) -> HttpResult<Json<ItemPage>> {
+async fn views(catalog: Catalog, RawQuery(query): RawQuery) -> HttpResult<Json<ItemPage>> {
+    let mut params = url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes());
+    let include_hidden = match params.find(|(key, _)| key.eq_ignore_ascii_case("includeHidden")) {
+        None => false,
+        Some((_, value)) if value.trim().eq_ignore_ascii_case("false") => false,
+        Some((_, value)) if value.trim().eq_ignore_ascii_case("true") => true,
+        Some((_, value)) => {
+            let error = if value.is_empty() {
+                json!(["The value '' is invalid."])
+            } else {
+                validation::invalid_value(&value)
+            };
+            return Err(validation::invalid(json!({"includeHidden":error})).into());
+        }
+    };
+    let libraries = browse::views(&catalog.pool, catalog.actor, include_hidden)
+        .await
+        .map_err(unavailable)?;
+    Ok(folders_page(libraries, catalog.server, 0, None)?)
+}
+
+async fn user_views(
+    catalog: Catalog,
+    requested: RequestedId,
+    query: RawQuery,
+) -> HttpResult<Json<ItemPage>> {
     catalog.require_owner(requested)?;
-    Ok(views(catalog).await?)
+    views(catalog, query).await
 }
 
 fn folders_page(
     libraries: Vec<Library>,
     server: Uuid,
-    options: &Options,
+    start: u32,
+    limit: Option<u32>,
 ) -> ApiResult<Json<ItemPage>> {
     let total_record_count =
         i64::try_from(libraries.len()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let start = options.start_index;
     let items: Vec<_> = libraries
         .into_iter()
         .skip(start as usize)
-        .take(options.limit.unwrap_or(u32::MAX) as usize)
+        .take(limit.unwrap_or(u32::MAX) as usize)
         .map(|l| collection(l, server))
         .collect();
     Ok(Json(ItemPage {
@@ -479,7 +509,7 @@ async fn application_folders(
         libraries.clear();
     }
     let server = startup::settings(&pool).await.map_err(account_status)?.id;
-    let page = folders_page(libraries, server, &options)?;
+    let page = folders_page(libraries, server, options.start_index, options.limit)?;
     Ok(crate::admin::no_store(page.into_response()).await)
 }
 
@@ -495,7 +525,7 @@ async fn media_folders(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
             start_index: 0,
         }));
     }
-    views(catalog).await
+    all_folders(catalog).await
 }
 
 type RequestedId = Result<Path<String>, PathRejection>;
@@ -702,7 +732,7 @@ async fn items(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
         && catalog.selection.genre_ids.is_empty()
         && catalog.selection.years.is_empty()
     {
-        return views(catalog).await;
+        return all_folders(catalog).await;
     }
     catalog.page(catalog.search(recursive).await?).await
 }

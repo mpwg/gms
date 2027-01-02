@@ -64,9 +64,12 @@ change permissions. The query and profile IDs must agree.
 
 Use `POST /Users/Configuration` to replace only the account preferences.
 Omitted fields resume their defaults. Set up to 256 IDs per view list
-and 256 characters per text field. GMS reports the saved settings to
-clients. Individual playback and catalog features may ignore preferences
-they do not yet support.
+and 256 characters per text field. Use `OrderedViews` and `MyMediaExcludes`
+for the [library menu](../contracts/reference/catalog.md#personal-library-menus).
+`LatestItemsExcludes` filters libraries from the global recent list.
+`HidePlayedInLatest` defaults to true. An explicit `isPlayed` filter
+overrides that setting. Audio and subtitle preferences are reported
+to clients. Selection still depends on the player and playback request.
 
 To change a password, send `CurrentPw` and `NewPw` to
 `POST /Users/Password` over HTTPS. This ends every other session and

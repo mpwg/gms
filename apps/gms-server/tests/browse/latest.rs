@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! GetLatestMedia, Jellyfin OpenAPI 12.4.0. Grouping and ChildCount
-//! follow the unmodified reference server with synthetic movies and episodes.
+//! GetLatestMedia, Jellyfin OpenAPI 12.4.0. Grouping, ChildCount and viewer
+//! preferences follow the unmodified reference server with synthetic movies
+//! and episodes marked watched through /UserPlayedItems.
 
 use super::{
-    Catalog, Item, PgPool, StatusCode, Uuid, accounts, api_keys, catalog, get, playable, send,
-    to_bytes, token,
+    Body, Catalog, Item, PgPool, Request, ServiceExt, StatusCode, Uuid, accounts, api_keys,
+    catalog, get, header, playable, send, to_bytes, token,
 };
 use gms_store::user_data::{self, Update};
 use serde_json::{Value, json};
@@ -51,6 +52,118 @@ async fn first_season(pool: &PgPool, shows: Uuid) -> (Uuid, Uuid) {
     .await
     .unwrap();
     (series_id, season_id)
+}
+
+async fn mark_played(pool: &PgPool, user: Uuid, item: Uuid) {
+    user_data::update(
+        pool,
+        user,
+        item,
+        Update {
+            played: Some(true),
+            ..Update::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+async fn configure(c: &Catalog, settings: Value) {
+    let request = Request::post("/Users/Configuration")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(
+            header::AUTHORIZATION,
+            format!(r#"MediaBrowser Token="{}""#, c.token),
+        )
+        .body(Body::from(settings.to_string()))
+        .unwrap();
+    let response = c.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn latest_hides_played_items_before_limiting_and_grouping_unless_overridden(pool: PgPool) {
+    let c = Catalog::new(&pool).await;
+    let films = c.library(&pool, "movies", "Cinema", true).await;
+    let shows = c.library(&pool, "shows", "Television", true).await;
+    let (_, season_id) = first_season(&pool, shows).await;
+    let episode = |number| Item::Episode { season_id, number };
+    import(&pool, films, Item::Movie, "Valley", 1).await;
+    import(&pool, shows, episode(1), "Dawn", 2).await;
+    let sunset = import(&pool, shows, episode(2), "Sunset", 3).await;
+    let gold = import(&pool, films, Item::Movie, "Gold", 4).await;
+    mark_played(&pool, c.reader, gold).await;
+    mark_played(&pool, c.reader, sunset).await;
+
+    let path = format!("/Users/{}/Items/Latest", c.reader.simple());
+    assert_eq!(
+        names(&c.read("/Items/Latest?Limit=2").await),
+        ["Dawn", "Valley"]
+    );
+    assert_eq!(
+        names(&c.read(&format!("{path}?ParentId={films}")).await),
+        ["Valley"]
+    );
+    let separate = format!("{path}?ParentId={shows}&GroupItems=false");
+    assert_eq!(names(&c.read(&separate).await), ["Dawn"]);
+    assert_eq!(
+        names(&c.read("/Items/Latest?IsPlayed=true").await),
+        ["Gold", "Sunset"]
+    );
+
+    configure(&c, json!({"HidePlayedInLatest":false})).await;
+    let all = c.read(&path).await;
+    assert_eq!(names(&all), ["Gold", "Harbor", "Valley"]);
+    assert_eq!(all[1]["ChildCount"], 2);
+    assert_eq!(names(&c.read(&separate).await), ["Sunset", "Dawn"]);
+    assert_eq!(
+        names(&c.read("/Items/Latest?IsPlayed=true").await),
+        ["Gold", "Sunset"]
+    );
+    assert_eq!(
+        names(&c.read("/Items/Latest?IsPlayed=false").await),
+        ["Dawn", "Valley"]
+    );
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn latest_excludes_libraries_only_from_the_viewers_global_feed(pool: PgPool) {
+    let c = Catalog::new(&pool).await;
+    let films = c.library(&pool, "movies", "Cinema", true).await;
+    let shows = c.library(&pool, "shows", "Television", true).await;
+    let (_, season_id) = first_season(&pool, shows).await;
+    let episode = Item::Episode {
+        season_id,
+        number: 1,
+    };
+    import(&pool, shows, episode, "Dawn", 1).await;
+    let gold = import(&pool, films, Item::Movie, "Gold", 2).await;
+    mark_played(&pool, c.reader, gold).await;
+    configure(
+        &c,
+        json!({
+            "HidePlayedInLatest":false,
+            "LatestItemsExcludes":[films.simple()],
+            "MyMediaExcludes":[shows.simple()]
+        }),
+    )
+    .await;
+
+    let path = format!("/Users/{}/Items/Latest", c.reader.simple());
+    assert_eq!(names(&c.read("/Items/Latest?Limit=1").await), ["Dawn"]);
+    assert_eq!(c.read(&format!("{path}?IsPlayed=true")).await, json!([]));
+    let scoped = format!("{path}?ParentId={films}");
+    assert_eq!(names(&c.read(&scoped).await), ["Gold"]);
+    let admin = token(&pool, "Robin").await;
+    let other = get(&c.app, "/Items/Latest", Some(&admin), StatusCode::OK).await;
+    assert_eq!(names(&other), ["Gold", "Dawn"]);
+    accounts::set_grant(&pool, c.admin, c.reader, films, false)
+        .await
+        .unwrap();
+    assert_eq!(c.read(&scoped).await, json!([]));
 }
 
 #[sqlx::test(migrations = false)]
@@ -268,23 +381,18 @@ async fn latest_rechecks_grants_and_played_state_with_application_keys_enabled(p
     let unseen = c.read("/Items/Latest?IsPlayed=false&Limit=1").await;
     assert_eq!(unseen[0]["Id"], film.simple().to_string());
     assert_eq!(unseen[0]["UserData"]["Played"], false);
-    user_data::update(
-        &pool,
-        c.reader,
-        film,
-        Update {
-            played: Some(true),
-            ..Update::default()
-        },
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    mark_played(&pool, c.reader, film).await;
     assert_eq!(c.read("/Items/Latest?isPlayed=false").await, json!([]));
     let watched = c.read(played).await;
     assert_eq!(watched.as_array().unwrap().len(), 1);
     assert_eq!(watched[0]["UserData"]["Played"], true);
-    let no_data = c.read("/Items/Latest?enableUserData=false").await;
+    assert_eq!(
+        c.read("/Items/Latest?enableUserData=false").await,
+        json!([])
+    );
+    let no_data = c
+        .read("/Items/Latest?isPlayed=true&enableUserData=false")
+        .await;
     assert_eq!(no_data[0]["Id"], film.simple().to_string());
     assert!(no_data[0].get("UserData").is_none());
     assert_eq!(

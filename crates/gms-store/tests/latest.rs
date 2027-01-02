@@ -215,6 +215,16 @@ async fn visibility_played_and_file_state_are_checked_before_limiting(
             .await
             .map(selection)
     };
+    // With no configuration row the account inherits HidePlayedInLatest=true.
+    assert_eq!(read(None).await?, [(old, None)]);
+    assert_eq!(read(Some(true)).await?, [(new, None)]);
+    assert_eq!(read(Some(false)).await?, [(old, None)]);
+    sqlx::query(
+        r#"INSERT INTO user_configuration(user_id,settings) VALUES($1,'{"HidePlayedInLatest":false}')"#,
+    )
+    .bind(actor)
+    .execute(&pool)
+    .await?;
     assert_eq!(read(None).await?, [(new, None)]);
     assert_eq!(read(Some(true)).await?, [(new, None)]);
     assert_eq!(read(Some(false)).await?, [(old, None)]);

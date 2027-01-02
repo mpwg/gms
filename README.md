@@ -6,7 +6,7 @@ A cleanroom Rust media server for movies and TV series, targeting Jellyfin clien
 
 **In development.** GMS supports [local accounts](docs/development.md#account-changes), [one-time activation](docs/development.md#account-activation), [Quick Connect](contracts/reference/accounts.md#quick-connect) with optional [OpenID Connect approval](docs/openid-connect.md), library permissions and Direct Play for MP4 and MKV. Video transcoding is unavailable.
 
-Users can [search and filter the catalog](docs/development.md#catalog-filters) and [share video playlists](docs/development.md#collections-and-playlists). Each account has its own favorites, ratings, watched status, next episodes and resume positions. [Display preferences](contracts/reference/preferences.md) are saved per client and view.
+Users can [search and filter the catalog](docs/development.md#catalog-filters), [arrange library menus](contracts/reference/catalog.md#personal-library-menus) and [share video playlists](docs/development.md#collections-and-playlists). Favorites, ratings, watched status, next episodes and resume positions belong to each account. [Display preferences](contracts/reference/preferences.md) are saved per client and view.
 
 [Radarr and Sonarr](docs/development.md#radarr-and-sonarr) can trigger catalog updates through their built-in Jellyfin connections. Register services and map directories with the Rust API. In **Server**, manage [integration keys](docs/development.md#integration-keys), check connections and schedule updates.
 

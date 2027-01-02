@@ -57,6 +57,24 @@ the user root. Folder media types are `Unknown`. An unknown ID returned
 404. GMS uses a smaller set of folder fields and calls the root `Root`
 where the English reference returned `Media Folders`.
 
+## Personal library menus
+
+On Jellyfin 12.4.0, give a regular account two libraries. Read
+`/UserViews` and `/Users/{userId}/Views`. Save `OrderedViews` with
+the TV library before Films and list TV under `MyMediaExcludes`.
+Both endpoints omitted TV. Setting `includeHidden=true` returned TV
+first. Repeated flags used the first value, and an empty or malformed
+value gave 400 with an `includeHidden` error. Both routes returned
+the complete menu with StartIndex zero even when asked for one item
+starting at index one. GroupingOptions retained both libraries.
+
+The [GMS tests](../../apps/gms-server/tests/browse/views.rs) check
+that duplicate entries do not repeat libraries, excluded views never
+remove a grant and including hidden views cannot restore a revoked
+grant. On the GMS 0.1.0 container the menu returned just Films after
+restart. Requesting hidden entries restored TV before Films.
+Only the reference included a separate Playlists folder.
+
 ## Recently added items
 
 The [Latest tests](../../apps/gms-server/tests/browse/latest.rs) use a
@@ -82,6 +100,19 @@ produced the series. Requesting only the Series type returned an empty
 array in this grouping mode. Disabling grouping returned the individual
 episodes by default. These checks cover Jellyfin 12.4.0 and the
 [Plezy library route](../clients.md#plezy-library-views).
+
+Mark one film and one episode played on each test server. In both
+Jellyfin 12.4.0 and GMS 0.1.0, default settings hid both entries before
+grouping. The ungrouped GMS result dropped from eight imports to six.
+Setting `HidePlayedInLatest=false` showed both again. Explicit
+`isPlayed=true` selected just those two and `false` omitted them
+regardless of the preference. Disabling user data affected the response
+fields only.
+
+Excluding Films with `LatestItemsExcludes` left only episodes in the
+global ungrouped feed. Querying the Films library directly still showed
+its movies. Adding TV to `MyMediaExcludes` hid it from the library menu
+without filtering episodes out of the recent list.
 
 GMS orders imports by the newest available file, breaking ties by ID.
 It checks access, available editions and played state before limiting

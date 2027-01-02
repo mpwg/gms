@@ -12,9 +12,10 @@ pub struct Recent {
     pub child_count: Option<i64>,
 }
 
-/// Only parent, kinds and limit apply. Select distinct titles first, then
-/// collapse episodes within that limited selection. A parent-scoped feed
-/// shows the series even for one episode and omits the global child count.
+/// Apply viewer preferences before limiting distinct titles and grouping episodes.
+/// An explicit played filter overrides the default of hiding watched items.
+/// A parent-scoped feed ignores library exclusions, shows the series even
+/// for one episode and omits the global child count.
 pub async fn load(
     pool: &PgPool,
     actor: Uuid,
@@ -33,6 +34,7 @@ pub async fn load(
         r#"WITH recent AS (
              SELECT t.id,t.series,max(f.imported_at) AS latest
              FROM gms_readable_libraries($1) l
+             LEFT JOIN user_configuration c ON c.user_id=$1
              JOIN items leaf ON leaf.library_id=l.id
              JOIN editions e ON e.item_id=leaf.id
              JOIN gms_primary_files a ON a.edition_id=e.id
@@ -45,10 +47,13 @@ pub async fn load(
              ) t(id,kind,parent,series)
              WHERE t.id IS NOT NULL AND t.kind=ANY($3::text[])
                AND ($2::uuid IS NULL OR $2 IN (l.id,t.parent,t.series))
+               AND ($2 IS NOT NULL OR
+                    (c.settings->'LatestItemsExcludes' ? replace(l.id::text,'-','')) IS NOT TRUE)
                AND NOT ($6 AND $2 IS NOT NULL AND t.kind='series')
-               AND ($4::boolean IS NULL OR $4=EXISTS (
-                   SELECT FROM user_item_data d WHERE d.user_id=$1 AND d.item_id=t.id AND d.played
-               ))
+               AND (($4::boolean IS NULL AND (c.settings->>'HidePlayedInLatest')::boolean IS FALSE)
+                    OR coalesce($4,false)=EXISTS (
+                        SELECT FROM user_item_data d WHERE d.user_id=$1 AND d.item_id=t.id AND d.played
+                    ))
              GROUP BY t.id,t.series
              ORDER BY latest DESC,t.id LIMIT $5
          ), ranked AS (
