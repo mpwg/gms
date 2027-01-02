@@ -119,10 +119,14 @@ pub(crate) async fn binding(
     .await
 }
 
-/// Reject invalid reports. Repeats and late reports from the original playback
-/// are acknowledged without moving the saved position.
-pub async fn report(pool: &PgPool, play: Playback, event: Event) -> sqlx::Result<bool> {
-    apply_report(pool, play, event, false).await
+/// A report with a known playback ID can be replayed after its stop.
+/// Reports without an ID require a unique live Direct Play slot.
+pub async fn report(
+    pool: &PgPool,
+    request: impl Into<Request>,
+    event: Event,
+) -> sqlx::Result<bool> {
+    apply_report(pool, request.into(), event, false).await
 }
 
 /// A server-side presentation already binds the concrete source to the
@@ -132,12 +136,12 @@ pub async fn stop_selected(
     play: Playback,
     ticks: Option<i64>,
 ) -> sqlx::Result<bool> {
-    apply_report(pool, play, Event::Stop(ticks), true).await
+    apply_report(pool, play.into(), Event::Stop(ticks), true).await
 }
 
 async fn apply_report(
     pool: &PgPool,
-    play: Playback,
+    request: Request,
     event: Event,
     selected: bool,
 ) -> sqlx::Result<bool> {
@@ -146,17 +150,29 @@ async fn apply_report(
         Event::Start(ticks) | Event::Stop(ticks) => ticks,
         Event::Progress(ticks) => Some(ticks),
     };
-    if play.play_session_id.is_nil() || position.is_some_and(|ticks| ticks < 0) {
+    if request.play_session_id.is_some_and(|id| id.is_nil())
+        || position.is_some_and(|ticks| ticks < 0)
+    {
         return Ok(false);
     }
     let mut tx = pool.begin().await?;
-    let request = Request::from(play);
     let start = matches!(event, Event::Start(_));
     let Some(cut) = slots::authorize(&mut tx, request, start).await? else {
         return Ok(false);
     };
     let edition = cut.id;
     let stop = matches!(event, Event::Stop(_));
+    let play = match request.playback() {
+        Some(play) => play,
+        None => {
+            let Some(play_session_id) =
+                slots::implicit_id(&mut tx, request, edition, start).await?
+            else {
+                return Ok(false);
+            };
+            request.with_id(play_session_id)
+        }
+    };
     let Some((state, previous)) =
         binding(&mut tx, request, play.play_session_id, edition, start).await?
     else {
@@ -183,7 +199,12 @@ async fn apply_report(
         }
         ("reserved", false) => return Ok(false),
         ("reserved", true) => {
-            if !slots::start(&mut tx, play, edition).await? {
+            let admitted = if request.play_session_id.is_none() {
+                slots::adopt(&mut tx, play.play_session_id).await?
+            } else {
+                slots::start(&mut tx, play, edition).await?
+            };
+            if !admitted {
                 return Ok(false);
             }
             sqlx::query(

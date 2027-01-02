@@ -56,6 +56,7 @@ pub fn routes(pool: &PgPool) -> Router<PgPool> {
         .route("/Items/Suggestions", get(suggestions::get))
         .route("/Items/{itemId}/Ancestors", get(ancestors::get))
         .route("/Items/{itemId}", get(details))
+        .route("/Users/{userId}/Items/{itemId}", get(details))
         .route(
             "/Items",
             get(items).layer(axum::middleware::from_fn_with_state(
@@ -191,6 +192,7 @@ impl TextFields {
 }
 
 pub(super) struct Catalog {
+    access: gms_types::bitrate::Access,
     text_fields: TextFields,
     selection: selection::Selection,
     pub(super) pool: PgPool,
@@ -322,6 +324,7 @@ impl FromRequestParts<PgPool> for Catalog {
                 })
         };
         Ok(Self {
+            access: crate::access::classify(parts),
             selection: if parts.uri.path() == "/Items" {
                 selection::Selection::parse(parts.uri.query().unwrap_or_default()).map_err(
                     |_| {
@@ -500,9 +503,24 @@ async fn media_folders(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
 
 type RequestedId = Result<Path<String>, PathRejection>;
 
-async fn details(mut catalog: Catalog, requested: RequestedId) -> HttpResult<Json<Value>> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DetailPath {
+    user_id: Option<String>,
+    item_id: String,
+}
+
+async fn details(
+    mut catalog: Catalog,
+    requested: Result<Path<DetailPath>, PathRejection>,
+) -> HttpResult<Json<Value>> {
     let Path(requested) = requested.map_err(|_| StatusCode::BAD_REQUEST)?;
-    let requested = validation::path_id("itemId", &requested)?;
+    if let Some(user) = requested.user_id
+        && validation::path_id("userId", &user)? != catalog.actor
+    {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    let requested = validation::path_id("itemId", &requested.item_id)?;
     if requested == catalog.server {
         return Ok(root(catalog).await);
     }
@@ -518,6 +536,16 @@ async fn details(mut catalog: Catalog, requested: RequestedId) -> HttpResult<Jso
             genres: true,
         };
         let mut result = catalog.present(&entry);
+        if matches!(entry.kind.as_str(), "movie" | "episode") {
+            crate::playback::add_item_sources(
+                &catalog.pool,
+                catalog.actor,
+                requested,
+                catalog.access,
+                &mut result,
+            )
+            .await?;
+        }
         if catalog.include_user_data() {
             let data = user_data::get(&catalog.pool, catalog.actor, requested)
                 .await

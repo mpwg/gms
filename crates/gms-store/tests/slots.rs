@@ -75,8 +75,127 @@ fn direct(play: Playback) -> Request {
     }
 }
 
+// #6. Plezy 2.26.0 on Linux omits PlaySessionId from the GET and reports.
+fn anonymous(play: Playback) -> Request {
+    Request {
+        play_session_id: None,
+        ..direct(play)
+    }
+}
+
 async fn start(pool: &PgPool, play: Playback) -> sqlx::Result<bool> {
     report(pool, play, Event::Start(None)).await
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn concurrent_anonymous_starts_count_once_and_keep_the_get_failure_handle(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let [play, next, _] = players(&pool, Some(1)).await?;
+    let request = anonymous(play);
+    let lease = slots::admit(&pool, request).await?.unwrap();
+    let starts = tokio::try_join!(
+        report(&pool, request, Event::Start(None)),
+        report(&pool, request, Event::Start(None))
+    )?;
+    assert_eq!(starts, (true, true));
+    let data = gms_store::user_data::get(&pool, play.actor, play.item_id)
+        .await?
+        .unwrap();
+    assert_eq!(data.play_count, 1);
+    assert!(!start(&pool, next).await?);
+    slots::fail(&pool, &lease).await?;
+    assert!(start(&pool, next).await?);
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn anonymous_start_requires_a_live_get_from_the_same_login(pool: PgPool) -> sqlx::Result<()> {
+    let [play, other, _] = players(&pool, None).await?;
+    let request = anonymous(play);
+    let wrong = Request {
+        session_id: other.session_id,
+        ..request
+    };
+    let begin = Event::Start(None);
+    progress::reserve(&pool, play.actor, play.session_id, play.item_id).await?;
+    assert!(!report(&pool, request, begin).await?);
+    slots::admit(&pool, request).await?.unwrap();
+    assert!(!report(&pool, wrong, begin).await?);
+    sqlx::query("UPDATE playback_slots SET expires_at=clock_timestamp()-interval '1 second'")
+        .execute(&pool)
+        .await?;
+    assert!(!report(&pool, request, begin).await?);
+    slots::admit(&pool, request).await?.unwrap();
+    assert!(report(&pool, request, begin).await?);
+    assert!(!report(&pool, wrong, Event::Progress(8)).await?);
+    assert!(!report(&pool, wrong, Event::Stop(Some(9))).await?);
+    assert!(report(&pool, request, Event::Progress(10)).await?);
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn late_anonymous_reports_cannot_claim_a_new_get_or_a_named_playback(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let [play, next, _] = players(&pool, Some(1)).await?;
+    let request = anonymous(play);
+    slots::admit(&pool, request).await?.unwrap();
+    assert!(report(&pool, request, Event::Start(None)).await?);
+    assert!(report(&pool, request, Event::Stop(Some(12))).await?);
+    let lease = slots::admit(&pool, request).await?.unwrap();
+    assert!(!report(&pool, request, Event::Progress(15)).await?);
+    assert!(!report(&pool, request, Event::Stop(Some(16))).await?);
+    assert!(slots::renew(&pool, &lease).await?);
+    assert!(start(&pool, play).await?);
+    for event in [
+        Event::Start(None),
+        Event::Progress(18),
+        Event::Stop(Some(19)),
+    ] {
+        assert!(!report(&pool, request, event).await?, "{event:?}");
+    }
+    assert!(!start(&pool, next).await?);
+    assert_eq!(
+        progress::last(&pool, play.actor, play.item_id)
+            .await?
+            .unwrap()
+            .position_ticks,
+        12
+    );
+    assert!(report(&pool, play, Event::Stop(None)).await?);
+    assert!(start(&pool, next).await?);
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn superseded_anonymous_stop_only_releases_its_own_stream(pool: PgPool) -> sqlx::Result<()> {
+    let [play, device, next] = players(&pool, Some(2)).await?;
+    let first = anonymous(play);
+    let second = Playback {
+        session_id: device.session_id,
+        ..play
+    };
+    let lease = slots::admit(&pool, first).await?.unwrap();
+    assert!(report(&pool, first, Event::Start(Some(10))).await?);
+    assert!(report(&pool, second, Event::Start(Some(16))).await?);
+    assert!(!start(&pool, next).await?);
+    assert!(report(&pool, first, Event::Stop(Some(30))).await?);
+    assert!(!slots::renew(&pool, &lease).await?);
+    assert!(start(&pool, next).await?);
+    assert_eq!(
+        progress::last(&pool, play.actor, play.item_id)
+            .await?
+            .unwrap()
+            .position_ticks,
+        16
+    );
+    assert!(report(&pool, second, Event::Progress(17)).await?);
+    Ok(())
 }
 
 #[sqlx::test]

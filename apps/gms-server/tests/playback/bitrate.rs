@@ -43,6 +43,10 @@ async fn one_bit_below_the_file_rate_denies_remote_play_without_consuming_a_slot
     let rate = i64::try_from(original("mp4").len()).unwrap() * 4;
     set_rate(&pool, &movie, rate - 1).await;
     refused(&movie.get_json(&movie.info()).await);
+    let detail = format!("/Users/{}/Items/{}", movie.user, movie.item);
+    let blocked = movie.get_json(&detail).await;
+    assert_eq!(blocked["MediaSources"], json!([]));
+    assert_eq!(blocked["MediaStreams"], json!([]));
     let path = movie.url(".mp4");
     let (status, _, data) = movie.read("GET", &path, Some("bytes=0-9"), None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -56,6 +60,10 @@ async fn one_bit_below_the_file_rate_denies_remote_play_without_consuming_a_slot
     set_rate(&pool, &movie, rate).await;
     let allowed = movie.get_json(&movie.info()).await;
     assert_eq!(allowed["MediaSources"][0]["Bitrate"], rate);
+    assert_eq!(
+        movie.get_json(&detail).await["MediaSources"],
+        allowed["MediaSources"]
+    );
     assert_eq!(
         movie.read("GET", &path, None, None).await.2,
         original("mp4")

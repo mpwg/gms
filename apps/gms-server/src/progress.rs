@@ -13,8 +13,9 @@ use axum::{
     routing::{get, post},
 };
 use gms_store::{
-    progress::{self, Event, Playback},
+    progress::{self, Event},
     resume::VideoKinds,
+    slots,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,7 +41,9 @@ struct Report {
     #[serde(alias = "mediaSourceId")]
     media_source_id: Uuid,
     #[serde(alias = "playSessionId")]
-    play_session_id: Uuid,
+    play_session_id: Option<Uuid>,
+    #[serde(alias = "deviceId")]
+    device_id: Option<String>,
     #[serde(alias = "positionTicks")]
     position_ticks: Option<i64>,
     #[serde(alias = "userId")]
@@ -52,6 +55,8 @@ struct Report {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Options {
+    #[serde(alias = "DeviceId")]
+    device_id: Option<String>,
     #[serde(alias = "UserId")]
     user_id: Option<Uuid>,
     #[serde(alias = "PlaySessionId")]
@@ -63,6 +68,7 @@ struct Viewer {
     pool: PgPool,
     actor: Uuid,
     session_id: Uuid,
+    device_id: String,
     options: Options,
 }
 
@@ -74,7 +80,12 @@ impl FromRequestParts<PgPool> for Viewer {
         let Query(options) = Query::<Options>::from_request_parts(parts, pool)
             .await
             .map_err(|_| StatusCode::BAD_REQUEST)?;
-        if options.user_id.is_some_and(|id| id != session.user_id) {
+        if options.user_id.is_some_and(|id| id != session.user_id)
+            || options
+                .device_id
+                .as_deref()
+                .is_some_and(|id| id != session.external_id)
+        {
             return Err(StatusCode::FORBIDDEN);
         }
         Ok(Self {
@@ -82,13 +93,18 @@ impl FromRequestParts<PgPool> for Viewer {
             pool: pool.clone(),
             actor: session.user_id,
             session_id: session.id,
+            device_id: session.external_id,
             options,
         })
     }
 }
 
 impl Viewer {
-    async fn playback(&self, request: Request, field: &str) -> HttpResult<(Playback, Option<i64>)> {
+    async fn playback(
+        &self,
+        request: Request,
+        field: &str,
+    ) -> HttpResult<(slots::Request, Option<i64>)> {
         if request.body().is_end_stream() {
             return Err(validation::missing(field, true).into());
         }
@@ -97,14 +113,20 @@ impl Viewer {
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         if report.user_id.is_some_and(|id| id != self.actor)
             || report.session_id.is_some_and(|id| id != self.session_id)
+            || report.device_id.is_some_and(|id| id != self.device_id)
         {
             return Err(StatusCode::FORBIDDEN.into());
         }
-        if report.position_ticks.is_some_and(|ticks| ticks < 0) {
+        if report.position_ticks.is_some_and(|ticks| ticks < 0)
+            || self
+                .options
+                .play_session_id
+                .is_some_and(|id| Some(id) != report.play_session_id)
+        {
             return Err(StatusCode::BAD_REQUEST.into());
         }
         Ok((
-            Playback {
+            slots::Request {
                 actor: self.actor,
                 session_id: self.session_id,
                 play_session_id: report.play_session_id,
@@ -115,10 +137,12 @@ impl Viewer {
         ))
     }
 
-    async fn report(&self, play: Playback, event: Event) -> HttpResult<StatusCode> {
+    async fn report(&self, play: slots::Request, event: Event) -> HttpResult<StatusCode> {
         let result = accepted(progress::report(&self.pool, play, event).await)?;
-        if !matches!(event, Event::Stop(_)) {
-            self.heartbeat(play.play_session_id).await;
+        if !matches!(event, Event::Stop(_))
+            && let Some(id) = play.play_session_id
+        {
+            self.heartbeat(id).await;
         }
         Ok(result)
     }
@@ -151,7 +175,8 @@ async fn update(viewer: Viewer, request: Request) -> HttpResult<StatusCode> {
 
 async fn stop(viewer: Viewer, request: Request) -> HttpResult<StatusCode> {
     let (play, ticks) = viewer.playback(request, "playbackStopInfo").await?;
-    if let Some(hls) = &viewer.hls
+    if let Some(play) = play.playback()
+        && let Some(hls) = &viewer.hls
         && hls.owns(play).await
     {
         let result = accepted(progress::stop_selected(&viewer.pool, play, ticks).await)?;

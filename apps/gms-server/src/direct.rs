@@ -42,6 +42,7 @@ pub async fn stream(
         _ => return Err(StatusCode::METHOD_NOT_ALLOWED),
     };
     let mut response = Response::builder()
+        .header(header::CACHE_CONTROL, "private, no-store")
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_TYPE, media_type);
     let window = match selection {

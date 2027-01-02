@@ -61,6 +61,7 @@ impl Presentation {
     async fn open(movie: &Library, seek: Option<&Self>) -> Self {
         let info = Self::request(movie, seek).await;
         let source = &info["MediaSources"][0];
+        assert_eq!(source["DefaultAudioStreamIndex"], 2);
         let playlist = source["TranscodingUrl"]
             .as_str()
             .expect("missing HLS URL")

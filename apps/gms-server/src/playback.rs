@@ -2,7 +2,7 @@
 
 //! Jellyfin playback negotiation and delivery of the original stream.
 
-use crate::{ApiResult, direct, sessions, validation};
+use crate::{ApiResult, authorization, direct, sessions, validation};
 use axum::{
     Json, Router,
     extract::{FromRequestParts, Path, Query, rejection::JsonRejection},
@@ -27,6 +27,8 @@ mod admission;
 mod fragments;
 mod profile;
 mod subtitles;
+
+const MP4_CONTAINERS: &str = "mov,mp4,m4a,3gp,3g2,mj2";
 
 pub fn routes() -> Router<PgPool> {
     Router::new()
@@ -116,6 +118,29 @@ impl FromRequestParts<PgPool> for Target {
         let session = sessions::current(pool, &parts.headers)
             .await
             .map_err(IntoResponse::into_response)?;
+        Target::extract(parts, pool, session).await
+    }
+}
+
+// Only the video byte route accepts Plezy's URL credentials. PlaybackInfo
+// and the worker endpoints keep their header-only session checks.
+struct DirectTarget(Target);
+
+impl FromRequestParts<PgPool> for DirectTarget {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> Result<Self, Response> {
+        let auth = authorization::media(&parts.headers, &parts.uri, authorization::Media::Video)
+            .map_err(IntoResponse::into_response)?;
+        let session = sessions::from_credentials(pool, &auth)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        Target::extract(parts, pool, session).await.map(Self)
+    }
+}
+
+impl Target {
+    async fn extract(parts: &mut Parts, pool: &PgPool, session: Session) -> Result<Self, Response> {
         let Path(path) = Path::<PlaybackPath>::from_request_parts(parts, pool)
             .await
             .map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
@@ -240,10 +265,7 @@ async fn negotiate(target: Target, body: Options) -> ApiResult<Json<Value>> {
         body.max_streaming_bitrate,
     )
     .await?;
-    let ids = sources.iter().map(|s| s.id).collect::<Vec<_>>();
-    let tracks = sources::streams(pool, session.user_id, &ids)
-        .await
-        .map_err(database)?;
+    let tracks = tracks_for(pool, session.user_id, &sources).await?;
     let selection = fragments::Selection::from_request(&query, &body)?;
     let remux = !play && selection.is_some();
     let mut plan = None;
@@ -268,17 +290,7 @@ async fn negotiate(target: Target, body: Options) -> ApiResult<Json<Value>> {
             plan = Some((file.id, job));
         }
         let streams = subtitles::available(pool, session.user_id, item, &file, &tracks).await?;
-        list.push(json!({
-            "Id":file.id.simple().to_string(),
-            "Name":file.name,
-            "Container":if container=="mp4" {"mov,mp4,m4a,3gp,3g2,mj2"} else {container},
-            "Protocol":"File","Type":"Default","VideoType":"VideoFile",
-            "SupportsDirectPlay":play,"SupportsDirectStream":stream,"SupportsTranscoding":false,
-            "IsRemote":false,"Size":file.byte_length,
-            "Bitrate":rate.map(NonZeroU64::get),
-            "RunTimeTicks":file.duration_ns.map(|n|n/100),
-            "MediaStreams":streams
-        }));
+        list.push(media_source(&file, container, rate, streams, play, stream));
         if remux {
             break;
         }
@@ -308,6 +320,11 @@ async fn negotiate(target: Target, body: Options) -> ApiResult<Json<Value>> {
             file_id,
         };
         let url = hls.register(play, job, requested.is_some()).await?;
+        // A successful plan has validated this index against the selected
+        // file. The presentation carries just that track.
+        if let Some(index) = query.audio_stream_index.or(body.audio_stream_index) {
+            list[0]["DefaultAudioStreamIndex"] = json!(index);
+        }
         list[0]["TranscodingUrl"] = json!(url);
         list[0]["TranscodingContainer"] = json!("mp4");
         list[0]["TranscodingSubProtocol"] = json!("hls");
@@ -315,6 +332,77 @@ async fn negotiate(target: Target, body: Options) -> ApiResult<Json<Value>> {
     Ok(Json(
         json!({"PlaySessionId":id.simple().to_string(),"MediaSources":list}),
     ))
+}
+
+async fn tracks_for(pool: &PgPool, actor: Uuid, files: &[Source]) -> ApiResult<Vec<Stream>> {
+    let ids = files.iter().map(|file| file.id).collect::<Vec<_>>();
+    sources::streams(pool, actor, &ids).await.map_err(database)
+}
+
+// Plezy reads the item before negotiating playback. Apply the same account
+// limit here without reserving a play session or contacting the worker.
+pub(super) async fn add_item_sources(
+    pool: &PgPool,
+    actor: Uuid,
+    item: Uuid,
+    access: Access,
+    result: &mut Value,
+) -> ApiResult<()> {
+    let files = sources::available(pool, actor, item, None)
+        .await
+        .map_err(database)?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    let mut list = Vec::new();
+    let limit = ceiling(pool, actor, access, None, None).await?;
+    let tracks = tracks_for(pool, actor, &files).await?;
+    for file in files {
+        let Some(container) = container(&file.relative_path) else {
+            continue;
+        };
+        let rate = source_rate(&file);
+        if exceeds_limit(rate, limit) {
+            continue;
+        }
+        let streams = subtitles::available(pool, actor, item, &file, &tracks).await?;
+        list.push(media_source(&file, container, rate, streams, true, true));
+    }
+    result["MediaStreams"] = list
+        .first()
+        .map_or_else(|| json!([]), |source| source["MediaStreams"].clone());
+    result["MediaSources"] = Value::Array(list);
+    Ok(())
+}
+
+fn media_source(
+    file: &Source,
+    container: &str,
+    rate: Option<NonZeroU64>,
+    streams: Vec<Value>,
+    play: bool,
+    stream: bool,
+) -> Value {
+    let audio = streams
+        .iter()
+        .filter(|s| s["Type"] == "Audio")
+        .min_by_key(|s| s["IsDefault"] != true)
+        .and_then(|s| s["Index"].as_u64());
+    let mut dto = json!({
+        "Id":file.id.simple().to_string(),
+        "Name":file.name,
+        "Container":if container=="mp4" {MP4_CONTAINERS} else {container},
+        "Protocol":"File","Type":"Default","VideoType":"VideoFile",
+        "SupportsDirectPlay":play,"SupportsDirectStream":stream,"SupportsTranscoding":false,
+        "IsRemote":false,"Size":file.byte_length,
+        "Bitrate":rate.map(NonZeroU64::get),
+        "RunTimeTicks":file.duration_ns.map(|n|n/100),
+        "MediaStreams":streams
+    });
+    if let Some(index) = audio {
+        dto["DefaultAudioStreamIndex"] = json!(index);
+    }
+    dto
 }
 
 fn media_stream(track: &Stream, index: usize) -> Value {
@@ -364,7 +452,11 @@ fn container(path: &str) -> Option<&'static str> {
     }
 }
 
-async fn video(target: Target, headers: HeaderMap, method: Method) -> ApiResult<Response> {
+async fn video(
+    DirectTarget(target): DirectTarget,
+    headers: HeaderMap,
+    method: Method,
+) -> ApiResult<Response> {
     let Target {
         access,
         pool,
@@ -387,10 +479,13 @@ async fn video(target: Target, headers: HeaderMap, method: Method) -> ApiResult<
         .next()
         .ok_or(StatusCode::NOT_FOUND)?;
     let format = container(&file.relative_path).ok_or(StatusCode::NOT_FOUND)?;
-    if [extension, options.container.as_deref()]
-        .into_iter()
-        .flatten()
-        .any(|name| !name.eq_ignore_ascii_case(format))
+    // Plezy echoes the full container field from PlaybackInfo for MP4.
+    // The URL extension still names a single format.
+    if extension.is_some_and(|ext| ext != format)
+        || options.container.as_deref().is_some_and(|name| {
+            !(name.eq_ignore_ascii_case(format)
+                || (format == "mp4" && name.eq_ignore_ascii_case(MP4_CONTAINERS)))
+        })
     {
         return Err(StatusCode::NOT_FOUND);
     }

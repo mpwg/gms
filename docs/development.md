@@ -737,6 +737,13 @@ Pass the same `PlaySessionId` for repeated requests. If a GET arrives
 before the start notification, GMS can associate it with the same login,
 item and file. A completed range does not end playback.
 
+Plezy can omit `PlaySessionId` from Direct Play reports. GMS then requires
+exactly one live video GET slot matching the account, login, item, edition
+and file. Only a start can claim an unbound slot. A stop cannot close an
+explicitly identified stream or a new GET before its start. After a second
+start without an ID for the same file on the same login, a delayed stop
+from the previous play is indistinguishable from a current stop.
+
 Stop releases the slot. A failed transfer releases its own request
 generation. Idle slots expire after 90 seconds without a report, ping,
 range request or active transfer. Long transfers check the lease as
@@ -750,6 +757,17 @@ selected source ID as `MediaSourceId` when requesting the original through
 `/Videos/{itemId}/stream`. Every request checks the authenticated account,
 library grant, item, source and current file identity. HEAD returns the full
 length. GET accepts a single byte range. No transcoder is required.
+
+Movie and episode details include available sources and the first source's
+tracks. Opening details does not reserve a playback session. GMS checks
+the account's remote bitrate limit before advertising a source.
+
+Prefer the MediaBrowser authorization header. [Plezy](../contracts/clients.md)
+also sends a session credential in the URL for reads of item images
+(`api_key`) and original videos (`ApiKey` with `DeviceId`). These values
+grant access as the signed-in user. Use encrypted transport. Disable URL
+query logging and caching at reverse proxies and keep full media URLs out
+of screenshots and support requests. Integration keys cannot play media.
 
 The scanner records channel counts and sample rates when available
 from the MP4 AAC configuration or Matroska audio elements. Rescan older

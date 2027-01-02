@@ -28,6 +28,22 @@ impl From<Playback> for Request {
     }
 }
 
+impl Request {
+    pub fn playback(self) -> Option<Playback> {
+        self.play_session_id.map(|id| self.with_id(id))
+    }
+
+    pub(crate) fn with_id(self, play_session_id: Uuid) -> Playback {
+        Playback {
+            actor: self.actor,
+            session_id: self.session_id,
+            item_id: self.item_id,
+            file_id: self.file_id,
+            play_session_id,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Lease {
     actor: Uuid,
@@ -133,6 +149,47 @@ pub(crate) async fn start(
     Ok(claim(db, play.into(), edition, Admission::StartReport)
         .await?
         .is_some())
+}
+
+/// Under the account lock, match a report with no PlaySessionId to one
+/// live Direct Play GET. A named stream is never an implicit candidate.
+/// The slot ID is stable across byte ranges, unlike the transfer generation.
+pub(crate) async fn implicit_id(
+    db: &mut PgConnection,
+    request: Request,
+    edition: Uuid,
+    start: bool,
+) -> sqlx::Result<Option<Uuid>> {
+    let rows: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT id, play_session_id FROM playback_slots
+         WHERE user_id=$1 AND session_id=$2 AND item_id=$3 AND edition_id=$4 AND file_id=$5
+           AND expires_at>clock_timestamp() LIMIT 2 FOR UPDATE",
+    )
+    .bind(request.actor)
+    .bind(request.session_id)
+    .bind(request.item_id)
+    .bind(edition)
+    .bind(request.file_id)
+    .fetch_all(db)
+    .await?;
+    Ok(match rows.as_slice() {
+        [(id, None)] if start => Some(*id),
+        [(id, Some(play))] if id == play => Some(*id),
+        _ => None,
+    })
+}
+
+/// Never allocate a replacement slot if the original GET has expired.
+pub(crate) async fn adopt(db: &mut PgConnection, id: Uuid) -> sqlx::Result<bool> {
+    let change = sqlx::query(
+        "UPDATE playback_slots SET play_session_id=id,
+             expires_at=clock_timestamp()+interval '90 seconds'
+         WHERE id=$1 AND play_session_id IS NULL AND expires_at>clock_timestamp()",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(change.rows_affected() == 1)
 }
 
 /// Caller holds the account, source and (if provided) playback ID locks.

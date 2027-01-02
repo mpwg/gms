@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{sessions, validation};
+use crate::{authorization, sessions, validation};
 
 pub(super) fn routes() -> Router<PgPool> {
     Router::new()
@@ -137,7 +137,8 @@ async fn image(
     uri: Uri,
     path: Result<Path<ImagePath>, PathRejection>,
 ) -> HttpResult<Response> {
-    let session = sessions::current(&pool, &headers).await?;
+    let auth = authorization::media(&headers, &uri, authorization::Media::Image)?;
+    let session = sessions::from_credentials(&pool, &auth).await?;
     let Path(path) = path.map_err(|_| StatusCode::BAD_REQUEST)?;
     let (item, kind) = target(&path)?;
     let variant = Variant::parse(&path, &uri)?;

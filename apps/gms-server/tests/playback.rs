@@ -48,6 +48,8 @@ mod long_episode;
 )]
 #[path = "../../../xtask/src/bin/long_movie/movie.rs"]
 mod long_movie;
+#[path = "playback/media_urls.rs"]
+mod media_urls;
 #[path = "playback/slots.rs"]
 mod slots;
 #[path = "playback/subtitle_delivery.rs"]
@@ -933,6 +935,75 @@ async fn add_episode(pool: &PgPool, client: &Library, bytes: &[u8]) -> (TempDir,
     )
     .await;
     (dir, episode, file)
+}
+
+// #6. Plezy 2.26.0 Linux opens the account-scoped detail before PlaybackInfo.
+// Jellyfin 12.4.0 returns the same MKV source on both detail paths.
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn plezy_episode_details_include_tracks_without_starting_playback(pool: PgPool) {
+    let c = Library::new(&pool, "mp4").await;
+    let (_dir, episode, file) = add_episode(&pool, &c, &long_episode::build()).await;
+    let path = format!("/Items/{}", episode.simple());
+    let legacy = format!(
+        "/Users/{}{path}?Fields=MediaSources,MediaStreams",
+        c.user.simple()
+    );
+    let body = c.get_json(&legacy).await;
+    assert_eq!(body, c.get_json(&path).await);
+    assert_eq!(body["Type"], "Episode");
+    let source = &body["MediaSources"][0];
+    assert_eq!(source["Id"], file.simple().to_string());
+    assert_eq!(source["Container"], "mkv");
+    assert_eq!(source["DefaultAudioStreamIndex"], 1);
+    assert_eq!(source["SupportsDirectPlay"], true);
+    assert_eq!(source["RunTimeTicks"], 19_200_000_000_i64);
+    assert_eq!(source["MediaStreams"], body["MediaStreams"]);
+    assert!(source.get("Path").is_none());
+    assert!(body.get("PlaySessionId").is_none());
+    check_avc_aac(source, 32);
+    let (sessions, slots): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM playback_sessions), (SELECT count(*) FROM playback_slots)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((sessions, slots), (0, 0));
+    let info = c.get_json(&format!("{path}/PlaybackInfo")).await;
+    assert_eq!(body["MediaSources"], info["MediaSources"]);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn plezy_item_details_require_owner_and_current_movie_grant(pool: PgPool) {
+    let c = Library::new(&pool, "mp4").await;
+    let item = format!("/Items/{}", c.item.simple());
+    let path = format!("/Users/{}{item}", c.user.simple());
+    for spoof in [
+        format!("/Users/{}{item}", c.admin),
+        format!("{path}?UserId={}", c.admin),
+    ] {
+        assert_eq!(
+            c.read("GET", &spoof, None, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let movie = c.get_json(&path).await;
+    assert_eq!(
+        movie["MediaSources"][0]["Id"],
+        c.source.simple().to_string()
+    );
+    assert!(
+        movie["MediaSources"][0]
+            .get("DefaultAudioStreamIndex")
+            .is_none()
+    );
+    accounts::set_grant(&pool, c.admin, c.user, c.library, false)
+        .await
+        .unwrap();
+    let (status, _, bytes) = c.read("GET", &path, None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(bytes, c.read("GET", &item, None, None).await.2);
 }
 
 // #6 T2, Jellyfin 12.4.0 with the original 32-minute Matroska episode.

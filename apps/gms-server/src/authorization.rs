@@ -5,7 +5,7 @@
 use std::{borrow::Cow, collections::HashSet};
 
 use crate::ApiResult;
-use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
+use axum::http::{HeaderMap, StatusCode, Uri, header::AUTHORIZATION};
 use gms_store::api_keys::{self, MasterKey};
 use percent_encoding::percent_decode_str;
 use sqlx::PgPool;
@@ -21,15 +21,73 @@ pub(crate) struct Authorization {
 
 /// Missing credentials are allowed on public routes. Malformed ones always fail.
 pub(crate) fn parse(headers: &HeaderMap) -> Result<Authorization, StatusCode> {
+    credentials(headers, None)
+}
+
+fn credentials(
+    headers: &HeaderMap,
+    query_token: Option<String>,
+) -> Result<Authorization, StatusCode> {
+    let auth = Authorization {
+        token: query_token,
+        ..Authorization::default()
+    };
     let mut values = headers.get_all(AUTHORIZATION).into_iter();
     let Some(header) = values.next() else {
-        return Ok(Authorization::default());
+        return Ok(auth);
     };
     if values.next().is_some() {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let value = header.to_str().map_err(|_| StatusCode::UNAUTHORIZED)?;
-    parse_credentials(value).ok_or(StatusCode::UNAUTHORIZED)
+    parse_credentials(value, auth).ok_or(StatusCode::UNAUTHORIZED)
+}
+
+pub(crate) enum Media {
+    Image,
+    Video,
+}
+
+/// Plezy sends the session token in media URLs. Only media byte handlers
+/// opt in. Legacy headers can confirm a token but never supply one.
+pub(crate) fn media(
+    headers: &HeaderMap,
+    uri: &Uri,
+    kind: Media,
+) -> Result<Authorization, StatusCode> {
+    let expected = match kind {
+        Media::Image => "api_key",
+        Media::Video => "ApiKey",
+    };
+    let mut query_token = None;
+    let mut device_in_query = false;
+    for (name, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
+        if matches!(name.as_ref(), "deviceId" | "DeviceId") && !value.is_empty() {
+            device_in_query = true;
+        }
+        if !name.eq_ignore_ascii_case("api_key") && !name.eq_ignore_ascii_case("ApiKey") {
+            continue;
+        }
+        if name != expected
+            || query_token.is_some()
+            || value.len() != 64
+            || !value.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        query_token = Some(value.into_owned());
+    }
+    // The video handler checks the query device against the resolved login.
+    // A header device is checked by the session store.
+    let require_device = matches!(kind, Media::Video) && query_token.is_some() && !device_in_query;
+    let auth = credentials(headers, query_token)?;
+    if require_device && auth.device_id.is_none() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let token = auth.token.as_deref().ok_or(StatusCode::UNAUTHORIZED)?;
+    check_copy(headers, "x-emby-token", token)?;
+    check_copy(headers, "x-mediabrowser-token", token)?;
+    Ok(auth)
 }
 
 /// The built-in manager integrations duplicate the same token. Reject
@@ -37,7 +95,12 @@ pub(crate) fn parse(headers: &HeaderMap) -> Result<Authorization, StatusCode> {
 pub(crate) fn integration(headers: &HeaderMap) -> Result<Authorization, StatusCode> {
     let auth = parse(headers)?;
     let token = auth.token.as_deref().ok_or(StatusCode::UNAUTHORIZED)?;
-    let mut copies = headers.get_all("x-mediabrowser-token").iter();
+    check_copy(headers, "x-mediabrowser-token", token)?;
+    Ok(auth)
+}
+
+fn check_copy(headers: &HeaderMap, name: &str, token: &str) -> Result<(), StatusCode> {
+    let mut copies = headers.get_all(name).iter();
     if copies
         .next()
         .is_some_and(|v| v.as_bytes() != token.as_bytes())
@@ -45,7 +108,7 @@ pub(crate) fn integration(headers: &HeaderMap) -> Result<Authorization, StatusCo
     {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    Ok(auth)
+    Ok(())
 }
 
 pub(super) async fn application_id(
@@ -63,12 +126,12 @@ pub(super) async fn application_id(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
-fn parse_credentials(value: &str) -> Option<Authorization> {
+fn parse_credentials(value: &str, mut auth: Authorization) -> Option<Authorization> {
     let (scheme, mut rest) = value.trim().split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("MediaBrowser") {
         return None;
     }
-    let mut auth = Authorization::default();
+    let has_query_token = auth.token.is_some();
     let mut seen = HashSet::new();
     loop {
         let (key, input) = rest.split_once('=')?;
@@ -87,8 +150,17 @@ fn parse_credentials(value: &str) -> Option<Authorization> {
             "Version" => auth.version = Some(value),
             "Device" => auth.device = Some(value),
             "DeviceId" => auth.device_id = Some(value),
-            "Token" if value.trim().is_empty() => return None,
+            "Token"
+                if value.trim().is_empty() || auth.token.as_ref().is_some_and(|t| t != &value) =>
+            {
+                return None;
+            }
             "Token" => auth.token = Some(value),
+            _ if has_query_token
+                && (key.eq_ignore_ascii_case("Token") || key.eq_ignore_ascii_case("DeviceId")) =>
+            {
+                return None;
+            }
             _ => {}
         }
         if tail.is_empty() {

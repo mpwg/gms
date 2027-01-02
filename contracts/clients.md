@@ -46,3 +46,53 @@ on a 32-minute MKV episode saved at eight minutes. Selecting the episode
 on `0397eda` failed with “The server returned no playable media sources”.
 The user-scoped item request returned 404 before any PlaybackInfo request.
 Audio output, cross-client resume and hardware decoding remain unverified.
+
+## Plezy media requests
+
+With the same regular account, Jellyfin 12.4.0 returned identical JSON for
+`GET /Users/{userId}/Items/{itemId}?Fields=MediaSources,MediaStreams` and
+`GET /Items/{itemId}` for the synthetic 32-minute MKV. Both included a
+file source, AVC video, default AAC audio at index 1 and the same two
+streams at the top level. GMS omits physical paths. Fetching details
+must not reserve a playback session.
+
+Plezy 2.26.0 on Wayland requested this sequence from GMS. Each row
+describes a separate check. All byte requests used the current session
+without an Authorization header. Never record the credential values.
+
+| Request | Expected result |
+| --- | --- |
+| Item Primary or Backdrop/0 with `api_key`, `maxWidth` and `maxHeight` | HTTP 200 on available art. Test images are solid gray. |
+| Account-scoped episode detail, then POST PlaybackInfo | One source with a matching ID and container. |
+| GET video stream with a byte range, `Static=true`, `ApiKey`, `DeviceId`, `Container` and `MediaSourceId` | HTTP 206 with original bytes. Accept the MP4 container list only for MP4. |
+
+After adding detail support the initial MKV range returned 401. With URL
+session handling the same app displayed the synthetic pattern at 8:00
+and sought to the middle. Both ranges returned 206 and the image reads
+returned 200. Start and stop initially returned 400. A read from a
+separate session still showed 8:00 after the player stopped at 16:04.
+
+The eight-minute MP4 initially failed with a 404. Plezy echoed the whole
+`mov,mp4,m4a,3gp,3g2,mj2` value in the stream query. Accepting that exact
+list for MP4 produced a 206 and the amber picture at the expected 4:00.
+These two media tests used the same Plezy installation.
+
+The [video tests](../apps/gms-server/tests/playback/media_urls.rs) and
+[image tests](../apps/gms-server/tests/posters/query.rs) cover byte
+identity, missing or conflicting credentials, revocation and grant changes.
+
+## Playback reports without PlaySessionId
+
+Plezy 2.26.0 Linux sent `ItemId`, `MediaSourceId` and `PositionTicks` but
+omitted `PlaySessionId` in its Direct Play reports, despite receiving an ID
+in PlaybackInfo. On GMS 0.1.0 with PostgreSQL 19.0, resume the 32-minute
+MKV at 8:00, seek to the middle, pause and exit. On the corrected server
+start, progress and stop returned HTTP 204. The stop reported 9,630,000,000
+ticks (16:03). The first `GET /UserItems/Resume` from a separate session
+for the same account returned exactly that value. The MP4 remained at
+2,400,000,000 ticks (4:00). Plezy displayed 16 minutes left on the episode.
+
+This was a real player and an independent HTTP reader. Handoff to Infuse
+remains open. The [slot tests](../crates/gms-store/tests/slots.rs) cover
+concurrent starts, expiry, an incorrect login, a superseded player and
+explicitly identified streams. See the [limits of implicit matching](../docs/development.md#streaming-limits).

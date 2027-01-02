@@ -10,6 +10,8 @@
 mod edit;
 #[path = "support/images.rs"]
 mod images;
+#[path = "posters/query.rs"]
+mod query;
 #[path = "posters/variants.rs"]
 mod variants;
 
@@ -56,7 +58,8 @@ async fn request(
         .oneshot(request.body(Body::empty()).unwrap())
         .await
         .unwrap();
-    assert_eq!(response.status(), expected, "{method} {path}");
+    let route = path.split('?').next().unwrap();
+    assert_eq!(response.status(), expected, "{method} {route}");
     let (parts, body) = response.into_parts();
     let bytes = to_bytes(body, 1024).await.unwrap();
     if method == "HEAD" {
