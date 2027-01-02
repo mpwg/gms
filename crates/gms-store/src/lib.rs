@@ -5,12 +5,14 @@ use uuid::Uuid;
 
 pub mod accounts;
 pub mod activation;
+pub mod active_sessions;
 pub mod administration;
 pub mod api_keys;
 pub mod artwork;
 pub mod browse;
 mod candidates;
 pub mod catalog;
+pub mod client_profile;
 pub mod collections;
 pub mod devices;
 pub mod display_preferences;

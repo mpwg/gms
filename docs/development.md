@@ -58,6 +58,21 @@ playback history and browser sessions. If two accounts use the same
 external ID, select the exact account and session under **Users** instead.
 See the [reference comparison](../contracts/reference/accounts.md#device-management).
 
+### Client sessions
+
+`GET /Sessions` lists the current account's live API logins. Administrators
+can see all accounts. Filter by `deviceId` or restrict results to a
+positive number of `activeWithinSeconds`. Activity includes sign-in,
+capability reports and playback check-ins.
+
+POST `/Sessions/Capabilities` with query parameters or send a JSON object
+to `/Sessions/Capabilities/Full`. Omit `id` to replace the current login's
+report. An explicit session ID must identify a live login on the same
+account. GMS stores up to 64 KiB of normalized JSON per session. A
+reported profile grants no permissions and cannot enable a server codec.
+Remote commands are still in development. See the
+[two-device comparison](../contracts/reference/accounts.md#session-capabilities).
+
 ### Account directory
 
 Use `GET /Users` or `GET /Users/{userId}` to read account profiles.

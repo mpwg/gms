@@ -104,6 +104,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .merge(policy::routes())
         .merge(progress::routes())
         .merge(quick_connect::routes())
+        .merge(sessions::active::routes())
         .merge(sessions::directory::routes())
         .merge(sessions::password::routes())
         .merge(user_data::routes())

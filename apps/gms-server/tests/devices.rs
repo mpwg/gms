@@ -14,6 +14,9 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "devices/sessions.rs"]
+mod sessions;
+
 async fn call(
     app: &Router,
     request: Builder,

@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+pub(super) mod active;
+mod capabilities;
 pub(super) mod directory;
 mod manage;
 pub(super) mod password;

@@ -240,6 +240,47 @@ See the [HTTP cases](../../apps/gms-server/tests/devices.rs) and
 Session commands and capabilities are tracked in
 [#91](https://github.com/mpwg/gms/issues/91).
 
+## Session capabilities
+
+Use two independent devices A and B on one ordinary account, plus a
+separate administrator. On unmodified Jellyfin 12.4.0 and GMS 0.1.0,
+compare the IDs in the login results with `GET /Sessions`. Both returned
+200, scoped the regular account to its own devices and let the administrator
+see both. The `deviceId` filter matched case-insensitively. A positive
+`activeWithinSeconds` filtered older activity. Zero and negative values
+did not. Malformed seconds and controller UUIDs produced 400 with a
+separate field error for each. All three routes returned 401 anonymously.
+
+- POST `/Sessions/Capabilities` accepts repeated and comma-separated lists,
+  preserves duplicates and skips unknown names. Invalid booleans return
+  400. A successful report returns 204. An empty query restores empty
+  lists, media control off and persistent identifiers on.
+- POST `/Sessions/Capabilities/Full` replaces the report from a JSON
+  object. An empty object defaults both booleans to false. Unknown list
+  entries, invalid profile enums and a null document returned 400.
+  Missing media type returned 415. An unknown session ID on either
+  route returned plain text 404. A valid report returned 204.
+- Report video and audio on A with `SupportsMediaControl=true`. The
+  readback kept that value inside `Capabilities`. Without a command
+  channel, both top-level control flags remained false. B's report and
+  the initial device info stayed unchanged. Addressing B by session ID
+  from A changed only B. The administrator's device label appeared in
+  the session list. A replacement login starts with fresh capabilities
+  in GMS.
+
+The paired run matched status and content type or its absence on 82
+requests. Of these, 56 returned JSON. Compare the selected devices,
+normalized profile fields and error keys, resolving local IDs separately
+and omitting activity timestamps and network addresses. GMS never sends
+the remote endpoint. It permits capability changes only within one
+account. GMS bounds the input and stored document to 64 KiB each and
+each profile list to 256 entries. Play state, queues, session lifetimes
+and control while connected require separate checks.
+
+See the [HTTP cases](../../apps/gms-server/tests/devices/sessions.rs),
+[profile cases](../../crates/gms-store/src/client_profile.rs) and
+[database cases](../../crates/gms-store/tests/active_sessions.rs).
+
 ## Quick Connect
 
 Use the [Jellyfin flow](https://jellyfin.org/docs/general/server/quick-connect/)
