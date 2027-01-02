@@ -26,6 +26,7 @@ use uuid::Uuid;
 mod admission;
 mod fragments;
 mod profile;
+mod segments;
 mod subtitles;
 
 const MP4_CONTAINERS: &str = "mov,mp4,m4a,3gp,3g2,mj2";
@@ -34,6 +35,10 @@ pub fn routes() -> Router<PgPool> {
     Router::new()
         .merge(fragments::routes())
         .merge(subtitles::routes())
+        .route(
+            "/MediaSegments/{itemId}",
+            get(segments::get).layer(axum::middleware::map_response(crate::browse::catalog_error)),
+        )
         .route("/Items/{itemId}/PlaybackInfo", get(info).post(posted))
         .route("/Videos/{itemId}/{stream}", get(video).head(video))
 }

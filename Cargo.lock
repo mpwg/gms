@@ -1053,6 +1053,7 @@ dependencies = [
  "chrono",
  "ed25519-dalek",
  "futures-util",
+ "getrandom 0.4.4",
  "gms-auth",
  "gms-files",
  "gms-store",

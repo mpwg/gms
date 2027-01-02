@@ -11,6 +11,7 @@ publish.workspace = true
 axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
 base64ct = { version = "1.8.3", features = ["alloc"] }
 futures-util = { version = "0.3.34", default-features = false }
+getrandom = "0.4.4"
 gms-auth.workspace = true
 gms-files = { path = "../../crates/gms-files" }
 gms-store = { path = "../../crates/gms-store" }

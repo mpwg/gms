@@ -23,6 +23,7 @@ pub mod library_titles;
 pub mod limits;
 pub mod managed;
 pub mod managed_lookup;
+pub mod media_segments;
 pub mod metadata;
 pub mod migration;
 pub mod next_up;

@@ -8,6 +8,7 @@ mod admin;
 mod api_keys;
 mod artwork_admin;
 mod authorization;
+mod bitrate_test;
 mod browse;
 mod browser;
 mod console;
@@ -71,6 +72,10 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .route("/Users/Me", get(sessions::profile))
         .route("/Users/New", post(sessions::create_user))
         .route("/Sessions/Logout", post(sessions::logout))
+        .route(
+            "/Playback/BitrateTest",
+            get(bitrate_test::probe).layer(map_response(admin::no_store)),
+        )
         .route(
             "/Startup/Configuration",
             get(startup::configuration).post(startup::configure),

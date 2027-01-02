@@ -56,6 +56,10 @@ Audio output, cross-client resume and hardware decoding remain unverified.
 
 ## Plezy media requests
 
+The player also requested [media segments](reference/playback.md#media-segments).
+The original GMS response was 404 on an episode without markers. Jellyfin
+returned an empty page. The populated-marker checks use synthetic data.
+
 With the same regular account, Jellyfin 12.4.0 returned identical JSON for
 `GET /Users/{userId}/Items/{itemId}?Fields=MediaSources,MediaStreams` and
 `GET /Items/{itemId}` for the synthetic 32-minute MKV. Both included a

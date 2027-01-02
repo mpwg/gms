@@ -48,6 +48,7 @@ The [ratings and display preferences comparison](preferences.md) uses
 two accounts with separate viewing histories and the same client name.
 The [item image checks](artwork.md) compare poster replacement, original
 dimensions, request headers and image selection.
+The [playback checks](playback.md) cover media segment filters and bandwidth probes.
 
 The [reference trace](jellyfin-12.4.json) combines selected JSON fields and
 headers from repeated HTTP observations of the unmodified Linux arm64

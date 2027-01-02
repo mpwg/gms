@@ -780,6 +780,21 @@ The [playback tests](../apps/gms-server/tests/playback.rs) show how to scan
 the [generated media](../contracts/reference/README.md), assign editions,
 log in and read the original bytes with a disposable database.
 
+## Media segments and bandwidth probes
+
+Clients can read intro, credits and other timed ranges from
+`GET /MediaSegments/{itemId}`. Use `includeSegmentTypes=Intro,Outro` to
+filter the default file. An administrator can import ranges with the
+Rust function `gms_store::media_segments::replace`. Each batch replaces
+the markers for one item, edition and file. A missing grant hides the
+item. An accessible file without markers returns an empty page.
+
+An authenticated `GET /Playback/BitrateTest` returns random bytes.
+Use the actual response length to estimate throughput. The
+[probe sizes](../contracts/reference/playback.md#bandwidth-probe) round
+up to a power of two with a 16-byte minimum. The server generates at
+most 64 KiB per frame. Neither read reserves a playback slot.
+
 ## Media worker
 
 The worker indexes one [supported Matroska
