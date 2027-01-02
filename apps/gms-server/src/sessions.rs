@@ -194,10 +194,20 @@ async fn login(
         id: auth.device_id.as_deref().ok_or(StatusCode::BAD_REQUEST)?,
         name: auth.device.as_deref().unwrap_or_default(),
     };
-    let login = sessions::authenticate(&pool, &dto.username, dto.pw, device)
+    let client = sessions::Client {
+        device,
+        app_name: auth.client.as_deref().unwrap_or_default(),
+        app_version: auth.version.as_deref().unwrap_or_default(),
+    };
+    let login = sessions::authenticate(&pool, &dto.username, dto.pw, client)
         .await
         .map_err(session_status)?;
     login_response(&pool, &auth, login).await
+}
+
+pub(super) fn initial_capabilities() -> Value {
+    json!({"PlayableMediaTypes":[],"SupportedCommands":[],
+        "SupportsMediaControl":false,"SupportsPersistentIdentifier":true})
 }
 
 pub(super) async fn login_response(
@@ -215,19 +225,18 @@ pub(super) async fn login_response(
             "UserName":current.name,
             "ServerId":current.server_id,
             "DeviceId":session.external_id,
-            "DeviceName":session.device_name,
+            "DeviceName":login.custom_device_name.as_ref().unwrap_or(&session.device_name),
             "Client":auth.client,
             "ApplicationVersion":auth.version,
             "IsActive":true,
-            "HasCustomDeviceName":false,
+            "HasCustomDeviceName":login.custom_device_name.is_some(),
             "LastActivityDate":current.last_activity_date,
             "PlayState":{"CanSeek":false,"IsPaused":false,"IsMuted":false,
                 "RepeatMode":"RepeatNone","PlaybackOrder":"Default"},
             "AdditionalUsers":[],"NowPlayingQueue":[],
             "PlayableMediaTypes":[],"SupportedCommands":[],
             "SupportsMediaControl":false,"SupportsRemoteControl":false,
-            "Capabilities":{"PlayableMediaTypes":[],"SupportedCommands":[],
-                "SupportsMediaControl":false,"SupportsPersistentIdentifier":true},
+            "Capabilities":initial_capabilities(),
         },
         "ServerId":current.server_id,
         "AccessToken":login.token,

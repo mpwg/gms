@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+mod legacy_login;
+
 use gms_store::{
     accounts::{
         AccountError, Role, create_pending_user, create_user, delete_user, set_role, setup_admin,
@@ -182,11 +184,11 @@ async fn configuration_replaces_previous_values_even_before_first_login(
 ) -> sqlx::Result<()> {
     let migrations = sqlx::migrate!();
     migrations.run_to(50, &pool).await?;
-    let admin = owner(&pool).await;
-    let user = create_pending_user(&pool, admin.user_id, "Alex")
-        .await
-        .unwrap();
+    let owner = setup_admin(&pool, "Owner", PASSWORD.into()).await.unwrap();
+    let login = legacy_login::insert(&pool, owner, "tv", "Den").await;
+    let user = create_pending_user(&pool, owner, "Alex").await.unwrap();
     migrations.run(&pool).await?;
+    let admin = login.assert_upgraded(&pool, &[]).await;
     let pending = || async {
         sessions::directory(&pool, &admin, Some(user), None)
             .await

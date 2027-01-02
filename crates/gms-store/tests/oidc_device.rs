@@ -4,6 +4,8 @@
 //! QuickConnectResult. GMS accepts the linked issuer and subject as
 //! approval. Only the requesting client receives a session at exchange.
 
+mod legacy_login;
+
 use gms_store::{
     accounts::{self, Role},
     oidc::{self, Identity, authorize_device},
@@ -141,7 +143,7 @@ async fn upgrade_preserves_pending_and_approved_requests_and_existing_links(pool
     let migrations = sqlx::migrate!();
     migrations.run_to(44, &pool).await.unwrap();
     let (owner, user) = setup(&pool).await;
-    let admin = login(&pool, "Alex").await;
+    let admin = legacy_login::insert(&pool, owner, "phone", "Phone").await;
     let approved = "a".repeat(64);
     let pending = "b".repeat(64);
     sqlx::query(
@@ -152,12 +154,13 @@ async fn upgrade_preserves_pending_and_approved_requests_and_existing_links(pool
     )
     .bind(gms_auth::token_digest(&approved).as_slice())
     .bind(gms_auth::token_digest(&pending).as_slice())
-    .bind(admin.session.id)
+    .bind(admin.id)
     .execute(&pool)
     .await
     .unwrap();
 
     migrations.run(&pool).await.unwrap();
+    admin.assert_upgraded(&pool, &[]).await;
     assert!(state(&pool, &approved).await.unwrap().authenticated);
     assert!(!state(&pool, &pending).await.unwrap().authenticated);
     let first = exchange(&pool, &approved, TV).await.unwrap();

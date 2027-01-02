@@ -43,6 +43,23 @@ the previous token for that account and device. Other devices keep their
 sessions. Tokens expire after 30 days. The reported API version identifies the
 contract target. Full compatibility is still under test.
 
+### Device management
+
+Use an administrator API token to list active clients with `GET /Devices`.
+Use an external device ID as the `id` query parameter on
+`GET /Devices/Info` and `GET /Devices/Options`. POST
+`{"CustomName":"Den"}` to the options URL to assign a display name or
+`{}` to clear it. A name belongs to the external ID across sign-ins.
+Options return 404 until first saved. Client names and versions on
+pre-upgrade logins stay empty until the client signs in again.
+
+`DELETE /Devices?id=...` revokes the API login. It preserves saved names,
+playback history and browser sessions. If two accounts use the same
+external ID, select the exact account and session under **Users** instead.
+See the [reference comparison](../contracts/reference/accounts.md#device-management).
+
+### Account directory
+
 Use `GET /Users` or `GET /Users/{userId}` to read account profiles.
 Administrators can see pending, active and disabled accounts. Other
 users can read only their own profile. All GMS accounts are hidden

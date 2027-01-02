@@ -8,14 +8,10 @@ use uuid::Uuid;
 
 use crate::{
     accounts::Role,
-    sessions::{self, Device, Login, Session},
+    sessions::{self, Login, Session},
 };
 
-pub struct Client<'a> {
-    pub app_name: &'a str,
-    pub app_version: &'a str,
-    pub device: Device<'a>,
-}
+pub use crate::sessions::Client;
 
 #[derive(sqlx::FromRow)]
 pub struct Challenge {
@@ -299,7 +295,7 @@ pub async fn exchange(
     if consumed.rows_affected() != 1 {
         return Err(QuickError::NotFound);
     }
-    let login = sessions::issue_login(&mut tx, user, name, role, client.device)
+    let login = sessions::issue_login(&mut tx, user, name, role, client)
         .await
         .map_err(|_| QuickError::Unavailable)?;
     tx.commit().await?;

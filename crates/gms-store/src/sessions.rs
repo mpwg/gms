@@ -13,6 +13,23 @@ pub struct Device<'a> {
     pub name: &'a str,
 }
 
+/// Device and optional client metadata supplied by the app at sign-in.
+pub struct Client<'a> {
+    pub app_name: &'a str,
+    pub app_version: &'a str,
+    pub device: Device<'a>,
+}
+
+impl<'a> From<Device<'a>> for Client<'a> {
+    fn from(device: Device<'a>) -> Self {
+        Self {
+            device,
+            app_name: "",
+            app_version: "",
+        }
+    }
+}
+
 impl Device<'_> {
     pub(crate) fn validate(&self) -> Result<(), SessionError> {
         if self.id.trim().is_empty() || self.id.contains('\0') || self.name.contains('\0') {
@@ -115,6 +132,7 @@ pub async fn directory(
 /// Present the secret token to the client once and omit it from logs.
 pub struct Login {
     pub session: Session,
+    pub custom_device_name: Option<String>,
     pub token: String,
 }
 
@@ -179,30 +197,42 @@ pub async fn authenticate_admin(
         id: &id,
         name: "GMS Administration",
     };
-    password_login(pool, username, password, device, Channel::AdminBrowser).await
+    password_login(
+        pool,
+        username,
+        password,
+        device.into(),
+        Channel::AdminBrowser,
+    )
+    .await
 }
 
 /// Replaces the account's session on this device with a new 30-day session.
 ///
 /// # Errors
 /// Rejects invalid device information, disabled accounts and invalid credentials.
-pub async fn authenticate(
+pub async fn authenticate<'a>(
     pool: &PgPool,
     username: &str,
     password: String,
-    device: Device<'_>,
+    client: impl Into<Client<'a>>,
 ) -> Result<Login, SessionError> {
-    password_login(pool, username, password, device, Channel::Api).await
+    password_login(pool, username, password, client.into(), Channel::Api).await
 }
 
 async fn password_login(
     pool: &PgPool,
     username: &str,
     password: String,
-    device: Device<'_>,
+    client: Client<'_>,
     channel: Channel,
 ) -> Result<Login, SessionError> {
-    device.validate()?;
+    client.device.validate()?;
+    for value in [client.app_name, client.app_version] {
+        if value.chars().count() > 256 || value.chars().any(char::is_control) {
+            return Err(SessionError::InvalidDevice);
+        }
+    }
     let (mut tx, account) = password_transaction(pool, username, password).await?;
     if channel == Channel::AdminBrowser && account.role != Role::Admin {
         return Err(SessionError::Forbidden);
@@ -212,7 +242,7 @@ async fn password_login(
         account.user_id,
         account.username,
         account.role,
-        device,
+        client,
         channel,
     )
     .await?;
@@ -270,14 +300,14 @@ pub(crate) async fn password_transaction(
 
 /// Issue an API session in the caller's transaction after it has verified and
 /// locked the active account and its sign-in method.
-pub(crate) async fn issue_login(
+pub(crate) async fn issue_login<'a>(
     db: &mut sqlx::PgConnection,
     user_id: Uuid,
     username: String,
     role: Role,
-    device: Device<'_>,
+    client: impl Into<Client<'a>>,
 ) -> Result<Login, SessionError> {
-    issue(db, user_id, username, role, device, Channel::Api).await
+    issue(db, user_id, username, role, client.into(), Channel::Api).await
 }
 
 async fn issue(
@@ -285,16 +315,25 @@ async fn issue(
     user_id: Uuid,
     username: String,
     role: Role,
-    device: Device<'_>,
+    client: Client<'_>,
     channel: Channel,
 ) -> Result<Login, SessionError> {
-    let device_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO devices (user_id, external_id, name) VALUES ($1, $2, $3)
-         ON CONFLICT (user_id, external_id) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+    let Client {
+        device,
+        app_name,
+        app_version,
+    } = client;
+    let browser = channel == Channel::AdminBrowser;
+    let (device_id, custom_device_name): (Uuid, Option<String>) = sqlx::query_as(
+        "INSERT INTO devices (user_id, external_id, name, admin_browser) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (user_id, external_id, admin_browser)
+         DO UPDATE SET name = EXCLUDED.name
+         RETURNING id, (SELECT custom_name FROM device_options WHERE external_id=$2 AND NOT $4)",
     )
     .bind(user_id)
     .bind(device.id)
     .bind(device.name)
+    .bind(browser)
     .fetch_one(&mut *db)
     .await?;
     // The device upsert holds the row lock until commit. Concurrent logins for
@@ -308,22 +347,19 @@ async fn issue(
     .execute(&mut *db)
     .await?;
     let token = issue_token()?;
-    let insert = match channel {
-        Channel::Api => {
-            "INSERT INTO sessions (user_id, device_id, token_digest, expires_at)
-             VALUES ($1, $2, $3, now() + interval '30 days') RETURNING id"
-        }
-        Channel::AdminBrowser => {
-            "INSERT INTO sessions (user_id, device_id, token_digest, admin_browser, expires_at)
-             VALUES ($1, $2, $3, true, now() + interval '8 hours') RETURNING id"
-        }
-    };
-    let id = sqlx::query_scalar(insert)
-        .bind(user_id)
-        .bind(device_id)
-        .bind(channel.digest(&token).as_slice())
-        .fetch_one(&mut *db)
-        .await?;
+    let id = sqlx::query_scalar(
+        "INSERT INTO sessions(user_id, device_id, token_digest, admin_browser, expires_at, app_name, app_version)
+         VALUES ($1, $2, $3, $4, now() + CASE WHEN $4 THEN interval '8 hours' ELSE interval '30 days' END,
+                 $5, $6) RETURNING id",
+    )
+    .bind(user_id)
+    .bind(device_id)
+    .bind(channel.digest(&token).as_slice())
+    .bind(browser)
+    .bind(app_name)
+    .bind(app_version)
+    .fetch_one(&mut *db)
+    .await?;
     let session = Session {
         id,
         user_id,
@@ -333,7 +369,11 @@ async fn issue(
         external_id: device.id.to_owned(),
         device_name: device.name.to_owned(),
     };
-    Ok(Login { session, token })
+    Ok(Login {
+        session,
+        custom_device_name,
+        token,
+    })
 }
 
 fn presented_digest(

@@ -12,6 +12,7 @@ mod bitrate_test;
 mod browse;
 mod browser;
 mod console;
+mod devices;
 mod direct;
 mod display_preferences;
 mod hls;
@@ -92,6 +93,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .merge(artwork_admin::routes())
         .merge(browse::routes(&pool))
         .merge(console::routes())
+        .merge(devices::routes())
         .merge(display_preferences::routes())
         .merge(identification::routes())
         .merge(limits::routes())

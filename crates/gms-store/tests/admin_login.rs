@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+mod legacy_login;
+
 use gms_store::{
     accounts::{AccountError, Role, create_user, set_role, setup_admin},
     policy::{self, Grants, Update},
@@ -22,29 +24,25 @@ async fn setup(pool: &PgPool) -> Uuid {
 async fn upgrade_keeps_existing_api_sessions_out_of_the_browser_channel(pool: PgPool) {
     let migrations = sqlx::migrate!();
     migrations.run_to(33, &pool).await.unwrap();
-    setup(&pool).await;
+    let owner = setup(&pool).await;
+    let library = sqlx::query_scalar(
+        "WITH library AS (
+             INSERT INTO libraries(name, kind) VALUES ('Cinema', 'movies') RETURNING id
+         )
+         INSERT INTO library_grants(user_id, library_id)
+         SELECT $1, id FROM library RETURNING library_id",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let id = format!("gms-admin-{}", Uuid::new_v4());
-    let device = Device {
-        id: &id,
-        name: "GMS Administration",
-    };
-    let api = authenticate(&pool, "Admin", PASSWORD.into(), device)
-        .await
-        .unwrap();
-    let tv = Device {
-        id: "tv",
-        name: "Screen",
-    };
-    let player = authenticate(&pool, "Admin", PASSWORD.into(), tv)
-        .await
-        .unwrap();
+    let api = legacy_login::insert(&pool, owner, &id, "GMS Administration").await;
+    let player = legacy_login::insert(&pool, owner, "tv", "Screen").await;
 
     migrations.run(&pool).await.unwrap();
     for login in [api, player] {
-        let session = resolve(&pool, &login.token, Some(&login.session.external_id))
-            .await
-            .unwrap();
-        assert_eq!(session.id, login.session.id);
+        login.assert_upgraded(&pool, &[library]).await;
         unauthorized(resolve_admin(&pool, &login.token).await);
     }
 }
@@ -52,6 +50,57 @@ async fn upgrade_keeps_existing_api_sessions_out_of_the_browser_channel(pool: Pg
 #[track_caller]
 fn unauthorized<T>(result: Result<T, SessionError>) {
     assert!(matches!(result, Err(SessionError::Unauthorized)));
+}
+
+// #91. A client can supply the same external ID as a GMS administration browser.
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn browser_and_api_logins_replace_only_their_own_channel(pool: PgPool) {
+    setup(&pool).await;
+    let id = Uuid::new_v4();
+    let external = format!("gms-admin-{id}");
+    let browser = || authenticate_admin(&pool, "Admin", PASSWORD.into(), id);
+    let api = |name| {
+        authenticate(
+            &pool,
+            "Admin",
+            PASSWORD.into(),
+            Device {
+                id: &external,
+                name,
+            },
+        )
+    };
+
+    let first_browser = browser().await.unwrap();
+    let first_api = api("Player").await.unwrap();
+    let kept = resolve_admin(&pool, &first_browser.token)
+        .await
+        .expect("API login must leave the browser signed in");
+    assert_eq!(kept.id, first_browser.session.id);
+    assert_eq!(kept.device_name, "GMS Administration");
+
+    let next_api = api("Den").await.unwrap();
+    unauthorized(resolve(&pool, &first_api.token, Some(&external)).await);
+    let kept = resolve_admin(&pool, &first_browser.token)
+        .await
+        .expect("API replacement must leave the browser signed in");
+    assert_eq!(kept.device_name, "GMS Administration");
+
+    let next_browser = browser().await.unwrap();
+    unauthorized(resolve_admin(&pool, &first_browser.token).await);
+    let kept = resolve(&pool, &next_api.token, Some(&external))
+        .await
+        .expect("browser replacement must leave the API client signed in");
+    assert_eq!(kept.id, next_api.session.id);
+    assert_eq!(kept.device_name, "Den");
+    let listed = gms_store::devices::list(&pool, &kept, None, Some(&external))
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "Den");
+    let current = resolve_admin(&pool, &next_browser.token).await.unwrap();
+    assert_eq!(current.device_name, "GMS Administration");
 }
 
 #[sqlx::test]

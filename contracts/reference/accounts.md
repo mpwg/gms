@@ -68,9 +68,8 @@ The product and authentication provider names identify GMS. The local
 address is advertised for a concrete listen address only. Account
 preferences start with defaults. Full policy fields and device capabilities
 remain incomplete. Expiry and explicit administrator revocation have
-[local tests](../../crates/gms-store/tests/sessions.rs). The GMS store revokes
-sessions directly. The HTTP device management routes are tracked in
-[#91](https://github.com/mpwg/gms/issues/91).
+[local tests](../../crates/gms-store/tests/sessions.rs). The
+[device management comparison](#device-management) covers API revocation.
 
 On the disposable 12.4.0 reference, the administrator temporarily set
 `InactiveSessionThreshold` to 1 and read it back. A device idle for 133
@@ -210,6 +209,36 @@ The successful PIN submission was specific to the reference. The check
 compared selected profile fields and outcomes, not complete responses.
 GMS subsequently added validation field paths for invalid mode and
 administrator flag values. Diagnostic text can still differ.
+
+## Device management
+
+With an administrator and a disposable regular client, compare unmodified
+Jellyfin 12.4.0 and GMS 0.1.0 on Linux arm64. The five operations returned
+empty 401 responses without authentication and empty 403 responses to
+the regular client. For administrator requests, compare the following.
+
+| Request | Observed result on both servers |
+| --- | --- |
+| GET /Devices | 200. The list starts at zero and the total matches its length. The regular user's ID with all devices enabled produced the same list. Malformed user ID returned JSON 400. An absent account returned plain text 404. |
+| GET /Devices/Info | 200 with the same device as in the list, including the original name, app and version, last user, UTC activity time and initial capabilities. The custom label appears separately when set. Missing ID returned 400. The removed device returned 404. |
+| GET /Devices/Options | Missing ID returned 400. Before the first save, 404. After a save, 200 with an integer ID and an external device ID. Clearing the label omitted the name and preserved the ID. |
+| POST /Devices/Options | Setting a label, clearing it with `{}` and resubmitting the saved object each returned 204. A missing ID and a null document returned 400 with different field errors. |
+| DELETE /Devices | 204. The revoked token failed on the next profile request with 401. The administrator stayed signed in. Options remained readable, repeated deletion returned JSON 400 and signing in again restored the saved name in the login response. |
+
+Across 36 paired requests the status and content type or its absence
+matched. Compare the selected device and option objects after resolving
+local IDs and checking timestamp format. The installations have different
+device populations. GMS uses sign-in and playback time for device activity.
+GMS rejects an absent, blank, repeated or ambiguous deletion target with
+400. The reference returned 204 when the ID was omitted. GMS also rejects
+conflicting body IDs, control characters and labels over 256 characters.
+Device labels are shared by external ID. API logins and administration
+browser sessions have separate replacement and revocation rules.
+
+See the [HTTP cases](../../apps/gms-server/tests/devices.rs) and
+[database and upgrade tests](../../crates/gms-store/tests/devices.rs).
+Session commands and capabilities are tracked in
+[#91](https://github.com/mpwg/gms/issues/91).
 
 ## Quick Connect
 

@@ -258,6 +258,24 @@ async fn only_the_approved_device_can_exchange_once_for_the_controllers_account(
     assert!(session["UserId"] == id && session["IsActive"] == true);
     assert!(session["DeviceId"] == "A" && session["DeviceName"] == "Screen A");
     assert!(session["Client"] == "Fixture TV" && session["ApplicationVersion"] == "1.2");
+    // Both the controller's password login and the newly approved device
+    // must keep their own application metadata after the request ends.
+    let clients: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT d.external_id, s.app_name, s.app_version FROM sessions s
+         JOIN devices d ON d.id=s.device_id WHERE s.user_id=$1 AND s.revoked_at IS NULL
+         ORDER BY d.external_id COLLATE \"C\"",
+    )
+    .bind(controller.user)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        clients,
+        [
+            ("A".into(), "Fixture TV".into(), "1.2".into()),
+            ("controller".into(), "Fixture TV".into(), "1.2".into()),
+        ]
+    );
     let token = login["AccessToken"].as_str().unwrap();
     assert!(!token.is_empty() && token != controller.login["AccessToken"]);
     a.exchange(&app, "A", Reply::Text(StatusCode::NOT_FOUND))
