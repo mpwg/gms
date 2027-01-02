@@ -725,6 +725,31 @@ async fn interval(pool: &PgPool) -> (Library, Vec<u8>) {
     (movie, bytes)
 }
 
+// Jellyfin 12.4.0 reports the container family at item level and the
+// short file container inside MediaSources on details. PlaybackInfo uses
+// the family again. Plezy 2.26.0 Linux shows duration from the item.
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn interval_details_distinguish_the_mp4_file_from_its_container_family(pool: PgPool) {
+    let (movie, _) = interval(&pool).await;
+    let path = format!("/Users/{}/Items/{}", movie.user, movie.item);
+    let detail = movie.get_json(&path).await;
+    let info = interval_info(&movie).await;
+    for row in [
+        &detail,
+        &movie.get_json("/Items?Recursive=true").await["Items"][0],
+        &movie.get_json("/Items/Latest").await[0],
+    ] {
+        assert_eq!(row["RunTimeTicks"], 38_600_000_000_i64);
+        assert_eq!(row["Container"], "mov,mp4,m4a,3gp,3g2,mj2");
+        assert_eq!(row["VideoType"], "VideoFile");
+    }
+    assert_eq!(detail["MediaSources"][0]["Container"], "mp4");
+    assert_eq!(detail["Width"], 64);
+    assert_eq!(detail["Height"], 32);
+    assert_eq!(info["MediaSources"][0]["Container"], detail["Container"]);
+}
+
 async fn interval_info(movie: &Library) -> Value {
     let info = movie.get_json(&movie.info()).await;
     assert_eq!(
@@ -952,6 +977,10 @@ async fn plezy_episode_details_include_tracks_without_starting_playback(pool: Pg
     let body = c.get_json(&legacy).await;
     assert_eq!(body, c.get_json(&path).await);
     assert_eq!(body["Type"], "Episode");
+    assert_eq!(body["RunTimeTicks"], 19_200_000_000_i64);
+    assert_eq!(body["Width"], 32);
+    assert_eq!(body["Height"], 32);
+    assert_eq!(body["Container"], "mkv");
     let source = &body["MediaSources"][0];
     assert_eq!(source["Id"], file.simple().to_string());
     assert_eq!(source["Container"], "mkv");

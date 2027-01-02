@@ -75,6 +75,14 @@ The unplayed catalog returned an empty list for `isPlayed=true`. Setting
 `enableUserData=false` removed the user object. An invalid limit returned
 400 JSON and an anonymous request returned 401 with no body.
 
+With a TV library as `ParentId`, the result was a Series without
+`ChildCount` even with a single imported episode, two episodes or
+`Limit=1`. The same single episode scoped to its series or season also
+produced the series. Requesting only the Series type returned an empty
+array in this grouping mode. Disabling grouping returned the individual
+episodes by default. These checks cover Jellyfin 12.4.0 and the
+[Plezy library route](../clients.md#plezy-library-views).
+
 GMS orders imports by the newest available file, breaking ties by ID.
 It checks access, available editions and played state before limiting
 the selection. Multi-season grouping and equal timestamps on the

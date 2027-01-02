@@ -60,10 +60,10 @@ async fn one_bit_below_the_file_rate_denies_remote_play_without_consuming_a_slot
     set_rate(&pool, &movie, rate).await;
     let allowed = movie.get_json(&movie.info()).await;
     assert_eq!(allowed["MediaSources"][0]["Bitrate"], rate);
-    assert_eq!(
-        movie.get_json(&detail).await["MediaSources"],
-        allowed["MediaSources"]
-    );
+    let mut expected = allowed["MediaSources"].clone();
+    assert_eq!(expected[0]["Container"], "mov,mp4,m4a,3gp,3g2,mj2");
+    expected[0]["Container"] = json!("mp4");
+    assert_eq!(movie.get_json(&detail).await["MediaSources"], expected);
     assert_eq!(
         movie.read("GET", &path, None, None).await.2,
         original("mp4")

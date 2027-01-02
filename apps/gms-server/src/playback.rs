@@ -290,7 +290,14 @@ async fn negotiate(target: Target, body: Options) -> ApiResult<Json<Value>> {
             plan = Some((file.id, job));
         }
         let streams = subtitles::available(pool, session.user_id, item, &file, &tracks).await?;
-        list.push(media_source(&file, container, rate, streams, play, stream));
+        list.push(media_source(
+            &file,
+            family(container),
+            rate,
+            streams,
+            play,
+            stream,
+        ));
         if remux {
             break;
         }
@@ -368,11 +375,37 @@ pub(super) async fn add_item_sources(
         let streams = subtitles::available(pool, actor, item, &file, &tracks).await?;
         list.push(media_source(&file, container, rate, streams, true, true));
     }
-    result["MediaStreams"] = list
-        .first()
-        .map_or_else(|| json!([]), |source| source["MediaStreams"].clone());
+    if let Some(first) = list.first() {
+        // The detail summary follows the first eligible source even when
+        // the account bitrate limit rules out the default edition.
+        if let Some(name) = first["Container"].as_str() {
+            result["Container"] = json!(family(name));
+        }
+        result["RunTimeTicks"] = first["RunTimeTicks"].clone();
+        result["MediaStreams"] = first["MediaStreams"].clone();
+        if let Some(video) = first["MediaStreams"]
+            .as_array()
+            .and_then(|streams| streams.iter().find(|s| s["Type"] == "Video"))
+        {
+            for field in ["Width", "Height"] {
+                if let Some(value) = video.get(field) {
+                    result[field] = value.clone();
+                }
+            }
+        }
+    } else {
+        result["MediaStreams"] = json!([]);
+    }
     result["MediaSources"] = Value::Array(list);
     Ok(())
+}
+
+fn family(container: &str) -> &str {
+    if container == "mp4" {
+        MP4_CONTAINERS
+    } else {
+        container
+    }
 }
 
 fn media_source(
@@ -391,7 +424,7 @@ fn media_source(
     let mut dto = json!({
         "Id":file.id.simple().to_string(),
         "Name":file.name,
-        "Container":if container=="mp4" {MP4_CONTAINERS} else {container},
+        "Container":container,
         "Protocol":"File","Type":"Default","VideoType":"VideoFile",
         "SupportsDirectPlay":play,"SupportsDirectStream":stream,"SupportsTranscoding":false,
         "IsRemote":false,"Size":file.byte_length,

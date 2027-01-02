@@ -3,7 +3,10 @@
 //! GetLatestMedia, Jellyfin OpenAPI 12.4.0. Grouping and ChildCount
 //! follow the unmodified reference server with synthetic movies and episodes.
 
-use super::{Catalog, Item, PgPool, StatusCode, Uuid, accounts, catalog, get, playable};
+use super::{
+    Catalog, Item, PgPool, StatusCode, Uuid, accounts, api_keys, catalog, get, playable, send,
+    to_bytes, token,
+};
 use gms_store::user_data::{self, Update};
 use serde_json::{Value, json};
 
@@ -31,13 +34,7 @@ fn names(rows: &Value) -> Vec<&str> {
         .collect()
 }
 
-#[sqlx::test(migrations = false)]
-#[ignore = "requires a disposable PostgreSQL cluster"]
-async fn latest_groups_only_multiple_episodes_in_the_selected_window(pool: PgPool) {
-    let c = Catalog::new(&pool).await;
-    let films = c.library(&pool, "movies", "Cinema", true).await;
-    let shows = c.library(&pool, "shows", "Television", true).await;
-    let film = import(&pool, films, Item::Movie, "Valley", 1).await;
+async fn first_season(pool: &PgPool, shows: Uuid) -> (Uuid, Uuid) {
     let mut db = pool.acquire().await.unwrap();
     let series_id = catalog::create_item(&mut db, shows, Item::Series, "Harbor")
         .await
@@ -53,7 +50,155 @@ async fn latest_groups_only_multiple_episodes_in_the_selected_window(pool: PgPoo
     )
     .await
     .unwrap();
-    drop(db);
+    (series_id, season_id)
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn plezy_latest_matches_each_granted_library_and_rechecks_access(pool: PgPool) {
+    // Plezy 2.26.0 (Linux arm64) sends this query after Quick Connect.
+    // Jellyfin 12.4.0 returned identical 200 bodies on both paths for each library.
+    let c = Catalog::new(&pool).await;
+    let films = c.library(&pool, "movies", "Cinema", true).await;
+    let shows = c.library(&pool, "shows", "Television", true).await;
+    import(&pool, films, Item::Movie, "Valley", 1).await;
+    let (_, season_id) = first_season(&pool, shows).await;
+    let episode = Item::Episode {
+        season_id,
+        number: 1,
+    };
+    import(&pool, shows, episode, "Sunset", 2).await;
+
+    let path = format!("/Users/{}/Items/Latest", c.reader.simple());
+    let body = async |url: &str| {
+        let response = send(&c.app, url, Some(&c.token)).await;
+        assert_eq!(response.status(), StatusCode::OK, "GET {url}");
+        to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
+    };
+    for library in [films, shows] {
+        let query = format!(
+            "Limit=10&ParentId={}&Fields=Overview,MediaSources&\
+             EnableImageTypes=Primary,Logo,Backdrop&ImageTypeLimit=1",
+            library.simple()
+        );
+        let bytes = body(&format!("{path}?{query}")).await;
+        assert_eq!(bytes, body(&format!("/Items/Latest?{query}")).await);
+        let rows: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["Type"] == "Movie", library == films);
+    }
+
+    let both = format!(
+        "{path}?UserId={}&IncludeItemTypes=Season&IncludeItemTypes=Movie",
+        c.reader
+    );
+    assert_eq!(names(&c.read(&both).await), ["First", "Valley"]);
+    accounts::set_grant(&pool, c.admin, c.reader, films, false)
+        .await
+        .unwrap();
+    assert_eq!(names(&c.read(&both).await), ["First"]);
+    assert_eq!(c.read(&format!("{path}?ParentId={films}")).await, json!([]));
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn plezy_latest_requires_the_session_owner_in_path_and_query(pool: PgPool) {
+    let c = Catalog::new(&pool).await;
+    let path = format!("/Users/{}/Items/Latest", c.reader.simple());
+    get(&c.app, &path, None, StatusCode::UNAUTHORIZED).await;
+    for spoof in [
+        format!(
+            "/Users/{}/Items/Latest?userId={}",
+            c.admin.simple(),
+            c.reader
+        ),
+        format!("{path}?UserId={}", c.admin),
+    ] {
+        get(&c.app, &spoof, Some(&c.token), StatusCode::FORBIDDEN).await;
+    }
+    let admin = token(&pool, "Robin").await;
+    get(&c.app, &path, Some(&admin), StatusCode::FORBIDDEN).await;
+    for (malformed, field) in [
+        ("/Users/invalid/Items/Latest".to_owned(), "userId"),
+        (format!("{path}?UserId=invalid"), "userId"),
+        (format!("{path}?ParentId=invalid"), "parentId"),
+        (format!("{path}?GroupItems=invalid"), "groupItems"),
+    ] {
+        get(&c.app, &malformed, None, StatusCode::UNAUTHORIZED).await;
+        c.validation_error(&malformed, field, "The value 'invalid' is not valid.")
+            .await;
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn plezy_latest_rejects_a_key_granted_access_to_the_same_inventory(pool: PgPool) {
+    let c = Catalog::new(&pool).await;
+    let library = c.library(&pool, "movies", "Cinema", true).await;
+    let master = std::sync::Arc::new(api_keys::MasterKey::new([47; 32]));
+    api_keys::create(&pool, c.admin, &master, "Fixture")
+        .await
+        .unwrap();
+    let keys = api_keys::list(&pool, c.admin, &master).await.unwrap();
+    api_keys::set_catalog_libraries(&pool, c.admin, keys[0].id, &[library])
+        .await
+        .unwrap();
+    let app = c.app.layer(axum::Extension(master));
+    let path = format!("/Items/Latest?ParentId={library}");
+    let key = Some(keys[0].token.as_str());
+    get(&app, &path, key, StatusCode::OK).await;
+    let personal = format!("/Users/{}{path}", c.reader.simple());
+    get(&app, &personal, Some(&c.token), StatusCode::OK).await;
+    get(&app, &personal, key, StatusCode::UNAUTHORIZED).await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn scoped_latest_groups_a_single_episode_without_the_global_count(pool: PgPool) {
+    // Jellyfin 12.4.0 groups within the requested TV parent even if only
+    // one import is present. The same episode remains ungrouped globally.
+    let c = Catalog::new(&pool).await;
+    let shows = c.library(&pool, "shows", "Television", true).await;
+    let (series_id, season_id) = first_season(&pool, shows).await;
+    let episode = |number| Item::Episode { season_id, number };
+    import(&pool, shows, episode(1), "Dawn", 1).await;
+    assert_eq!(names(&c.read("/Items/Latest").await), ["Dawn"]);
+    for parent in [shows, series_id, season_id] {
+        let path = format!("/Users/{}/Items/Latest?ParentId={parent}&Limit=1", c.reader);
+        let series = c.read(&path).await;
+        assert_eq!(names(&series), ["Harbor"]);
+        assert_eq!(series[0]["Type"], "Series");
+        assert!(series[0].get("ChildCount").is_none());
+        assert_eq!(
+            names(&c.read(&format!("{path}&GroupItems=false")).await),
+            ["Dawn"]
+        );
+        assert_eq!(
+            c.read(&format!("{path}&IncludeItemTypes=Series")).await,
+            json!([])
+        );
+    }
+
+    import(&pool, shows, episode(2), "Dusk", 2).await;
+    let path = format!("/Items/Latest?ParentId={shows}");
+    let grouped = c.read(&path).await;
+    assert_eq!(names(&grouped), ["Harbor"]);
+    assert!(grouped[0].get("ChildCount").is_none());
+    assert_eq!(
+        names(&c.read(&format!("{path}&GroupItems=false")).await),
+        ["Dusk", "Dawn"]
+    );
+    assert_eq!(c.read("/Items/Latest").await[0]["ChildCount"], 2);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn latest_groups_only_multiple_episodes_in_the_selected_window(pool: PgPool) {
+    let c = Catalog::new(&pool).await;
+    let films = c.library(&pool, "movies", "Cinema", true).await;
+    let shows = c.library(&pool, "shows", "Television", true).await;
+    let film = import(&pool, films, Item::Movie, "Valley", 1).await;
+    let (series_id, season_id) = first_season(&pool, shows).await;
     let episode = |number| Item::Episode { season_id, number };
     let sunset = import(&pool, shows, episode(2), "Sunset", 4).await;
     let recent = c.read("/Items/Latest").await;

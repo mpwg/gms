@@ -37,6 +37,13 @@ The [HTTP tests](../apps/gms-server/tests/browse.rs) require the same
 granted libraries, pagination and totals on both paths. A different user
 ID in the path or query must fail. Application keys cannot select a user.
 
+A fresh installation of Plezy 2.26.0 displayed both library names and
+three films in Browse. It also requested `/Users/{userId}/Items/Latest`
+once per library. GMS initially treated Latest as an item ID and returned
+400. Jellyfin 12.4.0 returned identical 200 arrays here and on
+`/Items/Latest` for the same regular account with each library as
+`ParentId`. See [recently added items](reference/catalog.md#recently-added-items).
+
 ## Playback baseline
 
 Plezy on X11 reported that its video plane requires Wayland before playback
@@ -77,6 +84,12 @@ The eight-minute MP4 initially failed with a 404. Plezy echoed the whole
 list for MP4 produced a 206 and the amber picture at the expected 4:00.
 These two media tests used the same Plezy installation.
 
+On the reference, the item and PlaybackInfo both advertised the full MP4
+container list. The file inside the item's MediaSources used just `mp4`.
+The 64×32 MP4 returned 38,600,000,000 ticks on the item. The 32×32 MKV
+returned 19,200,000,000 ticks with `mkv` at both levels. Ordinary catalog
+pages included duration and container without the dimensions.
+
 The [video tests](../apps/gms-server/tests/playback/media_urls.rs) and
 [image tests](../apps/gms-server/tests/posters/query.rs) cover byte
 identity, missing or conflicting credentials, revocation and grant changes.
@@ -92,7 +105,12 @@ ticks (16:03). The first `GET /UserItems/Resume` from a separate session
 for the same account returned exactly that value. The MP4 remained at
 2,400,000,000 ticks (4:00). Plezy displayed 16 minutes left on the episode.
 
-This was a real player and an independent HTTP reader. Handoff to Infuse
-remains open. The [slot tests](../crates/gms-store/tests/slots.rs) cover
+After restarting GMS, a second Plezy installation signed in with Quick
+Connect as the same user. The episode appeared first with 16 minutes
+left. Its start report contained exactly 9,630,000,000 ticks. Pausing
+and leaving at 16:04 produced 9,640,000,000 ticks without changing the
+film. Handoff to Infuse remains open.
+
+The [slot tests](../crates/gms-store/tests/slots.rs) cover
 concurrent starts, expiry, an incorrect login, a superseded player and
 explicitly identified streams. See the [limits of implicit matching](../docs/development.md#streaming-limits).

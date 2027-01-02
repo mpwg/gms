@@ -49,7 +49,7 @@ fn selection(rows: Vec<Recent>) -> Vec<(Uuid, Option<i64>)> {
 
 #[sqlx::test]
 #[ignore = "requires a disposable PostgreSQL cluster"]
-async fn only_multiple_distinct_episodes_inside_the_limit_become_a_series(
+async fn global_and_scoped_feeds_group_distinct_episodes_after_limiting(
     pool: PgPool,
 ) -> sqlx::Result<()> {
     let mut db = pool.acquire().await?;
@@ -101,16 +101,24 @@ async fn only_multiple_distinct_episodes_inside_the_limit_become_a_series(
     .await?;
     attach(&mut db, shows, noon, 4).await?;
     drop(db);
+    // Jellyfin 12.4.0 reports ChildCount only on the global feed. Inside
+    // a parent it always returns the series, including at a limit of one.
+    for kinds in [&[][..], &["episode"][..]] {
+        assert_eq!(
+            query(None, kinds, None, true).await?,
+            [(series_id, Some(2))]
+        );
+        assert_eq!(query(None, kinds, Some(1), true).await?, [(noon, None)]);
+        for parent in [shows, series_id, season_id] {
+            for limit in [None, Some(1)] {
+                assert_eq!(
+                    query(Some(parent), kinds, limit, true).await?,
+                    [(series_id, None)]
+                );
+            }
+        }
+    }
     for parent in [None, Some(shows), Some(series_id), Some(season_id)] {
-        assert_eq!(
-            query(parent, &[], None, true).await?,
-            [(series_id, Some(2))]
-        );
-        assert_eq!(
-            query(parent, &["episode"], None, true).await?,
-            [(series_id, Some(2))]
-        );
-        assert_eq!(query(parent, &[], Some(1), true).await?, [(noon, None)]);
         assert_eq!(
             query(parent, &[], None, false).await?,
             [(noon, None), (sunset, None)]

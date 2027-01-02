@@ -46,6 +46,10 @@ pub struct Entry {
     pub genres: Vec<String>,
     #[sqlx(default)]
     pub production_year: Option<i32>,
+    #[sqlx(default)]
+    pub video_container: Option<String>,
+    #[sqlx(default)]
+    pub runtime_ticks: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,9 +168,12 @@ pub async fn items(pool: &PgPool, actor: Uuid, filter: &Filter<'_>) -> sqlx::Res
         .push_bind(i64::from(filter.start_index))
         .push(
             ")
-         SELECT counts.total, page.*
+         SELECT counts.total, page.*, video.*
          FROM (SELECT count(*) AS total FROM matches) counts
-         LEFT JOIN page ON true ORDER BY page.position",
+         LEFT JOIN page ON true
+         LEFT JOIN LATERAL gms_video_summary(page.id,page.library_id) video
+            ON page.kind IN ('movie','episode')
+         ORDER BY page.position",
         );
     page_from_rows(query.build().fetch_all(pool).await?)
 }

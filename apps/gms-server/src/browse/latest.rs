@@ -8,8 +8,17 @@ use axum::{Json, extract::RawQuery, response::Result as HttpResult};
 use gms_store::browse::{Filter, Page, latest};
 use serde_json::{Value, json};
 
-use super::{Catalog, unavailable};
+use super::{Catalog, RequestedId, unavailable};
 use crate::{progress::ITEM_KINDS, validation};
+
+pub(super) async fn for_user(
+    catalog: Catalog,
+    requested: RequestedId,
+    query: RawQuery,
+) -> HttpResult<Json<Vec<Value>>> {
+    catalog.require_owner(requested)?;
+    get(catalog, query).await
+}
 
 pub(super) async fn get(
     catalog: Catalog,

@@ -761,6 +761,9 @@ length. GET accepts a single byte range. No transcoder is required.
 Movie and episode details include available sources and the first source's
 tracks. Opening details does not reserve a playback session. GMS checks
 the account's remote bitrate limit before advertising a source.
+Catalog and recent-item pages include the duration and container of the
+first scanned version. The database selects this summary for the requested
+page without opening media files.
 
 Prefer the MediaBrowser authorization header. [Plezy](../contracts/clients.md)
 also sends a session credential in the URL for reads of item images

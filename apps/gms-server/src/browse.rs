@@ -35,6 +35,7 @@ use uuid::Uuid;
 use crate::{ApiResult, account_status, sessions, validation};
 
 const RESUME: &str = "/UserItems/Resume";
+const LATEST: &str = "/Items/Latest";
 
 pub fn routes(pool: &PgPool) -> Router<PgPool> {
     Router::new()
@@ -50,9 +51,10 @@ pub fn routes(pool: &PgPool) -> Router<PgPool> {
         .merge(facets::routes())
         .merge(collections::routes())
         .route(
-            "/Items/Latest",
+            LATEST,
             get(latest::get).layer(from_fn_with_state(pool.clone(), inventory::latest)),
         )
+        .route("/Users/{userId}/Items/Latest", get(latest::for_user))
         .route("/Items/Suggestions", get(suggestions::get))
         .route("/Items/{itemId}/Ancestors", get(ancestors::get))
         .route("/Items/{itemId}", get(details))
@@ -236,10 +238,11 @@ fn invalid_query(uri: &Uri) -> Response {
                 ("userId", Uuid::parse_str(&value).is_err())
             }
             "parentId" | "ParentId"
-                if matches!(
-                    uri.path(),
-                    "/Items/Filters" | "/Items/Filters2" | "/Genres" | "/Years" | "/Items/Latest"
-                ) =>
+                if uri.path().ends_with(LATEST)
+                    || matches!(
+                        uri.path(),
+                        "/Items/Filters" | "/Items/Filters2" | "/Genres" | "/Years"
+                    ) =>
             {
                 ("parentId", Uuid::parse_str(&value).is_err())
             }
@@ -278,10 +281,11 @@ impl FromRequestParts<PgPool> for Catalog {
         let Query(mut options) =
             Query::<Options>::try_from_uri(&parts.uri).map_err(|_| invalid_query(&parts.uri))?;
         // These endpoints read repeated item types as a list in their own filters.
-        let include_item_types = if matches!(
-            parts.uri.path(),
-            RESUME | "/Items/Latest" | "/Genres" | "/Years" | "/Items/Filters" | "/Items/Filters2"
-        ) {
+        let include_item_types = if parts.uri.path().ends_with(LATEST)
+            || matches!(
+                parts.uri.path(),
+                RESUME | "/Genres" | "/Years" | "/Items/Filters" | "/Items/Filters2"
+            ) {
             None
         } else {
             let Query(types) = Query::<ItemTypes>::try_from_uri(&parts.uri)
@@ -415,10 +419,7 @@ async fn views(catalog: Catalog) -> ApiResult<Json<ItemPage>> {
 }
 
 async fn user_views(catalog: Catalog, requested: RequestedId) -> HttpResult<Json<ItemPage>> {
-    let Path(user_id) = requested.map_err(|_| StatusCode::BAD_REQUEST)?;
-    if validation::path_id("userId", &user_id)? != catalog.actor {
-        return Err(StatusCode::FORBIDDEN.into());
-    }
+    catalog.require_owner(requested)?;
     Ok(views(catalog).await?)
 }
 
@@ -565,6 +566,14 @@ async fn details(
 }
 
 impl Catalog {
+    fn require_owner(&self, requested: RequestedId) -> HttpResult<()> {
+        let Path(user_id) = requested.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if validation::path_id("userId", &user_id)? != self.actor {
+            return Err(StatusCode::FORBIDDEN.into());
+        }
+        Ok(())
+    }
+
     pub(super) fn parent_id(&self) -> Option<Uuid> {
         self.options
             .parent_id
@@ -583,6 +592,13 @@ impl Catalog {
         result["SeasonId"] = json!(entry.season_id.map(id));
         result["SeriesName"] = json!(entry.series_name);
         result["SeasonName"] = json!(entry.season_name);
+        if let Some(container) = &entry.video_container {
+            result["Container"] = json!(container);
+            result["VideoType"] = json!("VideoFile");
+            if let Some(ticks) = entry.runtime_ticks {
+                result["RunTimeTicks"] = json!(ticks);
+            }
+        }
         self.text_fields.insert(entry, &mut result);
         if let Some(year) = entry.production_year {
             result["ProductionYear"] = json!(year);
