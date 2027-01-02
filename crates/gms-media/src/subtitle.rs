@@ -5,6 +5,7 @@
 
 pub mod ass;
 pub mod pgs;
+pub mod webvtt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Format {
@@ -102,7 +103,8 @@ fn basename(value: &str) -> Option<(&str, &str)> {
     (!matches!(stem.trim(), "" | "." | "..")).then_some((stem, extension))
 }
 
-fn language(code: &str) -> bool {
+/// Validate a lowercase ISO 639-1 or 639-2 code with an optional region.
+pub fn language(code: &str) -> bool {
     let base = match code.split_once('-') {
         Some((base, region)) if REGIONS.split_ascii_whitespace().any(|id| id == region) => base,
         Some(_) => return false,

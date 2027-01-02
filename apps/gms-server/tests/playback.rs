@@ -589,7 +589,20 @@ async fn check_external_subtitles(pool: &PgPool, container: &str) {
             );
             assert_eq!(body, if method == "GET" { original } else { &[] });
         }
-        let other_ext = if ext == "srt" { "vtt" } else { "srt" };
+        if matches!(ext, "srt" | "ass") {
+            let (status, _, data) = movie.read("GET", &format!("{base}.vtt"), None, None).await;
+            assert_eq!(status, StatusCode::OK);
+            let line = if ext == "srt" {
+                "Guten Tag"
+            } else {
+                "[Birds chirp]"
+            };
+            assert_eq!(
+                data,
+                format!("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n{line}").as_bytes()
+            );
+        }
+        let other_ext = if ext == "srt" { "sup" } else { "srt" };
         missing_subtitle(&movie, &format!("{base}.{other_ext}")).await;
     }
 }

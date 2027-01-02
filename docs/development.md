@@ -791,7 +791,7 @@ GMS serves the complete original file. It accepts nonempty UTF-8 text
 up to 8 MiB and checks the segment framing of PGS files up to 64 MiB.
 Listings allow up to 16,384 directory entries, 64 candidates and 128 MiB
 of subtitle data. If a listing fails, the video remains playable.
-There is no subtitle conversion, bitmap decoding or burn-in.
+Use [timed subtitles](#timed-subtitles) for a WebVTT rendition of a text track.
 
 ## Embedded subtitles
 
@@ -816,6 +816,24 @@ packets and a unit track timestamp scale. MP4 requires local samples,
 an unfragmented file and a subtitle track without an edit list or
 composition offsets. Text output is limited to 8 MiB and SUP to 64 MiB.
 Direct Play still serves the original video with all its tracks.
+
+## Timed subtitles
+
+Use the item, source and index from a subtitle's `DeliveryUrl`. Request
+`Stream.vtt` to convert SubRip or plain ASS v4+ dialogue to WebVTT.
+To start five seconds into the track, use `50000000/Stream.vtt` or
+`Stream.vtt?startPositionTicks=50000000`. Times use 100 ns ticks. Use
+`endPositionTicks` for the inclusive upper bound and `copyTimestamps=true`
+to keep times on the original timeline. Native SRT and ASS requests
+return the complete track. WebVTT without timing options preserves
+the original bytes. Conversion omits ASS styles and positions and
+rejects drawings and bitmap tracks. It does not burn captions into video.
+
+For a segmented text track, replace the last component of the URL with
+`subtitles.m3u8?segmentLength=5`. Send the same authorization header
+on the manifest and each segment. GMS does not put session tokens in
+playlist URLs. Choose a positive segment length in seconds that produces
+at most 16,384 segments. See [time and format comparisons](../contracts/reference/playback.md#subtitle-timing).
 
 ## Matroska fonts
 

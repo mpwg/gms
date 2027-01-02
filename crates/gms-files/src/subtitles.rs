@@ -11,7 +11,7 @@ use std::{
 
 pub use gms_media::mkv::attachments;
 use gms_media::subtitle::sidecar;
-pub use gms_media::subtitle::{Format, Sidecar};
+pub use gms_media::subtitle::{Format, Sidecar, webvtt};
 use gms_media::{mkv, mp4};
 use rustix::fs::{self, AtFlags, Dir, FileType};
 

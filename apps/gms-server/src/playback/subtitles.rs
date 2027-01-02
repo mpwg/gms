@@ -2,17 +2,20 @@
 
 //! Discover tracks on demand and authorize each delivery independently.
 
+mod playlist;
+mod request;
+
 use std::path::Path;
 
 use axum::{
     Router,
     body::Body,
-    extract::{Path as Route, State, rejection::PathRejection},
+    extract::{Path as Route, RawQuery, State, rejection::PathRejection},
     http::{HeaderMap, Method, StatusCode, header},
     response::Response,
     routing::get,
 };
-use gms_files::subtitles::{self, Container, Format, Sidecar, attachments};
+use gms_files::subtitles::{self, Container, Format, Sidecar, attachments, webvtt};
 use gms_store::sources::{self, Source, Stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,6 +33,10 @@ pub(super) fn routes() -> Router<PgPool> {
         )
         .route(
             "/Videos/{item}/{source}/Subtitles/{index}/{stream}",
+            get(deliver),
+        )
+        .route(
+            "/Videos/{item}/{source}/Subtitles/{index}/{ticks}/{stream}",
             get(deliver),
         )
 }
@@ -197,34 +204,38 @@ struct Subtitle {
     source: Uuid,
     index: i32,
     stream: String,
+    ticks: Option<String>,
 }
 
 enum Origin {
     Embedded(u64, Format),
-    External(String),
+    External(String, Format),
 }
 
 impl Origin {
-    async fn resolve(pool: &PgPool, actor: Uuid, target: &Subtitle, ext: &str) -> ApiResult<Self> {
+    async fn resolve(pool: &PgPool, actor: Uuid, target: &Subtitle) -> ApiResult<Self> {
         let index = usize::try_from(target.index).map_err(|_| StatusCode::NOT_FOUND)?;
         let tracks = sources::streams(pool, actor, &[target.source])
             .await
             .map_err(database)?;
         if let Some(track) = tracks.get(index) {
-            let (number, format) = embedded(track)
-                .filter(|(_, format)| extension(*format) == ext)
-                .ok_or(StatusCode::NOT_FOUND)?;
+            let (number, format) = embedded(track).ok_or(StatusCode::NOT_FOUND)?;
             return Ok(Self::Embedded(number, format));
         }
         sources::subtitle_name(pool, actor, target.item, target.source, target.index)
             .await
             .map_err(database)?
-            .filter(|name| {
-                name.rsplit_once('.')
-                    .is_some_and(|(_, part)| part.eq_ignore_ascii_case(ext))
+            .and_then(|name| {
+                let format = request::format(name.rsplit_once('.')?.1)?;
+                Some(Self::External(name, format))
             })
-            .map(Self::External)
             .ok_or(StatusCode::NOT_FOUND)
+    }
+
+    fn format(&self) -> Format {
+        match self {
+            Self::Embedded(_, f) | Self::External(_, f) => *f,
+        }
     }
 
     fn read(self, file: &Source) -> Option<Vec<u8>> {
@@ -233,7 +244,7 @@ impl Origin {
             Self::Embedded(number, format) => {
                 container(file)?.extract(&mut handle, number, format).ok()
             }
-            Self::External(name) => {
+            Self::External(name, _) => {
                 subtitles::read(Path::new(&file.root), Path::new(&file.relative_path), &name).ok()
             }
         }
@@ -291,27 +302,42 @@ async fn deliver(
     headers: HeaderMap,
     method: Method,
     route: Result<Route<Subtitle>, PathRejection>,
-) -> ApiResult<Response> {
-    let session = sessions::current(&pool, &headers).await?;
-    let Route(target) = route.map_err(|_| StatusCode::BAD_REQUEST)?;
-    let file = source_file(&pool, session.user_id, target.item, target.source).await?;
-    let extension = target
-        .stream
-        .strip_prefix("Stream.")
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let content_type = match extension {
-        "srt" => "application/x-subrip",
-        "ass" => "text/x-ssa; charset=utf-8",
-        "vtt" => "text/vtt; charset=utf-8",
-        "sup" => "application/octet-stream",
-        _ => return Err(StatusCode::NOT_FOUND),
+    RawQuery(query): RawQuery,
+) -> axum::response::Result<Response> {
+    let actor = sessions::current(&pool, &headers).await?.user_id;
+    let Route(mut target) = route.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let query = query.as_deref().unwrap_or_default();
+    if target.ticks.is_none() && target.stream.eq_ignore_ascii_case("subtitles.m3u8") {
+        return playlist::get(&pool, actor, &target, query, method).await;
+    }
+    let output = request::stream(&mut target, query)?;
+    let file = source_file(&pool, actor, target.item, target.source).await?;
+    let origin = Origin::resolve(&pool, actor, &target).await?;
+    let input = origin.format();
+    let convert =
+        output.format == Format::WebVtt && (input != Format::WebVtt || output.window.is_some());
+    if input != output.format && (!convert || input == Format::Pgs) {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
+    let content_type = match output.format {
+        Format::Srt => "application/x-subrip",
+        Format::Ass => "text/x-ssa; charset=utf-8",
+        Format::WebVtt if convert => "text/vtt",
+        Format::WebVtt => "text/vtt; charset=utf-8",
+        Format::Pgs => "application/octet-stream",
     };
-    let origin = Origin::resolve(&pool, session.user_id, &target, extension).await?;
-    let bytes = tokio::task::spawn_blocking(move || origin.read(&file))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-    response(method, content_type, bytes)
+    let bytes = tokio::task::spawn_blocking(move || {
+        let data = origin.read(&file)?;
+        if convert {
+            webvtt::render(input, &data, output.window.unwrap_or_default()).ok()
+        } else {
+            Some(data)
+        }
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(response(method, content_type, bytes)?)
 }
 
 fn response(method: Method, content_type: &str, bytes: Vec<u8>) -> ApiResult<Response> {

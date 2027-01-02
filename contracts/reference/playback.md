@@ -216,3 +216,48 @@ an empty 404 for both the font and the subtitle. The
 also checks HEAD, a mismatched source, a withdrawn grant and a replaced
 file. The [parser tests](../../crates/gms-media/src/mkv/tests.rs) cover
 unknown cluster sizes, unsupported entries, malformed labels and limits.
+
+## Subtitle timing
+
+The comparison used a 16-second episode with two embedded tracks and
+one external SRT. The SRT contains Aurora at 2–3 seconds and Twilight
+at 12–13 seconds. Resolve the advertised index on each server. Jellyfin
+12.4.0 listed the French sibling at index 0 and GMS 0.1.0 at index 3.
+GMS uses the video file's embedded indices first and keeps sibling
+indices stable. Both embedded tracks delivered their distinctive text.
+Jellyfin shifted the first embedded cues to zero and the second to ten
+seconds in this fixture. GMS retained the Matroska start times of two
+and twelve seconds. ASS serialization also differs. For a missing
+index the reference returned plain text 500 and GMS an empty 404.
+Neither returned a different subtitle.
+
+For the sibling, 22 requests to the two Stream paths agreed on
+status, media type and exact response bytes. Test GET and HEAD with
+the [subtitle cases](../../apps/gms-server/tests/playback/subtitle_delivery.rs).
+Append each suffix to `/Videos/{item}/{source}/Subtitles/{index}/`.
+
+| Request suffix | Expected result |
+| --- | --- |
+| Stream.srt or 20000000/Stream.srt | Complete original SRT |
+| Stream.vtt | Both cues in text/vtt with the original start times |
+| 50000000/Stream.vtt | Twilight at 7–8 seconds |
+| 20000000/Stream.vtt?startPositionTicks=50000000 | Same 7–8 seconds. The query overrides the path. |
+| 50000000/Stream.vtt?copyTimestamps=true | Twilight at 12–13 seconds |
+| 25000000/Stream.vtt?endPositionTicks=125000000 | Aurora at 0–0.5 and Twilight at 9.5–10.5 seconds. The upper bound selects cues without shortening them. |
+| Stream.vtt?startPositionTicks=30000000 | Aurora at 0–0 and Twilight at 9–10 seconds. An end exactly at the start is included. |
+| 140000000/Stream.vtt?addVttTimeMap=true | Header and timestamp map only, with MPEGTS 900000 and local time zero |
+
+GMS supports the legacy index and format query fields within a source.
+Conflicting item or source IDs yield 404. Bad timestamps, duplicate
+parameters and invalid flags yield 400. PGS is available in its native
+format only. GMS does not generate ASS from SRT.
+
+An authenticated GET of `subtitles.m3u8?segmentLength=5` returned a
+VOD playlist with segment durations 5, 5, 5 and 1 seconds. Both servers
+used `application/vnd.apple.mpegurl`. GMS requires the authorization
+header instead of including credentials in segment URLs. With credentials
+removed, the playlists matched. All four WebVTT bodies matched byte for
+byte. GMS returned 404 for another account without a grant and 401
+anonymously for every segment. A missing length produced a JSON 400 on
+both servers. The reference advertised segments for an unknown index.
+GMS returned 404 before building the playlist.
