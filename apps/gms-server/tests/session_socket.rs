@@ -131,12 +131,28 @@ impl Server {
     }
 
     async fn request(&self, actor: &Login, request: Builder, expected: StatusCode) -> Value {
+        self.send(actor, request, Body::empty(), expected).await
+    }
+
+    async fn post(&self, actor: &Login, path: &str, body: Value, expected: StatusCode) -> Value {
+        let request = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+        self.send(actor, request, Body::from(body.to_string()), expected)
+            .await
+    }
+
+    async fn send(
+        &self,
+        actor: &Login,
+        request: Builder,
+        body: Body,
+        expected: StatusCode,
+    ) -> Value {
         let request = request
             .header(
                 header::AUTHORIZATION,
                 authorization(actor, &actor.session.external_id),
             )
-            .body(Body::empty())
+            .body(body)
             .unwrap();
         let path = request.uri().path().to_owned();
         let response = self.app.clone().oneshot(request).await.unwrap();
@@ -537,3 +553,5 @@ async fn full_media_commands_check_each_named_item_before_delivery(pool: PgPool)
 
 #[path = "session_socket/changes.rs"]
 mod changes;
+#[path = "session_socket/groups.rs"]
+mod groups;

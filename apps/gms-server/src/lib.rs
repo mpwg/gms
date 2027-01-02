@@ -36,6 +36,7 @@ pub mod providers;
 mod quick_connect;
 mod sessions;
 mod startup;
+mod sync_play;
 mod tvdb_art;
 mod user_data;
 mod user_images;
@@ -107,6 +108,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .merge(sessions::active::routes())
         .merge(sessions::directory::routes())
         .merge(sessions::password::routes())
+        .merge(sync_play::routes())
         .merge(user_data::routes())
         .merge(user_images::routes())
         .layer(axum::Extension(sessions::Connections::default()))

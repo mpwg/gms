@@ -2,7 +2,10 @@
 
 //! Device-bound sessions. Only the digest of each bearer token enters PostgreSQL.
 
-use crate::accounts::{AccountError, Role, admin_transaction};
+use crate::{
+    accounts::{AccountError, Role, admin_transaction},
+    policy::SyncPlayAccess,
+};
 use gms_auth::{AuthError, issue_token, token_digest, verify_password};
 use sqlx::{FromRow, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -63,6 +66,7 @@ pub struct Profile {
     pub libraries: Vec<Uuid>,
     pub enable_content_downloading: bool,
     pub enable_video_playback_transcoding: bool,
+    pub sync_play_access: SyncPlayAccess,
     pub has_password: bool,
     pub last_login: Option<String>,
     pub last_activity: Option<String>,
@@ -91,7 +95,7 @@ pub async fn directory(
     let rows = sqlx::query(
         r#"SELECT server.id AS server_id, u.id AS user_id, u.username, u.role, u.enabled,
                   COALESCE(config.settings, '{}'::jsonb) AS configuration,
-                  u.enable_content_downloading, u.enable_video_playback_transcoding,
+                  u.enable_content_downloading, u.enable_video_playback_transcoding, u.sync_play_access,
                   ARRAY(SELECT library_id FROM library_grants WHERE user_id=u.id ORDER BY library_id) AS libraries,
                   EXISTS(SELECT FROM credentials WHERE user_id=u.id) AS has_password,
                   to_char(logins.latest AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_login,

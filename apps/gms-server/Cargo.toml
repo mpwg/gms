@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
 base64ct = { version = "1.8.3", features = ["alloc"] }
+chrono = { version = "0.4.46", default-features = false, features = ["now"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 getrandom = "0.4.4"
 gms-auth.workspace = true
@@ -42,7 +43,6 @@ webpki-roots = "1.0.12"
 zeroize = "1.9.2"
 
 [dev-dependencies]
-chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 ed25519-dalek = { version = "3.0.0", features = ["pem"] }
 tokio = { workspace = true, features = ["test-util"] }
 rqrr = { version = "0.12.0", default-features = false, features = ["std"] }

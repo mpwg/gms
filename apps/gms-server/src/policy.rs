@@ -15,9 +15,9 @@ use axum::{
 };
 use gms_store::{
     accounts::Role,
-    policy::{self, Grants, Update},
+    policy::{self, Grants, SyncPlayAccess, Update},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::IntoDeserializer};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -51,6 +51,12 @@ struct Policy {
     enable_content_downloading: Option<bool>,
     #[serde(alias = "enableVideoPlaybackTranscoding")]
     enable_video_playback_transcoding: Option<bool>,
+    #[serde(
+        default,
+        alias = "syncPlayAccess",
+        deserialize_with = "sync_play_access"
+    )]
+    sync_play_access: Option<SyncPlayAccess>,
     #[serde(alias = "enableAllFolders")]
     enable_all_folders: Option<bool>,
     #[serde(alias = "enabledFolders")]
@@ -61,6 +67,15 @@ struct Policy {
     authentication_provider_id: Option<String>,
     #[serde(alias = "passwordResetProviderId")]
     password_reset_provider_id: Option<String>,
+}
+
+// Only omission preserves the existing restriction. An explicit value must
+// be a string, never null or an externally tagged enum object.
+fn sync_play_access<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<Option<SyncPlayAccess>, D::Error> {
+    let value = String::deserialize(input)?;
+    SyncPlayAccess::deserialize(value.into_deserializer()).map(Some)
 }
 
 impl Policy {
@@ -91,6 +106,7 @@ impl Policy {
             enabled: self.is_disabled.map(|disabled| !disabled),
             enable_content_downloading: self.enable_content_downloading,
             enable_video_playback_transcoding: self.enable_video_playback_transcoding,
+            sync_play_access: self.sync_play_access,
             grants,
         })
     }

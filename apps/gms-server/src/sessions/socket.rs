@@ -61,6 +61,7 @@ impl Delivery {
 enum Outbound {
     Control(Box<Delivery>),
     Changed(Uuid),
+    Sync(Arc<crate::sync_play::Update>),
 }
 
 struct Device {
@@ -97,6 +98,17 @@ impl Connections {
         if let Ok(map) = self.0.lock() {
             for device in map.values().filter(|device| device.user == user) {
                 let _ = device.sender.try_send(Outbound::Changed(item));
+            }
+        }
+    }
+
+    pub(crate) fn sync(&self, recipients: &[Uuid], update: crate::sync_play::Update) {
+        let update = Arc::new(update);
+        if let Ok(map) = self.0.lock() {
+            for id in recipients {
+                if let Some(device) = map.get(id) {
+                    let _ = device.sender.try_send(Outbound::Sync(update.clone()));
+                }
             }
         }
     }
@@ -162,6 +174,12 @@ fn event(kind: &str, data: Option<Value>) -> Message {
 impl Outbound {
     async fn message(self, pool: &PgPool, actor: &Session) -> Option<Message> {
         match self {
+            Self::Sync(update) => {
+                if !update.visible(pool, actor).await {
+                    return None;
+                }
+                Some(event(update.kind, Some(update.data.clone())))
+            }
             Self::Control(delivery) => {
                 if !delivery.authorized(pool, actor.id).await.ok()? {
                     return None;

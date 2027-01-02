@@ -109,6 +109,13 @@ to remove them. Owners may remove viewers and viewers can leave.
 The association grants no library or remote control rights. It does
 not synchronize playback or copy the owner's viewing history.
 
+For [SyncPlay groups](../contracts/reference/accounts.md#syncplay-groups),
+set the account's `SyncPlayAccess` to `CreateAndJoinGroups` (the default),
+`JoinGroups` or `None` with the user policy API. Each API login belongs
+to at most one group. Groups live in memory on a single server until
+the last participant leaves or the server restarts. GMS rechecks
+membership when handling group requests.
+
 ### Account directory
 
 Use `GET /Users` or `GET /Users/{userId}` to read account profiles.

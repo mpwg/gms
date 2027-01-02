@@ -20,6 +20,8 @@ mod commands;
 mod members;
 #[path = "devices/sessions.rs"]
 mod sessions;
+#[path = "devices/sync_play.rs"]
+mod sync_play;
 
 async fn call(
     app: &Router,

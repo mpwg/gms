@@ -10,6 +10,7 @@ use axum::{
 };
 use gms_store::{
     accounts::{self, AccountError, Role},
+    policy::SyncPlayAccess,
     sessions::{self, Device, Session, SessionError},
     startup,
     user_configuration::Configuration,
@@ -91,6 +92,7 @@ struct Policy {
     is_hidden: bool,
     enable_content_downloading: bool,
     enable_video_playback_transcoding: bool,
+    sync_play_access: SyncPlayAccess,
     enable_all_folders: bool,
     enabled_folders: Vec<String>,
     enable_all_devices: bool,
@@ -130,6 +132,7 @@ impl From<sessions::Profile> for User {
         dto.policy.is_disabled = !profile.enabled;
         dto.policy.enable_content_downloading = profile.enable_content_downloading;
         dto.policy.enable_video_playback_transcoding = profile.enable_video_playback_transcoding;
+        dto.policy.sync_play_access = profile.sync_play_access;
         dto
     }
 }
@@ -161,6 +164,7 @@ impl User {
                 is_hidden: true,
                 enable_content_downloading: true,
                 enable_video_playback_transcoding: false,
+                sync_play_access: SyncPlayAccess::CreateAndJoinGroups,
                 enable_all_folders: admin,
                 enabled_folders: libraries.iter().map(|id| id.simple().to_string()).collect(),
                 enable_all_devices: true,

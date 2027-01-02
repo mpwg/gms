@@ -48,6 +48,7 @@ pub mod sidecars;
 pub mod slots;
 pub mod sources;
 pub mod startup;
+pub mod sync_play;
 pub mod user_changes;
 pub mod user_configuration;
 pub mod user_data;

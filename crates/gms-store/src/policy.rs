@@ -2,10 +2,20 @@
 
 //! Administrative changes to an account and its library grants.
 
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::accounts::{AccountError, Role, admin_transaction};
+
+/// Jellyfin's SyncPlayUserAccessType, stored using the wire names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, sqlx::Type)]
+#[sqlx(type_name = "text")]
+pub enum SyncPlayAccess {
+    CreateAndJoinGroups,
+    JoinGroups,
+    None,
+}
 
 #[derive(Debug, Default)]
 pub struct Update {
@@ -14,6 +24,7 @@ pub struct Update {
     pub enable_content_downloading: Option<bool>,
     /// Account permission only. Server restrictions and codec availability still apply.
     pub enable_video_playback_transcoding: Option<bool>,
+    pub sync_play_access: Option<SyncPlayAccess>,
     /// Omit this to preserve the account's existing grants.
     pub grants: Option<Grants>,
 }
@@ -44,6 +55,7 @@ pub async fn update(
         && changes.enabled.is_none()
         && changes.enable_content_downloading.is_none()
         && changes.enable_video_playback_transcoding.is_none()
+        && changes.sync_play_access.is_none()
         && changes.grants.is_none()
     {
         return Err(AccountError::Invalid);
@@ -52,7 +64,8 @@ pub async fn update(
     let updated = sqlx::query(
         "UPDATE users SET role = coalesce($2, role), enabled = coalesce($3, enabled),
              enable_content_downloading = coalesce($4, enable_content_downloading),
-             enable_video_playback_transcoding = coalesce($5, enable_video_playback_transcoding)
+             enable_video_playback_transcoding = coalesce($5, enable_video_playback_transcoding),
+             sync_play_access = coalesce($6, sync_play_access)
          WHERE id = $1",
     )
     .bind(target)
@@ -60,6 +73,7 @@ pub async fn update(
     .bind(changes.enabled)
     .bind(changes.enable_content_downloading)
     .bind(changes.enable_video_playback_transcoding)
+    .bind(changes.sync_play_access)
     .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {

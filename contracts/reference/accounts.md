@@ -429,6 +429,42 @@ See the [socket scenarios](../../apps/gms-server/tests/session_socket/changes.rs
 [session checks](../../crates/gms-store/tests/user_changes.rs) and
 [identifier cases](../../crates/gms-store/tests/user_data.rs).
 
+## SyncPlay groups
+
+Use the [12.4 OpenAPI document](https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json)
+and two WebSockets on separate regular accounts with access to the
+same test movies. On Jellyfin 12.4.0 and GMS 0.1.0, the following
+membership sequence produced the same status, participants and ordered
+events after resolving IDs and checking UTC timestamp formats.
+
+| Action | HTTP and state | WebSocket observations |
+| --- | --- | --- |
+| A sends POST /SyncPlay/New with GroupName | 200. One participant, state Idle | A gets GroupJoined with the group and then Stop with zero position and playlist ID |
+| B reads GET /SyncPlay/List | 200. The same group appears once | No membership change |
+| B sends POST /SyncPlay/Join with GroupId | 204. GET /SyncPlay/{id} shows the same two names to both clients | B gets GroupJoined and Stop. A gets UserJoined with B's name |
+| B sends POST /SyncPlay/Leave | 204. Only A remains | B gets GroupLeft with a hyphenated ID. A gets UserLeft |
+| A leaves | 204. Reading the group returns JSON 404 | A gets GroupLeft |
+
+Two devices on one account have independent memberships. The name
+appears once even though the other device receives UserJoined and
+UserLeft. An absent group on Join returned 204 with GroupDoesNotExist
+on the socket. Leaving without a group returned 403. A malformed ID
+in the GET path returned an empty 404. New and Join returned 415
+without a content type and 400 for a null document. An empty object
+created an unnamed group on New. A name of 201 characters failed.
+List and Leave take no document or path argument.
+
+All five membership routes returned 401 anonymously. With JoinGroups
+the second account could join but could not create a group. With None
+it received 403 on all five. The 61 status and content-type checks
+also include policy updates, account reads and repeat joins. GMS caps
+groups at 128 and members per group at 64. The server discards a
+membership on the next access check if a login or permission expires.
+
+See the [membership tests](../../apps/gms-server/tests/session_socket/groups.rs),
+[policy and error cases](../../apps/gms-server/tests/devices/sync_play.rs)
+and [login and library checks](../../crates/gms-store/tests/sync_play.rs).
+
 ## Quick Connect
 
 Use the [Jellyfin flow](https://jellyfin.org/docs/general/server/quick-connect/)

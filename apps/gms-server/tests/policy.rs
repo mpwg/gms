@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Local policy checks for #3, #92 and #102. Jellyfin OpenAPI 12.4.0
+//! Local policy checks for #3, #92, #93 and #102. Jellyfin OpenAPI 12.4.0
 //! UpdateUserPolicy: https://api.jellyfin.org/openapi/stable/jellyfin-openapi-12.4.json.
 //! The reference accepted a restricted folder list with 204.
 //! Downloading starts enabled as observed for a regular reference user.
+//! Jellyfin 12.4.0 defaults SyncPlayAccess to CreateAndJoinGroups and
+//! lists JoinGroups and None as the other SyncPlayUserAccessType values.
 //! GMS starts video transcoding disabled and stores the account preference
 //! independently of the server's restrictions.
 
@@ -321,6 +323,115 @@ async fn playback_permissions_persist_independently_for_one_account(pool: PgPool
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable PostgreSQL cluster"]
+async fn sync_play_access_is_current_in_profiles_the_directory_and_login(pool: PgPool) {
+    let f = Fixture::new(&pool).await;
+    let target = f.a.session.user_id;
+    let created = request(
+        &f.app,
+        Some(&f.admin),
+        "POST",
+        "/Users/New",
+        Some(json!({"Name":"Dana"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(created["Policy"]["SyncPlayAccess"], "CreateAndJoinGroups");
+    let mut expected = f.profile(&f.a).await["Policy"].clone();
+    assert_eq!(expected["SyncPlayAccess"], "CreateAndJoinGroups");
+    for (field, level) in [
+        ("SyncPlayAccess", "JoinGroups"),
+        ("SyncPlayAccess", "CreateAndJoinGroups"),
+        ("syncPlayAccess", "None"),
+    ] {
+        f.change(
+            &f.admin,
+            target,
+            json!({(field): level}),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+        expected["SyncPlayAccess"] = json!(level);
+        assert_eq!(f.profile(&f.a).await["Policy"], expected);
+        let users = request(
+            &f.app,
+            Some(&f.admin),
+            "GET",
+            "/Users",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(users[0]["Name"], "Alex");
+        assert_eq!(users[0]["Policy"], expected);
+        assert_eq!(
+            f.profile(&f.b).await["Policy"]["SyncPlayAccess"],
+            "CreateAndJoinGroups"
+        );
+    }
+
+    f.change(
+        &f.admin,
+        target,
+        json!({"EnableContentDownloading":false}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let sign_in = Request::post("/Users/AuthenticateByName")
+        .header(
+            header::AUTHORIZATION,
+            r#"MediaBrowser DeviceId="tablet", Device="Screen""#,
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"Username":"Alex","Pw":"fixture"}"#))
+        .unwrap();
+    let response = f.app.clone().oneshot(sign_in).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let login: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(login["User"]["Policy"]["SyncPlayAccess"], "None");
+    assert_eq!(login["User"]["Policy"]["EnableContentDownloading"], false);
+    f.check_library(&f.a, f.movies).await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn invalid_or_unauthorized_policy_changes_cannot_relax_sync_play_restrictions(pool: PgPool) {
+    let f = Fixture::new(&pool).await;
+    let target = f.a.session.user_id;
+    f.change(
+        &f.admin,
+        target,
+        json!({"SyncPlayAccess":"None"}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    f.change(
+        &f.a,
+        target,
+        json!({"SyncPlayAccess":"CreateAndJoinGroups"}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    for value in [
+        json!("Unknown"),
+        json!(null),
+        json!(1),
+        json!({"JoinGroups":null}),
+    ] {
+        f.change(
+            &f.admin,
+            target,
+            json!({"SyncPlayAccess":value, "IsAdministrator":true}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    assert_eq!(f.profile(&f.a).await["Policy"]["SyncPlayAccess"], "None");
+    f.check_library(&f.a, f.movies).await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
 async fn unknown_library_rolls_back_role_disable_grants_and_session_revocation(pool: PgPool) {
     let f = Fixture::new(&pool).await;
     for all in [false, true] {
@@ -328,7 +439,7 @@ async fn unknown_library_rolls_back_role_disable_grants_and_session_revocation(p
             &f.admin,
             f.a.session.user_id,
             json!({
-                "IsAdministrator":true, "IsDisabled":true,
+                "IsAdministrator":true, "IsDisabled":true, "SyncPlayAccess":"None",
                 "EnableContentDownloading":false, "EnableVideoPlaybackTranscoding":true,
                 "EnableAllFolders":all, "EnabledFolders":[f.shows, Uuid::nil()]
             }),
@@ -337,6 +448,7 @@ async fn unknown_library_rolls_back_role_disable_grants_and_session_revocation(p
         .await;
         f.check_library(&f.a, f.movies).await;
         let unchanged = f.profile(&f.a).await;
+        assert_eq!(unchanged["Policy"]["SyncPlayAccess"], "CreateAndJoinGroups");
         assert_eq!(unchanged["Policy"]["EnableContentDownloading"], true);
         assert_eq!(unchanged["Policy"]["EnableVideoPlaybackTranscoding"], false);
     }
