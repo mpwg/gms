@@ -534,3 +534,6 @@ async fn full_media_commands_check_each_named_item_before_delivery(pool: PgPool)
     assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
     receiver.keep_alive().await;
 }
+
+#[path = "session_socket/changes.rs"]
+mod changes;

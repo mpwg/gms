@@ -23,6 +23,28 @@ pub enum Event {
     Stop(Option<i64>),
 }
 
+/// Only a stop that transitions active playback to stopped signals a user data change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOutcome {
+    Updated,
+    Unchanged,
+    Rejected,
+}
+
+impl StopOutcome {
+    fn accepted(self) -> bool {
+        self != Self::Rejected
+    }
+
+    fn unchanged_if(accepted: bool) -> Self {
+        if accepted {
+            Self::Unchanged
+        } else {
+            Self::Rejected
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlayMethod {
     #[serde(alias = "directplay")]
@@ -163,7 +185,9 @@ pub async fn report_player(
     event: Event,
     player: PlayerState,
 ) -> sqlx::Result<bool> {
-    apply_report(pool, request, event, player, false).await
+    apply_report(pool, request, event, player, false)
+        .await
+        .map(StopOutcome::accepted)
 }
 
 /// A server-side presentation already binds the concrete source to the
@@ -173,14 +197,21 @@ pub async fn stop_selected(
     play: Playback,
     ticks: Option<i64>,
 ) -> sqlx::Result<bool> {
-    apply_report(
-        pool,
-        play.into(),
-        Event::Stop(ticks),
-        PlayerState::default(),
-        true,
-    )
-    .await
+    stop_outcome(pool, play.into(), ticks, PlayerState::default(), true)
+        .await
+        .map(StopOutcome::accepted)
+}
+
+/// Set `selected` only after verifying that the server-side presentation
+/// belongs to this login and binds this exact source and playback ID.
+pub async fn stop_outcome(
+    pool: &PgPool,
+    request: Request,
+    ticks: Option<i64>,
+    player: PlayerState,
+    selected: bool,
+) -> sqlx::Result<StopOutcome> {
+    apply_report(pool, request, Event::Stop(ticks), player, selected).await
 }
 
 async fn apply_report(
@@ -189,7 +220,7 @@ async fn apply_report(
     event: Event,
     player: PlayerState,
     selected: bool,
-) -> sqlx::Result<bool> {
+) -> sqlx::Result<StopOutcome> {
     let position = match event {
         Event::Start(Some(0)) => None,
         Event::Start(ticks) | Event::Stop(ticks) => ticks,
@@ -198,12 +229,12 @@ async fn apply_report(
     if request.play_session_id.is_some_and(|id| id.is_nil())
         || position.is_some_and(|ticks| ticks < 0)
     {
-        return Ok(false);
+        return Ok(StopOutcome::Rejected);
     }
     let mut tx = pool.begin().await?;
     let start = matches!(event, Event::Start(_));
     let Some(cut) = slots::authorize(&mut tx, request, start).await? else {
-        return Ok(false);
+        return Ok(StopOutcome::Rejected);
     };
     let edition = cut.id;
     let stop = matches!(event, Event::Stop(_));
@@ -213,7 +244,7 @@ async fn apply_report(
             let Some(play_session_id) =
                 slots::implicit_id(&mut tx, request, edition, start).await?
             else {
-                return Ok(false);
+                return Ok(StopOutcome::Rejected);
             };
             request.with_id(play_session_id)
         }
@@ -221,7 +252,7 @@ async fn apply_report(
     let Some((state, previous)) =
         binding(&mut tx, request, play.play_session_id, edition, start).await?
     else {
-        return Ok(false);
+        return Ok(StopOutcome::Rejected);
     };
     match (state.as_str(), start) {
         ("reserved" | "superseded", false) if stop => {
@@ -240,9 +271,11 @@ async fn apply_report(
                 .await?;
             }
             tx.commit().await?;
-            return Ok(closed || selected || state == "superseded");
+            return Ok(StopOutcome::unchanged_if(
+                closed || selected || state == "superseded",
+            ));
         }
-        ("reserved", false) => return Ok(false),
+        ("reserved", false) => return Ok(StopOutcome::Rejected),
         ("reserved", true) => {
             let admitted = if request.play_session_id.is_none() {
                 slots::adopt(&mut tx, play.play_session_id).await?
@@ -250,7 +283,7 @@ async fn apply_report(
                 slots::start(&mut tx, play, edition).await?
             };
             if !admitted {
-                return Ok(false);
+                return Ok(StopOutcome::Rejected);
             }
             sqlx::query(
                 "UPDATE playback_sessions SET state = 'superseded'
@@ -263,14 +296,14 @@ async fn apply_report(
         }
         ("active", _) => {
             if !slots::activity(&mut tx, play.play_session_id, play.file_id, stop).await? {
-                return Ok(false);
+                return Ok(StopOutcome::Rejected);
             }
             if start {
                 tx.commit().await?;
-                return Ok(true);
+                return Ok(StopOutcome::Unchanged);
             }
         }
-        _ => return Ok(!start),
+        _ => return Ok(StopOutcome::unchanged_if(!start)),
     }
     let (state, action) = if stop {
         (
@@ -328,7 +361,7 @@ async fn apply_report(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(StopOutcome::Updated)
 }
 
 pub async fn ping(

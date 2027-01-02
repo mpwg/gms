@@ -28,6 +28,7 @@ mod manage;
 mod media_request;
 pub(super) mod password;
 mod socket;
+pub(crate) use socket::Connections;
 
 pub(super) const LOCAL_PROVIDER: &str = "Gms.Local";
 

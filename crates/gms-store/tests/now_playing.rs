@@ -4,7 +4,10 @@ use gms_store::{
     accounts,
     active_sessions::{Active, list},
     catalog::{self, Item},
-    progress::{Event, PlayMethod, Playback, PlayerState, report, report_player},
+    progress::{
+        Event, PlayMethod, Playback, PlayerState, StopOutcome, last, report, report_player,
+        reserve, stop_outcome,
+    },
     sessions::{self, Session},
     slots,
 };
@@ -77,6 +80,96 @@ async fn screen(pool: &PgPool, actor: &Session) -> Active {
     let mut sessions = list(pool, actor, Some("tv"), 0).await.unwrap();
     assert_eq!(sessions.len(), 1);
     sessions.pop().unwrap()
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn only_the_first_authorized_stop_signals_a_user_data_change(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let (tv, _, play) = setup(&pool).await?;
+    let other = Playback {
+        session_id: login(&pool, "Viewer", "phone").await?.id,
+        ..play
+    };
+    assert!(report(&pool, play, Event::Start(Some(11))).await?);
+    let player = PlayerState::default();
+    assert_eq!(
+        stop_outcome(&pool, other.into(), Some(12), player, false).await?,
+        StopOutcome::Rejected
+    );
+    assert_eq!(
+        stop_outcome(&pool, play.into(), Some(13), player, false).await?,
+        StopOutcome::Updated
+    );
+    assert_eq!(
+        stop_outcome(&pool, play.into(), Some(14), player, false).await?,
+        StopOutcome::Unchanged
+    );
+    assert_eq!(
+        last(&pool, tv.user_id, play.item_id)
+            .await?
+            .unwrap()
+            .position_ticks,
+        13
+    );
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn superseded_stops_do_not_signal_user_data_changes(pool: PgPool) -> sqlx::Result<()> {
+    let (_, _, old) = setup(&pool).await?;
+    let current = Playback {
+        play_session_id: Uuid::from_u128(2),
+        ..old
+    };
+    assert!(report(&pool, old, Event::Start(None)).await?);
+    assert!(report(&pool, current, Event::Start(Some(11))).await?);
+    let player = PlayerState::default();
+    assert_eq!(
+        stop_outcome(&pool, old.into(), Some(40), player, false).await?,
+        StopOutcome::Unchanged
+    );
+    assert_eq!(
+        stop_outcome(&pool, current.into(), None, player, false).await?,
+        StopOutcome::Updated
+    );
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn stops_before_start_do_not_signal_user_data_changes(pool: PgPool) -> sqlx::Result<()> {
+    let (_, _, play) = setup(&pool).await?;
+    let selected = Playback {
+        play_session_id: reserve(&pool, play.actor, play.session_id, play.item_id).await?,
+        ..play
+    };
+    let player = PlayerState::default();
+    assert_eq!(
+        stop_outcome(&pool, selected.into(), None, player, false).await?,
+        StopOutcome::Rejected
+    );
+    assert_eq!(
+        stop_outcome(&pool, selected.into(), None, player, true).await?,
+        StopOutcome::Unchanged
+    );
+    slots::admit(&pool, play.into()).await?.unwrap();
+    assert_eq!(
+        stop_outcome(&pool, play.into(), None, player, false).await?,
+        StopOutcome::Unchanged
+    );
+    let active = Playback {
+        play_session_id: Uuid::from_u128(2),
+        ..play
+    };
+    assert!(report(&pool, active, Event::Start(None)).await?);
+    assert_eq!(
+        stop_outcome(&pool, active.into(), None, player, true).await?,
+        StopOutcome::Updated
+    );
+    Ok(())
 }
 
 // Jellyfin 12.4.0 GET /Sessions exposes the item, source and current report

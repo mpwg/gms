@@ -14,7 +14,7 @@ In [Libraries](docs/development.md#library-administration), change media directo
 
 Direct Play supports [external subtitles](docs/development.md#external-subtitles) and [embedded tracks](docs/development.md#embedded-subtitles) in MKV and MP4. [Bazarr](docs/development.md#bazarr) can notify GMS when subtitles change.
 
-Clients can [list sessions, queue titles and control connected players](docs/development.md#client-sessions). Administrators can [name and revoke devices](docs/development.md#device-management) and manage [original file downloads](docs/development.md#original-file-downloads) per account. The Rust API can register [multi-file movies](docs/development.md#multi-file-movies).
+Clients can [list sessions, control players and receive personal updates](docs/development.md#client-sessions). Administrators can [name and revoke devices](docs/development.md#device-management) and manage [original file downloads](docs/development.md#original-file-downloads) per account. The Rust API can register [multi-file movies](docs/development.md#multi-file-movies).
 
 [Plezy on Linux](contracts/clients.md) can sign in with Quick Connect, play original files and report progress. [Seerr](docs/development.md#seerr) can sign in and scan explicitly shared libraries. Its Jellyfin web links return 404 because GMS has no web player.
 

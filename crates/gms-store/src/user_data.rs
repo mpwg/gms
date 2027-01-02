@@ -8,6 +8,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct UserData {
     pub item_id: Uuid,
+    /// Jellyfin user-data key. Resume pages use the edition ID instead.
+    pub key: String,
     pub likes: Option<bool>,
     pub is_favorite: bool,
     pub played: bool,
@@ -34,18 +36,29 @@ pub async fn for_items(pool: &PgPool, actor: Uuid, ids: &[Uuid]) -> sqlx::Result
     read(&mut *pool.acquire().await?, actor, ids).await
 }
 
-async fn read(db: &mut PgConnection, actor: Uuid, ids: &[Uuid]) -> sqlx::Result<Vec<UserData>> {
+pub(crate) async fn read(
+    db: &mut PgConnection,
+    actor: Uuid,
+    ids: &[Uuid],
+) -> sqlx::Result<Vec<UserData>> {
+    // concat skips absent season and episode numbers. Keep the full width of
+    // longer numbers because lpad truncates values wider than its target.
     sqlx::query_as(
         r#"WITH latest AS (
              SELECT DISTINCT ON (item_id) item_id, position_ticks, file_id
              FROM gms_current_positions($1, $2) ORDER BY item_id, confirmation DESC
          )
-         SELECT i.id AS item_id, d.likes, coalesce(d.is_favorite, false) AS is_favorite,
+         SELECT i.id AS item_id,
+                concat(coalesce(season.parent_id, i.parent_id, i.id),
+                       lpad(season.index_number::text, greatest(3, length(season.index_number::text)), '0'),
+                       lpad(i.index_number::text, greatest(3, length(i.index_number::text)), '0')) AS key,
+                d.likes, coalesce(d.is_favorite, false) AS is_favorite,
                 coalesce(d.play_count, 0) AS play_count, coalesce(d.played, false) AS played,
                 to_char(d.last_played_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_played_date,
                 f.duration_ns / 100 AS runtime_ticks,
                 coalesce(p.position_ticks, 0) AS position_ticks
          FROM gms_available_items($1) i
+         LEFT JOIN items season ON i.kind = 'episode' AND season.id = i.parent_id
          LEFT JOIN user_item_data d ON d.user_id = $1 AND d.item_id = i.id
          LEFT JOIN latest p ON p.item_id = i.id
          LEFT JOIN media_files f ON f.id=p.file_id

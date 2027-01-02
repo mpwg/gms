@@ -332,8 +332,8 @@ then read A's session from B. From an unrelated ordinary account send
 Neither socket received a Stop event. Both reads showed the same item,
 source and position. A's next progress report advanced the position
 to 12,000,000 ticks. Only the player's own stop cleared the item.
-The reference also sent a UserDataChanged message to each device.
-GMS did not send these notifications in this run.
+Both servers sent a UserDataChanged message to each device after the
+player stopped. No remote Stop appeared on either device.
 
 GMS returns a reduced item summary, resolves the title for the reader
 and omits the file path. The source must have a matching active
@@ -397,6 +397,37 @@ SyncPlay. Members gain no grants or control rights and cannot report
 what another account is viewing. GMS does not copy play state to added
 viewers. See the [membership tests](../../apps/gms-server/tests/devices/members.rs)
 and [store tests](../../crates/gms-store/tests/session_members.rs).
+
+### Personal change notifications
+
+On unmodified Jellyfin 12.4.0 and GMS 0.1.0, open sockets A and B on
+the same account. Add a movie, an episode, a season and a series to
+favorites in separate runs. For each addition, both devices received
+one `UserDataChanged` event carrying the account ID and a `UserDataList`.
+The first entry identified the favorite and the second its parent.
+Compare item IDs to each server's own catalog. The reference movie
+parent was a Folder distinct from the CollectionFolder in UserViews.
+GMS uses the library ID directly. For an episode the parent was its
+season on both servers.
+
+The item ID is compact. Movie and series keys use hyphenated UUIDs.
+The key for season 2 ends in `002` after the series UUID. Episode 3
+of that season ends in `002003`. These keys are separate from the
+edition key on a GMS resume page. Parent entries include the number
+of unplayed titles and the percentage played. Counts and playback
+dates vary between catalogs and test histories. For example, after
+the stop above each library had two unplayed movies, out of four on
+the reference and three on GMS.
+
+GMS sends a fresh snapshot after a successful personal write or a
+first active stop. It rechecks the receiving login and its library
+access. It does not notify other accounts, including administrators.
+Two changes in quick succession can produce separate snapshots in GMS.
+The reference combined a season removal and series addition in one
+three-entry event. The separate series test returned two entries.
+See the [socket scenarios](../../apps/gms-server/tests/session_socket/changes.rs),
+[session checks](../../crates/gms-store/tests/user_changes.rs) and
+[identifier cases](../../crates/gms-store/tests/user_data.rs).
 
 ## Quick Connect
 

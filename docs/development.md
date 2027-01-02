@@ -81,6 +81,14 @@ an idle connection after 90 seconds. A new connection on the same API
 login replaces its predecessor. Run one GMS server for this feature.
 The socket registry belongs to that process.
 
+Signed-in devices on the same account receive
+[personal updates](../contracts/reference/accounts.md#personal-change-notifications)
+after favorite, rating and watched-state writes and when playback stops.
+The update includes the item and its parent's current progress. GMS queues
+only the item ID for this event and resolves permissions on delivery.
+If the queue fills, these notifications can be missed. Refresh personal
+state over HTTP when reconnecting.
+
 Use the target's session ID for playback controls, general commands,
 messages and system commands. Users can address their own sessions.
 Administrators can also address other users. A 204 acknowledges receipt.
@@ -483,6 +491,12 @@ Only fixed SQL fragments go into `push`. Request values go into
 The [store tests](../crates/gms-store/tests/browse.rs) vary each ID
 independently to catch a swapped binding. The query checks and row
 decoding run against PostgreSQL. Building GMS requires no live database.
+
+For reports that address another device, the [store](../crates/gms-store/src/active_sessions.rs)
+locks the two logins in ID order and checks both expiry times after
+acquiring the locks. The [concurrency tests](../crates/gms-store/tests/active_sessions.rs)
+hold the second login until the first expires. This is one reason to
+keep transaction boundaries and lock ordering explicit in SQL.
 
 ## Database tests
 

@@ -25,7 +25,6 @@ pub(crate) fn routes() -> Router<PgPool> {
         .route_layer(DefaultBodyLimit::max(64 * 1024))
         .merge(control::routes())
         .route("/socket", get(socket::upgrade))
-        .layer(Extension(socket::Connections::default()))
         .route_layer(map_response(admin::no_store))
 }
 

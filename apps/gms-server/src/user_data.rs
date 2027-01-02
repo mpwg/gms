@@ -62,6 +62,7 @@ struct Changes {
 
 struct Target {
     pool: PgPool,
+    sockets: sessions::Connections,
     actor: Uuid,
     // UpdateItemUserData checks the media type before validating this value.
     item_id: String,
@@ -83,6 +84,11 @@ impl FromRequestParts<PgPool> for Target {
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         Ok(Self {
             pool: pool.clone(),
+            sockets: parts
+                .extensions
+                .get::<sessions::Connections>()
+                .cloned()
+                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?,
             actor: session.user_id,
             item_id,
         })
@@ -92,7 +98,7 @@ impl FromRequestParts<PgPool> for Target {
 pub(crate) fn dto(data: UserData) -> Value {
     let id = data.item_id.simple().to_string();
     let mut result = json!({
-        "Key": id,
+        "Key": data.key,
         "ItemId": id,
         "PlaybackPositionTicks": data.position_ticks,
         "PlayCount": data.play_count,
@@ -111,6 +117,17 @@ pub(crate) fn dto(data: UserData) -> Value {
     {
         let percent = 100.0 * data.position_ticks as f64 / runtime as f64;
         result["PlayedPercentage"] = json!(percent.min(100.0));
+    }
+    result
+}
+
+pub(crate) fn change(value: gms_store::user_changes::Change) -> Value {
+    let mut result = dto(value.data);
+    if let Some(children) = value.children {
+        let played = children.total - children.unplayed;
+        result["Played"] = json!(children.unplayed == 0);
+        result["UnplayedItemCount"] = json!(children.unplayed);
+        result["PlayedPercentage"] = json!(100.0 * played as f64 / children.total as f64);
     }
     result
 }
@@ -141,7 +158,9 @@ impl Target {
             played: changes.played,
             is_favorite: changes.is_favorite,
         };
-        response(user_data::update(&self.pool, self.actor, item_id, patch).await)
+        let saved = response(user_data::update(&self.pool, self.actor, item_id, patch).await)?;
+        self.sockets.changed(self.actor, item_id);
+        Ok(saved)
     }
 }
 
@@ -166,7 +185,9 @@ async fn rate(
             );
         }
     };
-    response(user_data::rate(&target.pool, target.actor, item_id, likes).await)
+    let saved = response(user_data::rate(&target.pool, target.actor, item_id, likes).await)?;
+    target.sockets.changed(target.actor, item_id);
+    Ok(saved)
 }
 
 async fn update(target: Target, request: Request) -> HttpResult<Json<Value>> {

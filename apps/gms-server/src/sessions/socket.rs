@@ -58,32 +58,53 @@ impl Delivery {
     }
 }
 
+enum Outbound {
+    Control(Box<Delivery>),
+    Changed(Uuid),
+}
+
+struct Device {
+    user: Uuid,
+    sender: mpsc::Sender<Outbound>,
+}
+
 #[derive(Clone, Default)]
-pub(super) struct Connections(Arc<Mutex<HashMap<Uuid, mpsc::Sender<Delivery>>>>);
+pub(crate) struct Connections(Arc<Mutex<HashMap<Uuid, Device>>>);
 
 impl Connections {
     pub(super) fn contains(&self, id: Uuid) -> bool {
         self.0
             .lock()
-            .is_ok_and(|map| map.get(&id).is_some_and(|s| !s.is_closed()))
+            .is_ok_and(|map| map.get(&id).is_some_and(|s| !s.sender.is_closed()))
     }
 
     pub(super) fn dispatch(&self, target: Uuid, delivery: Delivery) -> ApiResult<()> {
         let map = self.0.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         // The reference also accepts commands for signed-in, offline players.
         // Never replay those commands when a device later reconnects.
-        if let Some(sender) = map.get(&target) {
-            sender
-                .try_send(delivery)
+        if let Some(device) = map.get(&target) {
+            device
+                .sender
+                .try_send(Outbound::Control(Box::new(delivery)))
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         }
         Ok(())
     }
 
-    fn register(&self, id: Uuid) -> Option<Registration> {
+    /// Queue the item identity only after commit. A slow or disconnected
+    /// subscriber can refresh personal state with GET on reconnect.
+    pub(crate) fn changed(&self, user: Uuid, item: Uuid) {
+        if let Ok(map) = self.0.lock() {
+            for device in map.values().filter(|device| device.user == user) {
+                let _ = device.sender.try_send(Outbound::Changed(item));
+            }
+        }
+    }
+
+    fn register(&self, id: Uuid, user: Uuid) -> Option<Registration> {
         let (sender, inbox) = mpsc::channel(16);
         let current = sender.downgrade();
-        self.0.lock().ok()?.insert(id, sender);
+        self.0.lock().ok()?.insert(id, Device { user, sender });
         Some(Registration {
             registry: self.clone(),
             id,
@@ -96,15 +117,17 @@ impl Connections {
 struct Registration {
     registry: Connections,
     id: Uuid,
-    current: mpsc::WeakSender<Delivery>,
-    inbox: mpsc::Receiver<Delivery>,
+    current: mpsc::WeakSender<Outbound>,
+    inbox: mpsc::Receiver<Outbound>,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
         if let Some(sender) = self.current.upgrade()
             && let Ok(mut map) = self.registry.0.lock()
-            && map.get(&self.id).is_some_and(|s| s.same_channel(&sender))
+            && map
+                .get(&self.id)
+                .is_some_and(|s| s.sender.same_channel(&sender))
         {
             map.remove(&self.id);
         }
@@ -136,6 +159,35 @@ fn event(kind: &str, data: Option<Value>) -> Message {
     Message::Text(body.to_string().into())
 }
 
+impl Outbound {
+    async fn message(self, pool: &PgPool, actor: &Session) -> Option<Message> {
+        match self {
+            Self::Control(delivery) => {
+                if !delivery.authorized(pool, actor.id).await.ok()? {
+                    return None;
+                }
+                let command = delivery.command;
+                Some(event(command.kind, Some(command.data)))
+            }
+            Self::Changed(item) => {
+                let data = gms_store::user_changes::for_session(pool, actor, item)
+                    .await
+                    .ok()?;
+                if data.is_empty() {
+                    return None;
+                }
+                Some(event(
+                    "UserDataChanged",
+                    Some(json!({
+                        "UserId":actor.user_id.as_simple(),
+                        "UserDataList":data.into_iter().map(crate::user_data::change).collect::<Vec<_>>()
+                    })),
+                ))
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Inbound {
     #[serde(rename = "MessageType", alias = "messageType")]
@@ -156,7 +208,7 @@ async fn serve(
         .max_frame_size(Some(16 * 1024));
     let mut ws =
         WebSocketStream::from_raw_socket(TokioIo::new(stream), Role::Server, Some(config)).await;
-    let Some(mut channel) = sockets.register(actor.id) else {
+    let Some(mut channel) = sockets.register(actor.id, actor.user_id) else {
         return;
     };
     let hello = event("ForceKeepAlive", Some(60.into()));
@@ -171,11 +223,8 @@ async fn serve(
             delivery=channel.inbox.recv()=>{
                 let Some(delivery)=delivery else {break};
                 // A logout, demotion or replacement can race an enqueued message.
-                if !matches!(delivery.authorized(&pool,actor.id).await,Ok(true)){
-                    continue;
-                }
-                let command = delivery.command;
-                event(command.kind,Some(command.data))
+                let Some(message)=delivery.message(&pool,&actor).await else {continue};
+                message
             }
             incoming=ws.next()=>{
                 match incoming {

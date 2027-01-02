@@ -60,14 +60,14 @@ async fn viewers(pool: &PgPool, kind: &str) -> sqlx::Result<(Playback, Playback)
             library,
             Item::Season {
                 series_id,
-                number: 1,
+                number: 2,
             },
             "Winter",
         )
         .await?;
         Item::Episode {
             season_id,
-            number: 1,
+            number: 3,
         }
     } else {
         Item::Movie
@@ -95,6 +95,60 @@ fn watched(value: bool) -> Update {
         played: Some(value),
         ..Default::default()
     }
+}
+
+// #91. Jellyfin 12.4.0 UserData.Key on synthetic shows uses the series UUID
+// followed by the season and episode numbers, each at least three digits.
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn show_keys_follow_the_series_and_numbers_before_and_after_a_write(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let (a, _) = viewers(&pool, "shows").await?;
+    let (season, series): (Uuid, Uuid) =
+        sqlx::query_as("SELECT id, parent_id FROM items WHERE kind='season'")
+            .fetch_one(&pool)
+            .await?;
+    for (item, expected) in [
+        (series, series.to_string()),
+        (season, format!("{series}002")),
+        (a.item_id, format!("{series}002003")),
+    ] {
+        let fresh = get(&pool, a.actor, item).await?.unwrap();
+        assert_eq!(fresh.key, expected);
+        let saved = update(&pool, a.actor, item, favorite(true)).await?.unwrap();
+        assert_eq!(saved.key, expected);
+        assert_eq!(get(&pool, a.actor, item).await?, Some(saved));
+    }
+
+    sqlx::query(
+        "UPDATE items SET index_number=CASE kind WHEN 'season' THEN 1234 ELSE 5678 END
+         WHERE kind IN ('season','episode')",
+    )
+    .execute(&pool)
+    .await?;
+    let episode = get(&pool, a.actor, a.item_id).await?.unwrap();
+    assert_eq!(episode.key, format!("{series}12345678"));
+    Ok(())
+}
+
+// #91. Jellyfin 12.4.0 returns the movie UUID as UserData.Key. GMS resume
+// pages distinguish editions even when they share item history (#43).
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn movie_keys_identify_the_item_and_resume_keys_identify_the_edition(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let (a, _) = viewers(&pool, "movies").await?;
+    assert!(progress::report(&pool, a, Event::Start(Some(SECOND))).await?);
+    let movie = get(&pool, a.actor, a.item_id).await?.unwrap();
+    assert_eq!(movie.key, a.item_id.to_string());
+    let page = gms_store::resume::page(&pool, a.actor, &Default::default()).await?;
+    assert_eq!(page.items.len(), 1);
+    let row = &page.items[0];
+    assert_eq!(row.data.item_id, a.item_id);
+    assert_eq!(row.data.key, row.edition_id.simple().to_string());
+    Ok(())
 }
 
 #[sqlx::test]
@@ -310,6 +364,9 @@ async fn favorite_filter_applies_before_counts_and_pages(pool: PgPool) -> sqlx::
 #[ignore = "requires a disposable PostgreSQL cluster"]
 async fn unwatch_only_changes_the_current_viewers_episode(pool: PgPool) -> sqlx::Result<()> {
     let (a, b) = viewers(&pool, "shows").await?;
+    let series: Uuid = sqlx::query_scalar("SELECT id FROM items WHERE kind='series'")
+        .fetch_one(&pool)
+        .await?;
     for viewer in [a, b, a, b] {
         let saved = update(&pool, viewer.actor, viewer.item_id, watched(true))
             .await?
@@ -323,6 +380,7 @@ async fn unwatch_only_changes_the_current_viewers_episode(pool: PgPool) -> sqlx:
         get(&pool, a.actor, a.item_id).await?,
         Some(UserData {
             item_id: a.item_id,
+            key: format!("{series}002003"),
             likes: None,
             is_favorite: true,
             played: false,

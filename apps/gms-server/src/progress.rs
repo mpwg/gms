@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::HttpBody,
     extract::{FromRequest, FromRequestParts, Query, RawQuery, Request},
     http::{StatusCode, request::Parts},
@@ -13,7 +13,7 @@ use axum::{
     routing::{get, post},
 };
 use gms_store::{
-    progress::{self, Event, PlayerState},
+    progress::{self, Event, PlayerState, StopOutcome},
     resume::VideoKinds,
     slots,
 };
@@ -147,9 +147,7 @@ impl Viewer {
         player: PlayerState,
     ) -> HttpResult<StatusCode> {
         let result = accepted(progress::report_player(&self.pool, play, event, player).await)?;
-        if !matches!(event, Event::Stop(_))
-            && let Some(id) = play.play_session_id
-        {
+        if let Some(id) = play.play_session_id {
             self.heartbeat(id).await;
         }
         Ok(result)
@@ -181,17 +179,28 @@ async fn update(viewer: Viewer, request: Request) -> HttpResult<StatusCode> {
     viewer.report(play, Event::Progress(position), player).await
 }
 
-async fn stop(viewer: Viewer, request: Request) -> HttpResult<StatusCode> {
+async fn stop(
+    viewer: Viewer,
+    Extension(sockets): Extension<sessions::Connections>,
+    request: Request,
+) -> HttpResult<StatusCode> {
     let (play, ticks, player) = viewer.playback(request, "playbackStopInfo").await?;
-    if let Some(play) = play.playback()
-        && let Some(hls) = &viewer.hls
-        && hls.owns(play).await
+    let presentation = match (play.playback(), &viewer.hls) {
+        (Some(source), Some(hls)) if hls.owns(source).await => Some((source, hls)),
+        _ => None,
+    };
+    match progress::stop_outcome(&viewer.pool, play, ticks, player, presentation.is_some())
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
-        let result = accepted(progress::stop_selected(&viewer.pool, play, ticks).await)?;
-        hls.stop(play, None).await;
-        return Ok(result);
+        StopOutcome::Updated => sockets.changed(viewer.actor, play.item_id),
+        StopOutcome::Unchanged => (),
+        StopOutcome::Rejected => return Err(StatusCode::FORBIDDEN.into()),
     }
-    viewer.report(play, Event::Stop(ticks), player).await
+    if let Some((source, hls)) = presentation {
+        hls.stop(source, None).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn ping(viewer: Viewer) -> HttpResult<StatusCode> {
@@ -316,9 +325,7 @@ async fn resume(catalog: Catalog, RawQuery(query): RawQuery) -> ApiResult<Json<R
             }
             item["Container"] = json!(row.container);
             if catalog.include_user_data() {
-                let mut data = crate::user_data::dto(row.data);
-                data["Key"] = json!(row.edition_id.simple().to_string());
-                item["UserData"] = data;
+                item["UserData"] = crate::user_data::dto(row.data);
             }
             item["MediaSources"] = json!([{"Id":row.file_id.simple().to_string()}]);
             item
