@@ -3,6 +3,7 @@
 //! Matroska v4 metadata (RFC 9559).
 
 pub mod adapt;
+pub mod attachments;
 mod ebml;
 pub(crate) mod hevc;
 mod index;

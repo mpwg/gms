@@ -427,11 +427,12 @@ fn media_source(
     file: &Source,
     container: &str,
     rate: Option<NonZeroU64>,
-    streams: Vec<Value>,
+    tracks: subtitles::TrackList,
     play: bool,
     stream: bool,
 ) -> Value {
-    let audio = streams
+    let audio = tracks
+        .streams
         .iter()
         .filter(|s| s["Type"] == "Audio")
         .min_by_key(|s| s["IsDefault"] != true)
@@ -445,7 +446,8 @@ fn media_source(
         "IsRemote":false,"Size":file.byte_length,
         "Bitrate":rate.map(NonZeroU64::get),
         "RunTimeTicks":file.duration_ns.map(|n|n/100),
-        "MediaStreams":streams
+        "MediaStreams":tracks.streams,
+        "MediaAttachments":tracks.attachments
     });
     if let Some(index) = audio {
         dto["DefaultAudioStreamIndex"] = json!(index);

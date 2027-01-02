@@ -12,7 +12,7 @@ Users can [search and filter the catalog](docs/development.md#catalog-filters), 
 
 In [Libraries](docs/development.md#library-administration), change media directories, review assignment problems, rank providers and lock translations or artwork. Clients can request [resized posters and backdrops](docs/development.md#artwork) in PNG, JPEG or WebP. Creating libraries and importing provider data require the Rust API.
 
-Direct Play supports [external subtitles](docs/development.md#external-subtitles) and [embedded tracks](docs/development.md#embedded-subtitles) in MKV and MP4. [Bazarr](docs/development.md#bazarr) can notify GMS when subtitles change.
+Direct Play supports [external subtitles](docs/development.md#external-subtitles), [embedded tracks](docs/development.md#embedded-subtitles) and [MKV fonts](docs/development.md#matroska-fonts). [Bazarr](docs/development.md#bazarr) can notify GMS when subtitles change.
 
 Clients can [control players and receive personal updates](docs/development.md#client-sessions). [SyncPlay](contracts/reference/accounts.md#syncplay-groups) shares a queue and playback clock across devices. Administrators can [name and revoke devices](docs/development.md#device-management) and manage [original file downloads](docs/development.md#original-file-downloads) per account. The Rust API can register [multi-file movies](docs/development.md#multi-file-movies).
 

@@ -648,3 +648,241 @@ fn ebml_size_limit_applies_to_the_body_and_allows_compatible_newer_writers() {
     let result = parse(&[&header[..], body].concat()).unwrap();
     assert_eq!(result.tracks[0].codec.as_deref(), Some("A_AC3"));
 }
+
+// #94. RFC 9559 §§5.1.6 and 21 and RFC 8081 §4.4. The synthetic payloads
+// exercise font identification and byte delivery only, never rendering.
+mod attachments {
+    use super::{Cursor, audio, document, element};
+    use crate::mkv::attachments::{Font, extract, list};
+
+    const TTF: &[u8] = b"\x00\x01\x00\x00synthetic bytes\x00";
+    const OTF: &[u8] = b"OTTOsynthetic bytes\xff";
+
+    fn attached(uid: u8, name: &str, mime: &str, data: &[u8]) -> Vec<u8> {
+        element(
+            0x61a7,
+            [
+                element(0x465c, data),
+                element(0x4660, mime),
+                element(0x46ae, [uid]),
+                element(0x466e, name),
+            ]
+            .concat(),
+        )
+    }
+
+    fn file(entries: Vec<u8>) -> Cursor<Vec<u8>> {
+        Cursor::new(document([audio(), element(0x1941a469, entries)].concat()))
+    }
+
+    #[test]
+    fn fonts_keep_their_file_order_across_unrelated_attachments() {
+        let mut movie = file(
+            [
+                attached(31, "art.jpg", "image/jpeg", b"unrelated"),
+                attached(17, "Été Bold.TTF", "font/ttf", TTF),
+                attached(3, "Mono.otf", "application/vnd.ms-opentype", OTF),
+            ]
+            .concat(),
+        );
+        assert_eq!(
+            list(&mut movie).unwrap(),
+            [
+                Font {
+                    ordinal: 1,
+                    file_name: "Été Bold.TTF".into(),
+                    mime_type: "font/ttf".into()
+                },
+                Font {
+                    ordinal: 2,
+                    file_name: "Mono.otf".into(),
+                    mime_type: "application/vnd.ms-opentype".into()
+                },
+            ]
+        );
+        assert_eq!(
+            extract(&mut movie, 2)
+                .unwrap()
+                .map(|(_, data)| data)
+                .as_deref(),
+            Some(OTF)
+        );
+        assert_eq!(
+            extract(&mut movie, 1)
+                .unwrap()
+                .map(|(_, data)| data)
+                .as_deref(),
+            Some(TTF)
+        );
+        assert_eq!(extract(&mut movie, 0).unwrap(), None);
+        assert_eq!(extract(&mut movie, 3).unwrap(), None);
+    }
+
+    #[test]
+    fn official_and_legacy_font_types_keep_their_declared_mime() {
+        for (name, mime, bytes) in [
+            ("S.ttf", "application/x-font-ttf", TTF),
+            ("S.ttf", "application/x-truetype-font", TTF),
+            ("S.otf", "application/x-truetype-font", OTF),
+            ("S.otf", "font/otf", OTF),
+            ("S.otf", "font/OTF", TTF),
+            ("S.ttf", "font/sfnt", TTF),
+            ("S.otf", "application/font-sfnt", OTF),
+        ] {
+            let mut movie = file(attached(1, name, mime, bytes));
+            let fonts = list(&mut movie).unwrap();
+            assert_eq!(fonts.len(), 1, "{name} {mime}");
+            assert_eq!(fonts[0].mime_type, mime);
+            let (font, data) = extract(&mut movie, 0).unwrap().unwrap();
+            assert_eq!(font, fonts[0]);
+            assert_eq!(data, bytes);
+        }
+    }
+
+    #[test]
+    fn unsafe_or_incomplete_attachments_do_not_hide_a_later_font() {
+        for (name, mime, bytes) in [
+            ("../Sky.ttf", "font/ttf", TTF),
+            ("..\\Sky.ttf", "font/ttf", TTF),
+            ("C:Sky.ttf", "font/ttf", TTF),
+            ("nul.ttf", "font/ttf", TTF),
+            ("com1.regular.ttf", "font/ttf", TTF),
+            ("LPT².ttf", "font/ttf", TTF),
+            ("foo.ttf\0/secret", "font/ttf", TTF),
+            ("new\nline.ttf", "font/ttf", TTF),
+            ("evil\u{202e}.ttf", "font/ttf", TTF),
+            (".ttf", "font/ttf", TTF),
+            ("readme.txt", "font/ttf", TTF),
+            ("Sky.ttf", "font/ttf\r\nX-Spoof: 1", TTF),
+            ("Sky.ttf", "font/ttf\0text/html", TTF),
+            ("Sky.ttf", "text/html", TTF),
+            ("Sky.ttf", "font/ttf", OTF),
+            ("Sky.ttf", "font/ttf", b"\0\x01\0\0"),
+            ("Sky.ttf", "font/ttf", b"unrelated data"),
+            ("Sky.otf", "font/ttf", TTF),
+            ("Sky.ttf", "font/otf", OTF),
+            (&format!("{}.ttf", "x".repeat(252)), "font/ttf", TTF),
+        ] {
+            let mut movie = file(
+                [
+                    attached(21, name, mime, bytes),
+                    attached(22, "Good.ttf", "font/ttf", TTF),
+                ]
+                .concat(),
+            );
+            let fonts = list(&mut movie).unwrap();
+            assert_eq!(fonts.len(), 1, "{name:?} {mime:?} {bytes:?}");
+            assert_eq!(fonts[0].ordinal, 1);
+            assert_eq!(extract(&mut movie, 0).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn incomplete_files_consume_an_ordinal_without_advertising_or_delivering_data() {
+        let fields = [
+            element(0x466e, "Skipped.ttf"),
+            element(0x4660, "font/ttf"),
+            element(0x465c, TTF),
+            element(0x46ae, [1]),
+        ];
+        let mut entries = attached(0, "EmptyUID.ttf", "font/ttf", TTF);
+        for missing in 0..4 {
+            let mut partial = fields.to_vec();
+            partial.remove(missing);
+            entries.extend(element(0x61a7, partial.concat()));
+        }
+        entries.extend(attached(4, "Good.ttf", "font/ttf", TTF));
+        let mut movie = file(entries);
+        let fonts = list(&mut movie).unwrap();
+        assert_eq!(fonts.len(), 1);
+        assert_eq!(fonts[0].ordinal, 5);
+        for index in 0..5 {
+            assert_eq!(extract(&mut movie, index).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn skips_block_bytes_in_unknown_length_clusters_before_attachments() {
+        let decoy = element(0x1941a469, attached(1, "Decoy.ttf", "font/ttf", TTF));
+        let file = document(
+            [
+                audio(),
+                vec![0x1f, 0x43, 0xb6, 0x75, 0xff],
+                element(0xe7, [0]),
+                element(0xa3, [vec![0x81, 0, 0, 0x80], decoy].concat()),
+                element(0x1941a469, attached(2, "Real.otf", "font/otf", OTF)),
+            ]
+            .concat(),
+        );
+        let mut movie = Cursor::new(file);
+        assert_eq!(
+            extract(&mut movie, 0)
+                .unwrap()
+                .map(|(_, data)| data)
+                .as_deref(),
+            Some(OTF)
+        );
+        assert_eq!(list(&mut movie).unwrap().len(), 1);
+    }
+
+    fn rejected(mut movie: Cursor<Vec<u8>>) {
+        assert_eq!(
+            extract(&mut movie, 0).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            list(&mut movie).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn rejects_late_corruption_or_ambiguity_before_serving_the_first_font() {
+        let first = attached(1, "First.ttf", "font/ttf", TTF);
+        let duplicate = element(0x61a7, [element(0x465c, []), element(0x465c, OTF)].concat());
+        rejected(file([first.clone(), duplicate].concat()));
+        // A declared 16-byte field does not fit inside this AttachedFile.
+        rejected(file(
+            [first.clone(), element(0x61a7, [0x46, 0x5c, 0x90])].concat(),
+        ));
+        let mut extra = file(first.clone()).into_inner();
+        extra.extend(document(audio()));
+        rejected(Cursor::new(extra));
+        let attachments = element(0x1941a469, first);
+        rejected(Cursor::new(document(
+            [audio(), attachments.clone(), attachments].concat(),
+        )));
+    }
+
+    #[test]
+    fn counts_unsupported_files_toward_the_attachment_limit() {
+        let mut entries = attached(1, "First.ttf", "font/ttf", TTF);
+        for id in 2..=128 {
+            entries.extend(attached(id, "Cover.jpg", "image/jpeg", b"unrelated"));
+        }
+        assert_eq!(list(&mut file(entries.clone())).unwrap().len(), 1);
+        entries.extend(attached(129, "Cover.jpg", "image/jpeg", b"unrelated"));
+        rejected(file(entries));
+    }
+
+    #[test]
+    fn skips_oversized_fonts_without_consuming_the_remaining_read_budget() {
+        let mut large = TTF.to_vec();
+        large.resize(16 * 1024 * 1024 + 1, 0);
+        let mut movie = file(
+            [
+                attached(1, "Large.ttf", "font/ttf", &large),
+                attached(2, "Small.ttf", "font/ttf", TTF),
+            ]
+            .concat(),
+        );
+        assert_eq!(extract(&mut movie, 0).unwrap(), None);
+        assert_eq!(
+            extract(&mut movie, 1)
+                .unwrap()
+                .map(|(_, data)| data)
+                .as_deref(),
+            Some(TTF)
+        );
+    }
+}

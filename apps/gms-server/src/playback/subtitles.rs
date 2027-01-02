@@ -12,7 +12,7 @@ use axum::{
     response::Response,
     routing::get,
 };
-use gms_files::subtitles::{self, Container, Format, Sidecar};
+use gms_files::subtitles::{self, Container, Format, Sidecar, attachments};
 use gms_store::sources::{self, Source, Stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,10 +23,15 @@ use super::{database, verified_open};
 use crate::{ApiResult, sessions};
 
 pub(super) fn routes() -> Router<PgPool> {
-    Router::new().route(
-        "/Videos/{item}/{source}/Subtitles/{index}/{stream}",
-        get(deliver),
-    )
+    Router::new()
+        .route(
+            "/Videos/{item}/{source}/Attachments/{index}",
+            get(attachment),
+        )
+        .route(
+            "/Videos/{item}/{source}/Subtitles/{index}/{stream}",
+            get(deliver),
+        )
 }
 
 pub(super) fn format(tag: &str) -> Option<Format> {
@@ -101,18 +106,23 @@ fn stream(item: Uuid, source: Uuid, index: i32, track: Sidecar) -> Value {
     result
 }
 
+pub(super) struct TrackList {
+    pub(super) streams: Vec<Value>,
+    pub(super) attachments: Vec<Value>,
+}
+
 pub(super) async fn available(
     pool: &PgPool,
     actor: Uuid,
     item: Uuid,
     source: &Source,
     tracks: &[Stream],
-) -> ApiResult<Vec<Value>> {
+) -> ApiResult<TrackList> {
     let tracks: Vec<_> = tracks.iter().filter(|t| t.file_id == source.id).collect();
     let check_layout = tracks.iter().any(|t| embedded(t).is_some());
     let file = source.clone();
     // An unreadable sidecar directory must not prevent Direct Play.
-    let (exports, external) = tokio::task::spawn_blocking(move || {
+    let (exports, external, fonts) = tokio::task::spawn_blocking(move || {
         let mut handle = verified_open(&file)?;
         let exports = container(&file)
             .filter(|_| check_layout)
@@ -120,11 +130,29 @@ pub(super) async fn available(
             .unwrap_or_default();
         let external = subtitles::list(Path::new(&file.root), Path::new(&file.relative_path))
             .unwrap_or_default();
-        Some((exports, external))
+        let fonts = if matches!(container(&file), Some(Container::Matroska)) {
+            attachments::list(&mut handle).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Some((exports, external, fonts))
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .unwrap_or_default();
+    // The attachment index starts after embedded streams. Sibling
+    // subtitles have their own route and cannot renumber attachments.
+    let attachments = fonts
+        .into_iter()
+        .map(|font| {
+            json!({
+                "Index":tracks.len()+font.ordinal,
+                "CodecTag":"[0][0][0][0]",
+                "FileName":font.file_name,
+                "MimeType":font.mime_type
+            })
+        })
+        .collect();
     let mut streams = Vec::with_capacity(tracks.len() + external.len());
     for (index, track) in tracks.into_iter().enumerate() {
         let mut row = super::media_stream(track, index);
@@ -142,7 +170,10 @@ pub(super) async fn available(
         streams.push(row);
     }
     if external.is_empty() {
-        return Ok(streams);
+        return Ok(TrackList {
+            streams,
+            attachments,
+        });
     }
     let (names, tracks): (Vec<_>, Vec<_>) = external.into_iter().map(|s| (s.name, s.track)).unzip();
     let indices = sources::subtitle_indices(pool, actor, item, source.id, &names)
@@ -154,7 +185,10 @@ pub(super) async fn available(
         rows.into_iter()
             .map(|(index, track)| stream(item, source.id, index, track)),
     );
-    Ok(streams)
+    Ok(TrackList {
+        streams,
+        attachments,
+    })
 }
 
 #[derive(Deserialize)]
@@ -206,6 +240,52 @@ impl Origin {
     }
 }
 
+async fn source_file(pool: &PgPool, actor: Uuid, item: Uuid, source: Uuid) -> ApiResult<Source> {
+    sources::available(pool, actor, item, Some(source))
+        .await
+        .map_err(database)?
+        .into_iter()
+        .next()
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+#[derive(Deserialize)]
+struct Attachment {
+    item: Uuid,
+    source: Uuid,
+    index: usize,
+}
+
+async fn attachment(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    method: Method,
+    route: Result<Route<Attachment>, PathRejection>,
+) -> ApiResult<Response> {
+    let actor = sessions::current(&pool, &headers).await?.user_id;
+    let Route(target) = route.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let file = source_file(&pool, actor, target.item, target.source).await?;
+    if !matches!(container(&file), Some(Container::Matroska)) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let count = sources::streams(&pool, actor, &[file.id])
+        .await
+        .map_err(database)?
+        .len();
+    let ordinal = target
+        .index
+        .checked_sub(count)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let (font, bytes) = tokio::task::spawn_blocking(move || {
+        let mut handle = verified_open(&file)?;
+        attachments::extract(&mut handle, ordinal).ok().flatten()
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    response(method, &font.mime_type, bytes)
+}
+
 async fn deliver(
     State(pool): State<PgPool>,
     headers: HeaderMap,
@@ -214,12 +294,7 @@ async fn deliver(
 ) -> ApiResult<Response> {
     let session = sessions::current(&pool, &headers).await?;
     let Route(target) = route.map_err(|_| StatusCode::BAD_REQUEST)?;
-    let file = sources::available(&pool, session.user_id, target.item, Some(target.source))
-        .await
-        .map_err(database)?
-        .into_iter()
-        .next()
-        .ok_or(StatusCode::NOT_FOUND)?;
+    let file = source_file(&pool, session.user_id, target.item, target.source).await?;
     let extension = target
         .stream
         .strip_prefix("Stream.")
@@ -236,6 +311,10 @@ async fn deliver(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
+    response(method, content_type, bytes)
+}
+
+fn response(method: Method, content_type: &str, bytes: Vec<u8>) -> ApiResult<Response> {
     Response::builder()
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, bytes.len())

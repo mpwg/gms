@@ -817,6 +817,20 @@ an unfragmented file and a subtitle track without an edit list or
 composition offsets. Text output is limited to 8 MiB and SUP to 64 MiB.
 Direct Play still serves the original video with all its tracks.
 
+## Matroska fonts
+
+Read `MediaAttachments` on the selected source. For each advertised
+font, use an authenticated GET or HEAD on
+`/Videos/{itemId}/{mediaSourceId}/Attachments/{index}`. The attachment
+index counts embedded streams and earlier attachments. Never derive it
+from the number of subtitles on screen.
+
+GMS checks the filename, MIME type and signature for TrueType and
+OpenType. It returns the original font bytes without interpreting font
+tables. An entry must be 12 bytes to 16 MiB. GMS inspects up to 128
+attachments and ignores unsupported entries. Missing or damaged font
+metadata does not block Direct Play. See the [attachment comparison](../contracts/reference/playback.md#matroska-attachments).
+
 ## Streaming limits
 
 Use an administrator session to GET or PUT

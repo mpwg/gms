@@ -9,6 +9,7 @@ use std::{
     path::Path,
 };
 
+pub use gms_media::mkv::attachments;
 use gms_media::subtitle::sidecar;
 pub use gms_media::subtitle::{Format, Sidecar};
 use gms_media::{mkv, mp4};

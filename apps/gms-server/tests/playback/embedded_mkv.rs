@@ -81,6 +81,10 @@ const PGS: &[&[u8]] = &[
 // https://www.matroska.org/technical/subtitles.html
 // Sparse TrackNumbers distinguish Matroska identities from Jellyfin indices.
 fn movie_bytes() -> Vec<u8> {
+    movie_with_attachments(Vec::new())
+}
+
+fn movie_with_attachments(attachments: Vec<u8>) -> Vec<u8> {
     let header = element(
         0x1a45dfa3,
         [
@@ -125,7 +129,7 @@ fn movie_bytes() -> Vec<u8> {
     );
     [
         header,
-        element(0x18538067, [info, tracks, cluster].concat()),
+        element(0x18538067, [info, tracks, attachments, cluster].concat()),
     ]
     .concat()
 }
@@ -208,4 +212,118 @@ async fn embedded_tracks_and_a_same_language_sidecar_have_distinct_delivery_urls
     for url in urls {
         missing_subtitle(&movie, &url).await;
     }
+}
+
+// #94. The index observed on Jellyfin 12.4.0 counts container streams
+// and earlier attachments, including unsupported ones. Sibling files
+// do not change attachment indices. No font tables are needed for transport.
+const SKY: &[u8] = b"\x00\x01\x00\x00synthetic GMS";
+const BLUE: &[u8] = b"OTTO example data";
+
+fn with_fonts() -> Vec<u8> {
+    let attach = |id: u8, name: &str, mime: &str, data: &[u8]| {
+        element(
+            0x61a7,
+            [
+                element(0x46ae, [id]),
+                element(0x466e, name),
+                element(0x4660, mime),
+                element(0x465c, data),
+            ]
+            .concat(),
+        )
+    };
+    movie_with_attachments(element(
+        0x1941a469,
+        [
+            attach(31, "Readme.txt", "text/plain", b"fixture note"),
+            attach(32, "Sky.ttf", "font/ttf", SKY),
+            attach(33, "Blue.otf", "font/otf", BLUE),
+        ]
+        .concat(),
+    ))
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn episode_fonts_keep_their_container_indices_and_require_source_access(pool: PgPool) {
+    let c = Library::new(&pool, "mp4").await;
+    let (dir, episode, file) = add_episode(&pool, &c, &with_fonts()).await;
+    fs::write(dir.path().join("Wave - S01E01.de.srt"), SRT).unwrap();
+    let path = format!("/Items/{}", episode.simple());
+    let info = c.get_json(&format!("{path}/PlaybackInfo")).await;
+    let source = &info["MediaSources"][0];
+    assert_eq!(source["MediaStreams"].as_array().unwrap().len(), 6);
+    let attachments = json!([
+        {"Index":6,"FileName":"Sky.ttf","MimeType":"font/ttf","CodecTag":"[0][0][0][0]"},
+        {"Index":7,"FileName":"Blue.otf","MimeType":"font/otf","CodecTag":"[0][0][0][0]"}
+    ]);
+    assert_eq!(source["MediaAttachments"], attachments);
+    assert_eq!(
+        c.get_json(&path).await["MediaSources"][0]["MediaAttachments"],
+        attachments
+    );
+    let base = format!("/Videos/{}/{}", episode.simple(), file.simple());
+    for (index, mime, payload) in [(6, "font/ttf", SKY), (7, "font/otf", BLUE)] {
+        let url = format!("{base}/Attachments/{index}");
+        for method in ["GET", "HEAD"] {
+            let (status, headers, bytes) = c.read(method, &url, None, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers[header::CONTENT_TYPE], mime);
+            assert_eq!(headers[header::CONTENT_LENGTH], payload.len().to_string());
+            assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+            assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(bytes, if method == "GET" { payload } else { &[] });
+        }
+    }
+
+    for url in [
+        format!("{base}/Attachments/5"),
+        format!("{base}/Attachments/8"),
+        format!(
+            "/Videos/{}/{}/Attachments/6",
+            c.item.simple(),
+            file.simple()
+        ),
+        format!(
+            "/Videos/{}/{}/Attachments/6",
+            episode.simple(),
+            c.source.simple()
+        ),
+        format!("{base}/Subtitles/6/Stream.srt"),
+    ] {
+        missing_subtitle(&c, &url).await;
+    }
+    let track = format!("{base}/Subtitles/1/Stream.srt");
+    assert_eq!(
+        c.read("GET", &track, None, None).await.2,
+        b"1\n00:00:00,000 --> 00:00:01,000\nAusgang\n\n"
+    );
+    let font = format!("{base}/Attachments/6");
+    let unauth = c
+        .app
+        .clone()
+        .oneshot(Request::get(&font).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let shows: Uuid = sqlx::query_scalar("SELECT library_id FROM items WHERE id=$1")
+        .bind(episode)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    accounts::set_grant(&pool, c.admin, c.user, shows, false)
+        .await
+        .unwrap();
+    missing_subtitle(&c, &font).await;
+    missing_subtitle(&c, &track).await;
+    accounts::set_grant(&pool, c.admin, c.user, shows, true)
+        .await
+        .unwrap();
+    assert_eq!(c.read("GET", &font, None, None).await.2, SKY);
+
+    fs::write(dir.path().join(EPISODE_FILE), movie_bytes()).unwrap();
+    missing_subtitle(&c, &font).await;
+    missing_subtitle(&c, &track).await;
 }

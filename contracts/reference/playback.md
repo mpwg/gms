@@ -192,3 +192,27 @@ two-second fragment with two video frames and 62 AAC packets. The first
 packet spans the keyframe at 5.992–6.024 s. A control requesting four
 seconds failed the two-second span assertion. The corrected test keeps
 one active slot, rejects the old URLs and frees the slot on stop.
+
+## Matroska attachments
+
+Use one synthetic Matroska episode in both servers. In order, add an
+AVC track, SubRip and ASS tracks, a text attachment and two synthetic
+font payloads. Add a French SRT sibling. The font identification rules
+follow [Matroska attachments](https://www.rfc-editor.org/rfc/rfc9559.html#section-21)
+and [font media types](https://www.rfc-editor.org/rfc/rfc8081.html#section-4.4).
+The payloads test transport only. They are not renderable fonts.
+
+| Check | Jellyfin 12.4.0 and GMS 0.1.0 |
+| --- | --- |
+| PlaybackInfo for the episode | Sky.ttf at 4 and Blue.otf at 5. Both include the zero codec tag. The sibling did not affect their indices. |
+| GET /Videos/{videoId}/{mediaSourceId}/Attachments/{index} with a viewer grant | 200 for 4 and 5, respectively font/ttf and font/otf. Each 17-byte body matched the original. |
+| Authenticated indices 0, 1 and 7 | 404 on both servers. GMS returned an empty body instead of a JSON error. |
+
+GMS exposes only supported fonts, leaving the other attachment index
+unused. It requires a login for every request. On GMS an anonymous
+request returned 401. A signed-in viewer without a library grant got
+an empty 404 for both the font and the subtitle. The
+[episode regression](../../apps/gms-server/tests/playback/embedded_mkv.rs)
+also checks HEAD, a mismatched source, a withdrawn grant and a replaced
+file. The [parser tests](../../crates/gms-media/src/mkv/tests.rs) cover
+unknown cluster sizes, unsupported entries, malformed labels and limits.
