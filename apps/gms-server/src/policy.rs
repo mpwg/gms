@@ -3,14 +3,14 @@
 //! The supported subset of Jellyfin's UpdateUserPolicy operation.
 
 use axum::{
-    Json, Router,
+    Router,
+    body::Bytes,
     extract::{
         Path, State,
-        rejection::{JsonRejection, PathRejection},
+        rejection::{BytesRejection, PathRejection},
     },
     http::{HeaderMap, StatusCode},
-    middleware::map_response,
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Response, Result as HttpResult},
     routing::post,
 };
 use gms_store::{
@@ -22,23 +22,17 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{ApiResult, account_status, sessions};
+use crate::{ApiResult, account_status, sessions, validation};
 
 pub fn routes() -> Router<PgPool> {
-    Router::new()
-        .route("/Users/{userId}/Policy", post(update))
-        .route_layer(map_response(policy_error))
+    Router::new().route("/Users/{userId}/Policy", post(update))
 }
 
-async fn policy_error(response: Response) -> Response {
-    let status = response.status();
+fn policy_error(status: StatusCode) -> Response {
     match status {
-        StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN => (
-            status,
-            Json(json!({"status": status.as_u16(), "title": status.canonical_reason()})),
-        )
-            .into_response(),
-        _ => response,
+        StatusCode::BAD_REQUEST => validation::invalid(json!({"newPolicy":["Invalid policy."]})),
+        StatusCode::NOT_FOUND => validation::not_found(),
+        _ => status.into_response(),
     }
 }
 
@@ -51,6 +45,8 @@ struct Policy {
     is_administrator: Option<bool>,
     #[serde(alias = "isDisabled")]
     is_disabled: Option<bool>,
+    #[serde(alias = "isHidden")]
+    is_hidden: Option<bool>,
     #[serde(alias = "enableContentDownloading")]
     enable_content_downloading: Option<bool>,
     #[serde(alias = "enableVideoPlaybackTranscoding")]
@@ -70,13 +66,14 @@ struct Policy {
 impl Policy {
     fn changes(self) -> ApiResult<Update> {
         if self.enable_all_devices == Some(false)
+            || self.is_hidden == Some(false)
             || [
                 self.authentication_provider_id,
                 self.password_reset_provider_id,
             ]
             .into_iter()
             .flatten()
-            .any(|id| id != "Gms.Local")
+            .any(|id| id != sessions::LOCAL_PROVIDER)
         {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -102,19 +99,21 @@ impl Policy {
 async fn update(
     State(pool): State<PgPool>,
     headers: HeaderMap,
-    target: Result<Path<Uuid>, PathRejection>,
-    body: Result<Json<Policy>, JsonRejection>,
-) -> ApiResult<StatusCode> {
+    target: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> HttpResult<StatusCode> {
     let actor = sessions::current(&pool, &headers).await?;
     // Deny non-administrators before exposing validation results. The store
     // rechecks the role under lock before changing the target.
     if actor.role != Role::Admin {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(StatusCode::FORBIDDEN.into());
     }
     let Path(target) = target.map_err(|_| StatusCode::BAD_REQUEST)?;
-    let Json(policy) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
-    policy::update(&pool, actor.user_id, target, policy.changes()?)
+    let target = validation::path_id("userId", &target)?;
+    let policy: Policy = validation::object(&headers, body, "newPolicy")?;
+    let changes = policy.changes().map_err(policy_error)?;
+    policy::update(&pool, actor.user_id, target, changes)
         .await
-        .map_err(account_status)?;
+        .map_err(|error| policy_error(account_status(error)))?;
     Ok(StatusCode::NO_CONTENT)
 }

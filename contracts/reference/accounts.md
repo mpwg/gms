@@ -80,6 +80,57 @@ administrator restored the original value of 0 and verified it. This
 does not establish a token lifetime or demonstrate natural expiry.
 These observations do not count as an automated replay of every field.
 
+## Account directory
+
+These observations use hidden local accounts in the unmodified Jellyfin
+12.4.0 container. The two provider operations and the public list have
+no required input. No missing-field cases apply to them.
+
+| GET | Administrator | Ordinary account | Anonymous |
+| --- | --- | --- | --- |
+| /Users | 200, accounts sorted by name | 200, both accounts | Empty 401 |
+| /Users/{userId} | 200, selected profile | 200, either profile | Empty 401 |
+| /Users/Public | 200, empty array | 200, empty array | 200, empty array |
+| /Auth/Providers | 200, one Id and Name pair | Empty 403 | Empty 401 |
+| /Auth/PasswordResetProviders | 200, one Id and Name pair | Empty 403 | Empty 401 |
+
+An unknown UUID returned the JSON string `"User not found"` with 404.
+A malformed UUID produced a 400 with a `userId` error. The list accepted
+`isHidden` and `isDisabled` regardless of casing and used the first
+value, even when blank. A blank meant no filter. Supplying two invalid
+values returned one 400 with both fields. The anonymous request still
+returned an empty 401.
+
+GMS restricts regular users to their own profile and returns the same
+404 for another account and an unknown one. All profiles have
+`IsHidden=true`. Publishing accounts is unsupported. GMS reports the
+local provider ID `Gms.Local` for both operations and in the policy.
+The [provider checks](../../apps/gms-server/tests/policy/providers.rs)
+verify names, IDs, role restrictions and the complete GMS policy round
+trip. Linking an OpenID Connect identity adds a separate sign-in flow.
+The [store checks](../../crates/gms-store/tests/directory.rs) include
+accounts without activity timestamps, current roles and disabled targets.
+
+### Library grants
+
+For #102 T1 and T3, create two additional regular users. The administrator
+submitted full policies with one folder each to `POST /Users/{userId}/Policy`.
+On Jellyfin 12.4.0 the two 204 responses left A with Films and B with TV.
+Both directory entries agreed with the individual reads. B's attempt to
+grant TV to A returned an empty 403. A still saw Films and B still saw TV
+after a new sign-in. The administrator then changed only A to TV. Both
+reads showed TV and B's policy was unchanged. Each reference user also
+saw the Playlists view. The [GMS directory tests](../../apps/gms-server/tests/policy/directory.rs)
+check the two grants before and after the change. The [policy tests](../../apps/gms-server/tests/policy.rs)
+sign in again as both users after an unauthorized update.
+
+Anonymous updates returned 401. For an administrator, a missing user
+returned JSON 404. A malformed ID or a null JSON body produced 400 with
+errors for `userId` or `newPolicy` respectively. A request without a
+content type returned 415. GMS requires named fields and rejects unknown
+restrictions. Error details for individual type conversions and support
+for all reference policy fields remain incomplete.
+
 ## User creation
 
 On the disposable Jellyfin 12.4.0 instance, an administrator sent
@@ -123,5 +174,5 @@ creation. Five failed confirmations within one minute temporarily block
 further attempts by that account. The [store tests](../../crates/gms-store/tests/quick_connect.rs)
 exercise concurrent use, expiry, revocation and rollback. The
 [HTTP tests](../../apps/gms-server/tests/quick_connect.rs) cover the
-two-device flow. Initiation and approval in the actual player apps and
-Seerr still require version-specific checks.
+two-device flow. See the [client runs](../clients.md) for initiation in
+Plezy and Seerr with approval from a separate API session.

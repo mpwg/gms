@@ -18,6 +18,10 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+pub(super) mod directory;
+
+pub(super) const LOCAL_PROVIDER: &str = "Gms.Local";
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Credentials {
@@ -59,6 +63,7 @@ pub struct User {
 struct Policy {
     is_administrator: bool,
     is_disabled: bool,
+    is_hidden: bool,
     enable_content_downloading: bool,
     enable_video_playback_transcoding: bool,
     enable_all_folders: bool,
@@ -78,22 +83,29 @@ fn session_status(error: SessionError) -> StatusCode {
 }
 
 async fn user(pool: &PgPool, session: &Session) -> ApiResult<User> {
-    let profile = sessions::profile(pool, session)
+    sessions::profile(pool, session)
         .await
-        .map_err(session_status)?;
-    let mut dto = User::new(
-        profile.username,
-        profile.user_id,
-        profile.server_id,
-        profile.role,
-        &profile.libraries,
-        profile.has_password,
-    );
-    dto.last_login_date = Some(profile.last_login);
-    dto.last_activity_date = Some(profile.last_activity);
-    dto.policy.enable_content_downloading = profile.enable_content_downloading;
-    dto.policy.enable_video_playback_transcoding = profile.enable_video_playback_transcoding;
-    Ok(dto)
+        .map(User::from)
+        .map_err(session_status)
+}
+
+impl From<sessions::Profile> for User {
+    fn from(profile: sessions::Profile) -> Self {
+        let mut dto = Self::new(
+            profile.username,
+            profile.user_id,
+            profile.server_id,
+            profile.role,
+            &profile.libraries,
+            profile.has_password,
+        );
+        dto.last_login_date = profile.last_login;
+        dto.last_activity_date = profile.last_activity;
+        dto.policy.is_disabled = !profile.enabled;
+        dto.policy.enable_content_downloading = profile.enable_content_downloading;
+        dto.policy.enable_video_playback_transcoding = profile.enable_video_playback_transcoding;
+        dto
+    }
 }
 
 impl User {
@@ -128,13 +140,14 @@ impl User {
             policy: Policy {
                 is_administrator: admin,
                 is_disabled: false,
+                is_hidden: true,
                 enable_content_downloading: true,
                 enable_video_playback_transcoding: false,
                 enable_all_folders: admin,
                 enabled_folders: libraries.iter().map(|id| id.simple().to_string()).collect(),
                 enable_all_devices: true,
-                authentication_provider_id: "Gms.Local",
-                password_reset_provider_id: "Gms.Local",
+                authentication_provider_id: LOCAL_PROVIDER,
+                password_reset_provider_id: LOCAL_PROVIDER,
             },
         }
     }
@@ -229,17 +242,7 @@ async fn new_user_request(request: Request) -> HttpResult<NewUser> {
     if request.body().is_end_stream() {
         return Err(validation::missing("request", true).into());
     }
-    let media_type = request
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if !matches!(media_type.as_str(), "application/json" | "text/json")
-        && !(media_type.starts_with("application/") && media_type.ends_with("+json"))
-    {
+    if !validation::is_json(request.headers()) {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE.into());
     }
     let bytes = Bytes::from_request(request, &())

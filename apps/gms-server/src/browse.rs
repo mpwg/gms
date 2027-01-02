@@ -92,15 +92,7 @@ pub fn routes(pool: &PgPool) -> Router<PgPool> {
 // Jellyfin 12.4.0 returns the same problem details for absent and denied items.
 pub(crate) async fn catalog_error(response: Response) -> Response {
     if response.status() == StatusCode::NOT_FOUND {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({
-                "type": "https://tools.ietf.org/html/rfc9110#section-15.5.5",
-                "title": "Not Found",
-                "status": 404,
-            })),
-        )
-            .into_response();
+        return crate::validation::not_found();
     }
     response
 }

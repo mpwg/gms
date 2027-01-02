@@ -4,7 +4,7 @@
 
 use crate::accounts::{AccountError, Role, admin_transaction};
 use gms_auth::{AuthError, issue_token, token_digest, verify_password};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{FromRow, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 /// Device information supplied by a client during login.
@@ -40,19 +40,37 @@ pub struct Profile {
     pub user_id: Uuid,
     pub username: String,
     pub role: Role,
+    pub enabled: bool,
     pub libraries: Vec<Uuid>,
     pub enable_content_downloading: bool,
     pub enable_video_playback_transcoding: bool,
     pub has_password: bool,
-    pub last_login: String,
-    pub last_activity: String,
+    pub last_login: Option<String>,
+    pub last_activity: Option<String>,
 }
 
 /// Read the identity, grants and most recent login or playback activity
 /// from one snapshot. Recheck that the session is still valid.
 pub async fn profile(pool: &PgPool, session: &Session) -> Result<Profile, SessionError> {
-    sqlx::query_as(
-        r#"SELECT server.id AS server_id, u.id AS user_id, u.username, u.role,
+    directory(pool, session, Some(session.user_id), None)
+        .await?
+        .pop()
+        .ok_or(SessionError::Unauthorized)
+}
+
+/// List accounts visible to an API session. Only administrators can see
+/// accounts other than their own. An invisible or unknown target yields no rows.
+///
+/// # Errors
+/// Rejects invalid sessions even when no account matches the filters.
+pub async fn directory(
+    pool: &PgPool,
+    session: &Session,
+    target: Option<Uuid>,
+    disabled: Option<bool>,
+) -> Result<Vec<Profile>, SessionError> {
+    let rows = sqlx::query(
+        r#"SELECT server.id AS server_id, u.id AS user_id, u.username, u.role, u.enabled,
                   u.enable_content_downloading, u.enable_video_playback_transcoding,
                   ARRAY(SELECT library_id FROM library_grants WHERE user_id=u.id ORDER BY library_id) AS libraries,
                   EXISTS(SELECT FROM credentials WHERE user_id=u.id) AS has_password,
@@ -60,16 +78,34 @@ pub async fn profile(pool: &PgPool, session: &Session) -> Result<Profile, Sessio
                   to_char(greatest(logins.latest,
                           (SELECT max(last_seen_at) FROM playback_sessions WHERE user_id=u.id))
                           AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_activity
-           FROM users u JOIN sessions s ON s.user_id=u.id
+           FROM sessions s JOIN users actor ON actor.id=s.user_id
            CROSS JOIN server_identity server
+           LEFT JOIN users u ON (actor.role='admin' OR u.id=actor.id)
+               AND ($3::uuid IS NULL OR u.id=$3)
+               AND ($4::boolean IS NULL OR u.enabled<>$4)
            CROSS JOIN LATERAL (SELECT max(created_at) AS latest FROM sessions WHERE user_id=u.id) logins
-           WHERE s.id=$1 AND u.id=$2 AND u.enabled AND s.revoked_at IS NULL AND s.expires_at>now()"#
+           WHERE s.id=$1 AND actor.id=$2 AND actor.enabled AND NOT s.admin_browser
+               AND s.revoked_at IS NULL AND s.expires_at>now()
+           ORDER BY lower(u.username), u.username, u.id"#
     )
     .bind(session.id)
     .bind(session.user_id)
-    .fetch_optional(pool)
-    .await?
-    .ok_or(SessionError::Unauthorized)
+    .bind(target)
+    .bind(disabled)
+    .fetch_all(pool)
+    .await?;
+
+    // The left join preserves a valid caller with a null user ID on no match.
+    if rows.is_empty() {
+        return Err(SessionError::Unauthorized);
+    }
+    let mut profiles = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.try_get::<Option<Uuid>, _>("user_id")?.is_some() {
+            profiles.push(Profile::from_row(&row)?);
+        }
+    }
+    Ok(profiles)
 }
 
 /// Present the secret token to the client once and omit it from logs.

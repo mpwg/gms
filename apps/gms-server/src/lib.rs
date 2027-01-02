@@ -102,6 +102,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .merge(policy::routes())
         .merge(progress::routes())
         .merge(quick_connect::routes())
+        .merge(sessions::directory::routes())
         .merge(user_data::routes())
         .merge(user_images::routes())
         .layer(map_response(jellyfin_content_type))

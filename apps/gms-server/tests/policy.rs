@@ -7,6 +7,11 @@
 //! GMS starts video transcoding disabled and stores the account preference
 //! independently of the server's restrictions.
 
+#[path = "policy/directory.rs"]
+mod directory;
+#[path = "policy/providers.rs"]
+mod providers;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -48,7 +53,10 @@ async fn request(
         .await
         .unwrap();
     assert_eq!(response.status(), expected, "{method} {path}");
-    if matches!(expected, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN) {
+    if matches!(
+        expected,
+        StatusCode::BAD_REQUEST | StatusCode::UNSUPPORTED_MEDIA_TYPE
+    ) {
         let content_type = response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -57,13 +65,22 @@ async fn request(
         assert_eq!(content_type, Some("application/json"));
     }
     let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    if expected == StatusCode::FORBIDDEN {
+        assert!(
+            bytes.is_empty(),
+            "expected an empty 403 for {method} {path}"
+        );
+    }
     if bytes.is_empty() {
         assert_ne!(expected, StatusCode::OK);
         Value::Null
     } else {
         assert_ne!(expected, StatusCode::NO_CONTENT);
         let data: Value = serde_json::from_slice(&bytes).unwrap();
-        if matches!(expected, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN) {
+        if matches!(
+            expected,
+            StatusCode::BAD_REQUEST | StatusCode::UNSUPPORTED_MEDIA_TYPE
+        ) {
             assert_eq!(data["status"], expected.as_u16());
             assert!(data["title"].is_string());
         }
@@ -462,8 +479,62 @@ async fn policy_requires_auth_a_known_user_and_a_valid_body(pool: PgPool) {
         StatusCode::UNAUTHORIZED,
     )
     .await;
-    for body in [
+    let media_error = request(
+        &f.app,
+        Some(&f.admin),
+        "POST",
+        &path,
         None,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+    )
+    .await;
+    assert_eq!(media_error["title"], "Unsupported Media Type");
+    let missing = request(
+        &f.app,
+        Some(&f.admin),
+        "POST",
+        &path,
+        Some(Value::Null),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(
+        missing["errors"],
+        json!({
+            "": ["A non-empty request body is required."],
+            "newPolicy": ["The newPolicy field is required."]
+        })
+    );
+    let id_error = request(
+        &f.app,
+        Some(&f.admin),
+        "POST",
+        "/Users/wrong/Policy",
+        Some(json!({"IsDisabled":true})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(
+        id_error["errors"],
+        json!({"userId":["The value 'wrong' is not valid."]})
+    );
+    let missing = request(
+        &f.app,
+        Some(&f.admin),
+        "POST",
+        &format!("/Users/{}/Policy", Uuid::from_u128(47)),
+        Some(json!({"IsDisabled":true})),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(
+        missing,
+        json!({
+            "type":"https://tools.ietf.org/html/rfc9110#section-15.5.5",
+            "status":404, "title":"Not Found"
+        })
+    );
+    for body in [
         Some(json!({})),
         Some(json!({"IsAdministrator":"true"})),
         Some(json!({"EnableContentDownloading":false,"EnableVideoPlaybackTranscoding":"yes"})),
@@ -498,4 +569,19 @@ async fn policy_requires_auth_a_known_user_and_a_valid_body(pool: PgPool) {
     )
     .await;
     f.check_library(&f.a, f.movies).await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn policy_fields_require_names(pool: PgPool) {
+    let f = Fixture::new(&pool).await;
+    let policy = f.profile(&f.a).await["Policy"].clone();
+    f.change(
+        &f.admin,
+        f.a.session.user_id,
+        json!([true, null, null, null, null, null, null, null, null, null]),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(f.profile(&f.a).await["Policy"], policy);
 }

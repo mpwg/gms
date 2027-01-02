@@ -43,6 +43,11 @@ the previous token for that account and device. Other devices keep their
 sessions. Tokens expire after 30 days. The reported API version identifies the
 contract target. Full compatibility is still under test.
 
+Use `GET /Users` or `GET /Users/{userId}` to read account profiles.
+Administrators can see pending, active and disabled accounts. Other
+users can read only their own profile. All GMS accounts are hidden
+from the public sign-in list. See the [directory comparison](../contracts/reference/accounts.md#account-directory).
+
 Administrators can POST to `/Users/{userId}/Policy` to change roles,
 disable an account and replace its library grants. Disabling an account
 revokes its sessions. Omit a setting to preserve it. `EnableAllFolders`
