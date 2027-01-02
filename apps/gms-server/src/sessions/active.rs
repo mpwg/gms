@@ -46,7 +46,9 @@ fn describe(row: Active, control: bool) -> Value {
         "IsActive": true,
         "PlayState": {"CanSeek":false,"IsPaused":false,"IsMuted":false,
                       "RepeatMode":"RepeatNone","PlaybackOrder":"Default"},
-        "AdditionalUsers": [],
+        "AdditionalUsers": row.members.into_iter().map(|member|json!({
+            "UserId":member.user_id.as_simple(),"UserName":member.username
+        })).collect::<Vec<_>>(),
         "NowPlayingQueue": [],
         "PlayableMediaTypes": capabilities["PlayableMediaTypes"],
         "SupportedCommands": capabilities["SupportedCommands"],
@@ -54,20 +56,17 @@ fn describe(row: Active, control: bool) -> Value {
         "SupportsRemoteControl": control,
     });
     info["Capabilities"] = capabilities;
+    let describe_item = |id, name: &str, kind: &str| {
+        let mut item = crate::browse::base_item(id, name, kind);
+        item["ServerId"] = json!(row.server_id.as_simple());
+        item
+    };
+    if let Some(viewing) = row.viewing {
+        info["NowViewingItem"] = describe_item(viewing.item_id, &viewing.name, &viewing.kind);
+    }
     if let Some(playing) = row.playing {
         let state = playing.state.0;
-        info["NowPlayingItem"] = json!({
-            "Id":playing.item_id.as_simple(),
-            "ServerId":row.server_id.as_simple(),
-            "Name":playing.name,
-            "MediaType":"Video",
-            "Type":match playing.kind.as_str(){
-                "movie"=>"Movie",
-                "episode"=>"Episode",
-                _=>"Video",
-            },
-            "IsFolder":false,
-        });
+        info["NowPlayingItem"] = describe_item(playing.item_id, &playing.name, &playing.kind);
         let play = &mut info["PlayState"];
         play["MediaSourceId"] = json!(playing.file_id.as_simple());
         play["PositionTicks"] = playing.position_ticks.unwrap_or_default().into();

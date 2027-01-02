@@ -5,7 +5,7 @@
 use crate::progress::PlayerState;
 use crate::sessions::{Session, SessionError};
 use sqlx::{
-    FromRow, PgPool, Row,
+    FromRow, PgPool, Postgres, Row, Transaction,
     types::{Json, JsonValue},
 };
 use uuid::Uuid;
@@ -22,6 +22,21 @@ pub struct Playing {
     pub state: Json<PlayerState>,
 }
 
+#[derive(Debug, sqlx::Type)]
+#[sqlx(type_name = "record")]
+pub struct Viewing {
+    pub item_id: Uuid,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Debug, sqlx::Type)]
+#[sqlx(type_name = "record")]
+pub struct Member {
+    pub user_id: Uuid,
+    pub username: String,
+}
+
 #[derive(Debug, FromRow)]
 pub struct Active {
     pub id: Uuid,
@@ -36,6 +51,8 @@ pub struct Active {
     pub last_activity: String,
     pub last_playback: Option<String>,
     pub playing: Option<Playing>,
+    pub viewing: Option<Viewing>,
+    pub members: Vec<Member>,
     pub capabilities: Option<JsonValue>,
 }
 
@@ -55,12 +72,14 @@ pub async fn list(
                SELECT s.id, s.user_id, u.username, s.app_name, s.app_version,
                       d.external_id, d.name AS device_name, o.custom_name,
                       c.payload AS capabilities, p.last_seen_at,
-                      greatest(s.created_at, c.reported_at, p.last_seen_at) AS activity
+                      v.item_id AS viewing_id,
+                      greatest(s.created_at, c.reported_at, p.last_seen_at, v.reported_at) AS activity
                FROM sessions s
                JOIN users u ON u.id=s.user_id
                JOIN devices d ON d.id=s.device_id
                LEFT JOIN device_options o USING (external_id)
                LEFT JOIN session_capabilities c ON c.session_id=s.id
+               LEFT JOIN session_viewing v ON v.session_id=s.id
                LEFT JOIN LATERAL (
                    SELECT last_seen_at FROM playback_sessions WHERE session_id=s.id
                    ORDER BY last_seen_at DESC LIMIT 1
@@ -70,6 +89,14 @@ pub async fn list(
                  AND ($4::text IS NULL OR lower(d.external_id)=lower($4))
            )
            SELECT live.*, server.id AS server_id,
+                  (SELECT ROW(i.id,coalesce(title.value,i.name),i.kind)
+                   FROM gms_available_items(live.user_id) i
+                   LEFT JOIN LATERAL gms_text_fields(actor.id,i.id) title ON title.field='title'
+                   WHERE i.id=live.viewing_id) AS viewing,
+                  ARRAY(SELECT ROW(u.id,u.username)
+                        FROM session_members m JOIN users u ON u.id=m.user_id
+                        WHERE m.session_id=live.id AND u.enabled
+                        ORDER BY lower(u.username),u.id) AS members,
                   (SELECT ROW(p.item_id, p.file_id, coalesce(title.value,i.name), i.kind,
                               p.position_ticks, p.reported_state)
                    FROM playback_sessions p
@@ -115,6 +142,65 @@ pub async fn list(
     Ok(visible)
 }
 
+// Lock in device revocation order. Aggregating the two expiry times forces
+// PostgreSQL to acquire both locks before checking either login's lifetime.
+async fn report_transaction(
+    pool: &PgPool,
+    actor: &Session,
+    target: Uuid,
+) -> Result<Option<Transaction<'static, Postgres>>, SessionError> {
+    let mut tx = pool.begin().await?;
+    let active: bool = sqlx::query_scalar(
+        "WITH locked AS (
+             SELECT s.id, s.device_id, s.expires_at
+             FROM users u JOIN sessions s ON s.user_id=u.id
+             WHERE u.id=$2 AND u.enabled AND s.id IN ($1,$4)
+               AND NOT s.admin_browser AND s.revoked_at IS NULL
+             ORDER BY s.id FOR SHARE OF u,s
+         )
+         SELECT (max(expires_at) FILTER (WHERE id=$4)>clock_timestamp()) IS TRUE
+         FROM locked
+         HAVING max(expires_at) FILTER (WHERE id=$1 AND device_id=$3)>clock_timestamp()",
+    )
+    .bind(actor.id)
+    .bind(actor.user_id)
+    .bind(actor.device_id)
+    .bind(target)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(SessionError::Unauthorized)?;
+    Ok(active.then_some(tx))
+}
+
+/// Record what a client is looking at, independently of any playing item.
+/// As with capability reports, only the same account can name another login.
+pub async fn view(
+    pool: &PgPool,
+    actor: &Session,
+    target: Uuid,
+    item: Uuid,
+) -> Result<bool, SessionError> {
+    let Some(mut tx) = report_transaction(pool, actor, target).await? else {
+        return Ok(false);
+    };
+    let written = sqlx::query(
+        "INSERT INTO session_viewing(session_id,item_id)
+         SELECT $1,id FROM gms_available_items($2) WHERE id=$3
+         ON CONFLICT (session_id) DO UPDATE
+         SET item_id=excluded.item_id, reported_at=clock_timestamp()",
+    )
+    .bind(target)
+    .bind(actor.user_id)
+    .bind(item)
+    .execute(&mut *tx)
+    .await?;
+    if written.rows_affected() == 0 {
+        return Err(SessionError::InvalidDevice);
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Replace the current API login's capabilities.
 pub async fn report(
     pool: &PgPool,
@@ -135,33 +221,17 @@ pub async fn report_to(
     target: Uuid,
     payload: &JsonValue,
 ) -> Result<bool, SessionError> {
-    // Lock both logins in the same order as device revocation. Check expiry
-    // after locking in case we waited for a concurrent logout or replacement.
-    sqlx::query_scalar(
-        "WITH locked AS (
-             SELECT s.id, s.device_id, s.expires_at
-             FROM users u JOIN sessions s ON s.user_id=u.id
-             WHERE u.id=$2 AND u.enabled AND s.id IN ($1,$4)
-               AND NOT s.admin_browser AND s.revoked_at IS NULL
-             ORDER BY s.id FOR SHARE OF u,s
-         ), caller AS (
-             SELECT FROM locked WHERE id=$1 AND device_id=$3 AND expires_at>clock_timestamp()
-         ), written AS (
-             INSERT INTO session_capabilities(session_id, payload)
-             SELECT id,$5 FROM locked CROSS JOIN caller
-             WHERE id=$4 AND expires_at>clock_timestamp()
-             ON CONFLICT (session_id) DO UPDATE
-             SET payload=excluded.payload, reported_at=clock_timestamp()
-             RETURNING session_id
-         )
-         SELECT EXISTS(SELECT FROM written) FROM caller",
+    let Some(mut tx) = report_transaction(pool, actor, target).await? else {
+        return Ok(false);
+    };
+    sqlx::query(
+        "INSERT INTO session_capabilities(session_id, payload) VALUES ($1,$2)
+         ON CONFLICT (session_id) DO UPDATE
+         SET payload=excluded.payload, reported_at=clock_timestamp()",
     )
-    .bind(actor.id)
-    .bind(actor.user_id)
-    .bind(actor.device_id)
     .bind(target)
     .bind(payload)
-    .fetch_optional(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|error| match error.as_database_error() {
         // JSONB rejects NUL even when escaped in a JSON string or key.
@@ -169,6 +239,7 @@ pub async fn report_to(
             SessionError::InvalidDevice
         }
         _ => SessionError::Unavailable,
-    })?
-    .ok_or(SessionError::Unauthorized)
+    })?;
+    tx.commit().await?;
+    Ok(true)
 }

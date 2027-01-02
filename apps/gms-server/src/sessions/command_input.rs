@@ -10,6 +10,7 @@ use axum::{
     body::Bytes, extract::rejection::BytesRejection, http::HeaderMap,
     response::Result as HttpResult,
 };
+use gms_store::session_control::Media;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -28,6 +29,7 @@ const PLAYSTATE: &[&str] = &[
 ];
 
 pub(super) struct Command {
+    pub(super) media: Media,
     pub(super) kind: &'static str,
     pub(super) data: Value,
 }
@@ -69,24 +71,27 @@ pub(super) fn playstate(actor: Uuid, command: &str, query: Option<&str>) -> Http
         data["SeekPositionTicks"] = position.into();
     }
     Ok(Command {
+        media: Media::default(),
         kind: "Playstate",
         data,
     })
 }
 
-fn general_command(actor: Uuid, name: &str, arguments: BTreeMap<String, String>) -> Command {
-    Command {
+fn general_command(
+    actor: Uuid,
+    name: &str,
+    arguments: BTreeMap<String, String>,
+) -> HttpResult<Command> {
+    let media = super::media_request::arguments(&arguments)?;
+    Ok(Command {
+        media,
         kind: "GeneralCommand",
         data: json!({"Name":name, "Arguments":arguments, "ControllingUserId":actor.as_simple()}),
-    }
+    })
 }
 
 pub(super) fn general(actor: Uuid, command: &str) -> HttpResult<Command> {
-    Ok(general_command(
-        actor,
-        path_command(command, COMMANDS)?,
-        BTreeMap::new(),
-    ))
+    general_command(actor, path_command(command, COMMANDS)?, BTreeMap::new())
 }
 
 #[derive(Deserialize)]
@@ -122,7 +127,7 @@ pub(super) fn full(
         }))
         .into());
     }
-    Ok(general_command(actor, name, input.arguments))
+    general_command(actor, name, input.arguments)
 }
 
 #[derive(Deserialize)]
@@ -151,7 +156,7 @@ pub(super) fn message(
         arguments.insert("TimeoutMs".into(), timeout.to_string());
     }
     // The dedicated Message endpoint reports a server-originated command.
-    Ok(general_command(Uuid::nil(), "DisplayMessage", arguments))
+    general_command(Uuid::nil(), "DisplayMessage", arguments)
 }
 
 #[cfg(test)]

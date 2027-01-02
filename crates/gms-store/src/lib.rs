@@ -42,6 +42,7 @@ pub mod resume;
 pub mod scan;
 pub mod server_settings;
 pub mod session_control;
+pub mod session_members;
 pub mod sessions;
 pub mod sidecars;
 pub mod slots;

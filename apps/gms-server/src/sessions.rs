@@ -25,6 +25,7 @@ mod command_input;
 mod control;
 pub(super) mod directory;
 mod manage;
+mod media_request;
 pub(super) mod password;
 mod socket;
 

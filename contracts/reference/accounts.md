@@ -343,6 +343,61 @@ command by itself never updates the reported player state.
 See the [live state HTTP tests](../../apps/gms-server/tests/playback/now_playing.rs)
 and [slot and grant checks](../../crates/gms-store/tests/now_playing.rs).
 
+### Queues, display commands and viewing reports
+
+On unmodified Jellyfin 12.4.0 and GMS 0.1.0, connect A and B on one
+ordinary account. From B, issue these POST requests for device A.
+
+| Request under /Sessions/{sessionId} | Observed on A |
+| --- | --- |
+| Playing with PlayNow and one movie | Play with one ID and the sender's user ID |
+| Playing with PlayNext and two movies | Play in request order, audio 1, subtitles -1, start index 1 and 5,000,000 ticks |
+| Viewing with the first movie's ID, type and name | GeneralCommand with DisplayContent, the three arguments and an all-zero controller ID |
+
+Both servers returned 204. The three events agreed after checking and
+normalizing IDs and each catalog's title. B received none. The session
+still had no current movie. A's `POST /Sessions/Viewing` set
+`NowViewingItem` to the first movie. B sent another report naming A's
+session and the second movie. The second movie replaced the first.
+`NowPlayingItem` remained absent. GMS omits media paths and uses the
+reader's preferred language for this summary.
+
+Anonymous requests returned 401 on all three routes. Another ordinary
+account received 403 for both commands. Missing required fields returned
+400 with validation details. An unknown target returned 404. Four
+status differences occurred in the combined 53 HTTP checks here and
+in the membership checks below.
+
+| Input | Jellyfin | GMS |
+| --- | --- | --- |
+| Play with an unknown item | 204 and an empty list | 404 without delivery |
+| Display with an unknown item | 204 and a command | 404 without delivery |
+| Display with a malformed item ID | 204 | 400 |
+| Report with a malformed item ID | 500 | 400 |
+
+When both display type and ID were invalid, GMS reported both fields.
+The reference named only the type. The other 49 status and content-type
+checks agreed. GMS validates media access before queuing and again before
+delivery, including IDs in general command arguments. No client report
+confers access. See the [media command tests](../../apps/gms-server/tests/session_socket.rs)
+and [report checks](../../crates/gms-store/tests/active_sessions.rs).
+
+### Additional session users
+
+For `/Sessions/{sessionId}/User/{userId}`, both methods returned 401
+without a login and 404 for an unknown session. An administrator's
+POST returned 204 twice. Both session reads showed exactly one entry
+with the added user's ID and name in `AdditionalUsers`. POST by the
+owner or another ordinary user returned 403. An unknown user returned
+400 on addition and 204 on removal. The added viewer could leave with
+DELETE. A repeated administrator removal returned 204 with no members.
+
+GMS stores membership on a single API login. This is separate from
+SyncPlay. Members gain no grants or control rights and cannot report
+what another account is viewing. GMS does not copy play state to added
+viewers. See the [membership tests](../../apps/gms-server/tests/devices/members.rs)
+and [store tests](../../crates/gms-store/tests/session_members.rs).
+
 ## Quick Connect
 
 Use the [Jellyfin flow](https://jellyfin.org/docs/general/server/quick-connect/)

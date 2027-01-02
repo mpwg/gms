@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use gms_store::{
-    accounts::{Role, create_user, set_role, setup_admin},
-    active_sessions::{list, report, report_to},
+    accounts::{Role, create_user, set_grant, set_role, setup_admin},
+    active_sessions::{list, report, report_to, view},
+    catalog,
     devices::set_name,
+    session_members,
     sessions::{Client, Device, Session, SessionError, authenticate, authenticate_admin, logout},
 };
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
+use std::time::Duration;
 use uuid::Uuid;
 
 const PASSWORD: &str = "example password";
@@ -31,6 +34,22 @@ async fn login(pool: &PgPool, username: &str, id: &str) -> Session {
 async fn admin(pool: &PgPool) -> Session {
     setup_admin(pool, "Owner", PASSWORD.into()).await.unwrap();
     login(pool, "Owner", "tv").await
+}
+
+async fn movie(pool: &PgPool) -> sqlx::Result<(Uuid, Uuid)> {
+    let mut db = pool.acquire().await?;
+    let library = sqlx::query_scalar(
+        "INSERT INTO libraries(name,kind) VALUES ('Cinema','movies') RETURNING id",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    let root = catalog::register_root(&mut db, library, "/movies").await?;
+    let item = catalog::create_item(&mut db, library, catalog::Item::Movie, "Film").await?;
+    let edition = catalog::edition(&mut db, item, "Original").await?;
+    let file = Uuid::from_u128(42);
+    catalog::save_file(&mut db, library, root, file, "film.mkv").await?;
+    catalog::link_file(&mut db, edition, file).await?;
+    Ok((library, item))
 }
 
 // Jellyfin 12.4.0, GET /Sessions and POST /Sessions/Capabilities/Full.
@@ -115,6 +134,10 @@ async fn rejected(pool: &PgPool, actor: &Session) {
     ));
     assert!(matches!(
         report(pool, actor, &json!({})).await,
+        Err(SessionError::Unauthorized)
+    ));
+    assert!(matches!(
+        view(pool, actor, actor.id, Uuid::nil()).await,
         Err(SessionError::Unauthorized)
     ));
 }
@@ -249,11 +272,19 @@ async fn targeted_reports_only_reach_an_active_api_login_of_the_same_user(
     let tv = admin(&pool).await;
     let phone = login(&pool, "Owner", "phone").await;
     let payload = json!({"SupportedCommands":["Play"]});
+    let (_, item) = movie(&pool).await?;
     assert!(report_to(&pool, &phone, tv.id, &payload).await.unwrap());
+    assert!(view(&pool, &phone, tv.id, item).await.unwrap());
+    assert!(matches!(
+        view(&pool, &phone, tv.id, Uuid::nil()).await,
+        Err(SessionError::InvalidDevice)
+    ));
     let target = list(&pool, &phone, Some("tv"), 0).await.unwrap();
     assert_eq!(target[0].capabilities.as_ref(), Some(&payload));
+    assert_eq!(target[0].viewing.as_ref().unwrap().item_id, item);
     let caller = list(&pool, &phone, Some("phone"), 0).await.unwrap();
     assert_eq!(caller[0].capabilities, None);
+    assert!(caller[0].viewing.is_none());
 
     create_user(&pool, tv.user_id, "Viewer", PASSWORD.into())
         .await
@@ -280,9 +311,14 @@ async fn targeted_reports_only_reach_an_active_api_login_of_the_same_user(
             !report_to(&pool, &phone, id, &payload).await.unwrap(),
             "{id}"
         );
+        assert!(!view(&pool, &phone, id, item).await.unwrap(), "{id}");
     }
     assert!(matches!(
         report_to(&pool, &tv, phone.id, &payload).await,
+        Err(SessionError::Unauthorized)
+    ));
+    assert!(matches!(
+        view(&pool, &tv, phone.id, item).await,
         Err(SessionError::Unauthorized)
     ));
     assert_eq!(
@@ -290,6 +326,57 @@ async fn targeted_reports_only_reach_an_active_api_login_of_the_same_user(
         None
     );
     Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn neither_admin_nor_additional_viewer_can_report_for_another_account(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    let owner = admin(&pool).await;
+    let (library, item) = movie(&pool).await?;
+    for name in ["Host", "Guest"] {
+        let user = create_user(&pool, owner.user_id, name, PASSWORD.into())
+            .await
+            .unwrap();
+        set_grant(&pool, owner.user_id, user, library, true)
+            .await
+            .unwrap();
+    }
+    let host = login(&pool, "Host", "screen").await;
+    let guest = login(&pool, "Guest", "screen").await;
+    session_members::change(&pool, &owner, host.id, guest.user_id, true)
+        .await
+        .unwrap();
+    let payload = json!({"SupportsMediaControl":true});
+    for actor in [&owner, &guest] {
+        assert!(view(&pool, actor, actor.id, item).await.unwrap());
+        assert!(!view(&pool, actor, host.id, item).await.unwrap());
+        assert!(!report_to(&pool, actor, host.id, &payload).await.unwrap());
+    }
+    let visible = list(&pool, &host, None, 0).await.unwrap();
+    assert_eq!(visible.len(), 1);
+    assert!(visible[0].viewing.is_none());
+    assert!(visible[0].capabilities.is_none());
+    Ok(())
+}
+
+async fn wait_for_report(blocker: &mut PgConnection) {
+    let wait = async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks
+             WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .expect("report never waited for the other login");
 }
 
 #[sqlx::test]
@@ -304,24 +391,111 @@ async fn target_logout_in_progress_prevents_a_late_report(pool: PgPool) -> sqlx:
         .await?;
     let payload = json!({"SupportsMediaControl":true});
     let mut attempt = std::pin::pin!(report_to(&pool, &phone, tv.id, &payload));
-    let wait = async {
-        while !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT FROM pg_locks
-             WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
-        )
-        .fetch_one(&mut *logout)
-        .await
-        .unwrap()
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    };
     tokio::select! {
         _ = &mut attempt => panic!("report completed before logout"),
-        () = wait => (),
-        () = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("report never awaited logout"),
+        () = wait_for_report(&mut logout) => (),
     }
     logout.commit().await?;
     assert!(!attempt.await.unwrap());
+    Ok(())
+}
+
+async fn ordered_logins(pool: &PgPool) -> [Session; 2] {
+    let mut logins = [admin(pool).await, login(pool, "Owner", "phone").await];
+    logins.sort_by_key(|s| s.id);
+    logins
+}
+
+// Hold the second login until the first expires. Both must still be active
+// after the wait, regardless of which one is sending the report.
+async fn expire_first(
+    pool: &PgPool,
+    first: Uuid,
+    second: Uuid,
+    attempt: impl Future<Output = Result<bool, SessionError>>,
+) -> Result<bool, SessionError> {
+    let mut blocker = pool.begin().await?;
+    sqlx::query("SELECT FROM sessions WHERE id=$1 FOR UPDATE")
+        .bind(second)
+        .execute(&mut *blocker)
+        .await?;
+    sqlx::query(
+        "UPDATE sessions SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=$1",
+    )
+    .bind(first)
+    .execute(pool)
+    .await?;
+    let mut attempt = std::pin::pin!(attempt);
+    tokio::select! {
+        result = &mut attempt => panic!("report did not wait for both logins: {result:?}"),
+        () = wait_for_report(&mut blocker) => (),
+    }
+    sqlx::query(
+        "SELECT pg_sleep_until(expires_at) FROM sessions
+         WHERE id=$1 AND expires_at>clock_timestamp()",
+    )
+    .bind(first)
+    .fetch_one(&mut *blocker)
+    .await
+    .expect("first login must still be active when the report starts waiting");
+    blocker.commit().await?;
+    attempt.await
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn sender_expiry_while_waiting_prevents_capability_updates(pool: PgPool) -> sqlx::Result<()> {
+    let [sender, target] = ordered_logins(&pool).await;
+    let payload = json!({"SupportsMediaControl":true});
+    let attempt = report_to(&pool, &sender, target.id, &payload);
+    let result = expire_first(&pool, sender.id, target.id, attempt).await;
+    assert!(
+        matches!(result, Err(SessionError::Unauthorized)),
+        "{result:?}"
+    );
+    assert!(
+        list(&pool, &target, None, 0).await.unwrap()[0]
+            .capabilities
+            .is_none()
+    );
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn sender_expiry_while_waiting_prevents_viewing_updates(pool: PgPool) -> sqlx::Result<()> {
+    let [sender, target] = ordered_logins(&pool).await;
+    let (_, item) = movie(&pool).await?;
+    let attempt = view(&pool, &sender, target.id, item);
+    let result = expire_first(&pool, sender.id, target.id, attempt).await;
+    assert!(
+        matches!(result, Err(SessionError::Unauthorized)),
+        "{result:?}"
+    );
+    assert!(
+        list(&pool, &target, None, 0).await.unwrap()[0]
+            .viewing
+            .is_none()
+    );
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn target_expiry_while_waiting_prevents_viewing_updates(pool: PgPool) -> sqlx::Result<()> {
+    let [target, sender] = ordered_logins(&pool).await;
+    let (_, item) = movie(&pool).await?;
+    let attempt = view(&pool, &sender, target.id, item);
+    assert!(
+        !expire_first(&pool, target.id, sender.id, attempt)
+            .await
+            .unwrap()
+    );
+    let updated: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM session_viewing WHERE session_id=$1)")
+            .bind(target.id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(!updated);
     Ok(())
 }

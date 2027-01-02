@@ -4,7 +4,7 @@ use gms_store::{
     accounts::{Role, create_user, set_role, setup_admin},
     active_sessions, catalog,
     progress::{self, Event, Playback},
-    session_control::{authorize, connected},
+    session_control::{Media, authorize, authorize_media, connected},
     sessions::{Device, Session, SessionError, authenticate, authenticate_admin},
 };
 use serde_json::json;
@@ -191,5 +191,177 @@ async fn browser_and_inactive_logins_cannot_send_or_receive_commands(
         .await?;
     rejected(&pool, &disabled, owner.id).await;
     assert!(!authorize(&pool, &owner, disabled.id).await.unwrap());
+    Ok(())
+}
+
+// Jellyfin 12.4.0 accepts supported IDs and an empty list. GMS also
+// requires every item to remain visible to the receiving account.
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn media_commands_recheck_the_receivers_grants_even_for_admins(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    setup(&pool).await;
+    let owner = login(&pool, "Owner", "phone").await;
+    let tv = login(&pool, "Viewer", "tv").await;
+    let play = start_playback(&pool, &tv).await?;
+    let media = Media {
+        items: vec![play.item_id, play.item_id],
+        source: Some(play.file_id),
+    };
+    assert!(authorize_media(&pool, &owner, tv.id, &media).await.unwrap());
+    assert!(matches!(
+        authorize_media(&pool, &tv, owner.id, &media).await,
+        Err(SessionError::Forbidden)
+    ));
+    assert!(
+        !authorize_media(&pool, &owner, Uuid::nil(), &media)
+            .await
+            .unwrap()
+    );
+    sqlx::query("DELETE FROM library_grants WHERE user_id=$1")
+        .bind(tv.user_id)
+        .execute(&pool)
+        .await?;
+    assert!(!authorize_media(&pool, &owner, tv.id, &media).await.unwrap());
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn media_lists_require_every_item_and_a_matching_source(pool: PgPool) -> sqlx::Result<()> {
+    setup(&pool).await;
+    let tv = login(&pool, "Viewer", "tv").await;
+    let phone = login(&pool, "Viewer", "phone").await;
+    let play = start_playback(&pool, &tv).await?;
+    let unknown = Uuid::nil();
+    for (items, source, allowed) in [
+        (vec![], None, true),
+        (vec![], Some(play.file_id), false),
+        (vec![play.item_id], None, true),
+        (vec![play.item_id, unknown], Some(play.file_id), false),
+        (vec![play.item_id], Some(unknown), false),
+    ] {
+        let media = Media { items, source };
+        assert_eq!(
+            authorize_media(&pool, &phone, tv.id, &media).await.unwrap(),
+            allowed,
+            "{media:?}"
+        );
+    }
+
+    let media = Media {
+        items: vec![unknown],
+        source: None,
+    };
+    login(&pool, "Viewer", "phone").await;
+    assert!(matches!(
+        authorize_media(&pool, &phone, tv.id, &media).await,
+        Err(SessionError::Unauthorized)
+    ));
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn display_items_follow_their_available_episodes(pool: PgPool) -> sqlx::Result<()> {
+    use catalog::Item;
+    setup(&pool).await;
+    let tv = login(&pool, "Owner", "tv").await;
+    let phone = login(&pool, "Owner", "phone").await;
+    let mut db = pool.acquire().await?;
+    let library = sqlx::query_scalar(
+        "INSERT INTO libraries(name,kind) VALUES ('Shows','shows') RETURNING id",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    let root = catalog::register_root(&mut db, library, "/shows").await?;
+    let series_id = catalog::create_item(&mut db, library, Item::Series, "Island").await?;
+    let season_id = catalog::create_item(
+        &mut db,
+        library,
+        Item::Season {
+            series_id,
+            number: 1,
+        },
+        "Season One",
+    )
+    .await?;
+    let episode = catalog::create_item(
+        &mut db,
+        library,
+        Item::Episode {
+            season_id,
+            number: 1,
+        },
+        "Harbor",
+    )
+    .await?;
+    let source = Uuid::from_u128(22);
+    let edition = catalog::edition(&mut db, episode, "Broadcast").await?;
+    catalog::save_file(&mut db, library, root, source, "episode.mkv").await?;
+    catalog::link_file(&mut db, edition, source).await?;
+    drop(db);
+
+    let mut media = Media {
+        items: vec![series_id, season_id, episode],
+        source: Some(source),
+    };
+    assert!(authorize_media(&pool, &phone, tv.id, &media).await.unwrap());
+    media.items = vec![series_id];
+    assert!(!authorize_media(&pool, &phone, tv.id, &media).await.unwrap());
+    media.source = None;
+    assert!(authorize_media(&pool, &phone, tv.id, &media).await.unwrap());
+    sqlx::query("UPDATE edition_files SET retired=true WHERE file_id=$1")
+        .bind(source)
+        .execute(&pool)
+        .await?;
+    assert!(!authorize_media(&pool, &phone, tv.id, &media).await.unwrap());
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn an_alternate_cut_cannot_stand_in_for_an_ineligible_source(
+    pool: PgPool,
+) -> sqlx::Result<()> {
+    setup(&pool).await;
+    let tv = login(&pool, "Viewer", "tv").await;
+    let phone = login(&pool, "Viewer", "phone").await;
+    let play = start_playback(&pool, &tv).await?;
+    let mut db = pool.acquire().await?;
+    let (library, root) = sqlx::query_as("SELECT library_id,root_id FROM media_files WHERE id=$1")
+        .bind(play.file_id)
+        .fetch_one(&mut *db)
+        .await?;
+    let file = Uuid::from_u128(12);
+    let edition = catalog::edition(&mut db, play.item_id, "Alternate").await?;
+    catalog::save_file(&mut db, library, root, file, "alternate.mkv").await?;
+    catalog::link_file(&mut db, edition, file).await?;
+    drop(db);
+    let media = Media {
+        items: vec![play.item_id],
+        source: Some(file),
+    };
+    assert!(authorize_media(&pool, &phone, tv.id, &media).await.unwrap());
+    for change in [
+        "UPDATE media_files SET available=false WHERE id=$1",
+        "UPDATE media_files SET available=true, needs_review=true WHERE id=$1",
+    ] {
+        sqlx::query(change).bind(file).execute(&pool).await?;
+        assert!(
+            !authorize_media(&pool, &phone, tv.id, &media).await.unwrap(),
+            "{change}"
+        );
+    }
+    sqlx::query("UPDATE media_files SET needs_review=false WHERE id=$1")
+        .bind(file)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE edition_files SET retired=true WHERE file_id=$1")
+        .bind(file)
+        .execute(&pool)
+        .await?;
+    assert!(!authorize_media(&pool, &phone, tv.id, &media).await.unwrap());
     Ok(())
 }

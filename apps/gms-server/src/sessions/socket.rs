@@ -13,7 +13,10 @@ use axum::{
     response::Response,
 };
 use futures_util::{SinkExt, StreamExt};
-use gms_store::{session_control, sessions::Session};
+use gms_store::{
+    session_control,
+    sessions::{Session, SessionError},
+};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,9 +43,19 @@ use uuid::Uuid;
 const GRACE: Duration = Duration::from_secs(90);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-struct Delivery {
-    actor: Session,
-    command: Command,
+pub(super) struct Delivery {
+    pub(super) actor: Session,
+    pub(super) command: Command,
+}
+
+impl Delivery {
+    pub(super) async fn authorized(
+        &self,
+        pool: &PgPool,
+        target: Uuid,
+    ) -> Result<bool, SessionError> {
+        session_control::authorize_media(pool, &self.actor, target, &self.command.media).await
+    }
 }
 
 #[derive(Clone, Default)]
@@ -55,13 +68,13 @@ impl Connections {
             .is_ok_and(|map| map.get(&id).is_some_and(|s| !s.is_closed()))
     }
 
-    pub(super) fn dispatch(&self, actor: Session, target: Uuid, command: Command) -> ApiResult<()> {
+    pub(super) fn dispatch(&self, target: Uuid, delivery: Delivery) -> ApiResult<()> {
         let map = self.0.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         // The reference also accepts commands for signed-in, offline players.
         // Never replay those commands when a device later reconnects.
         if let Some(sender) = map.get(&target) {
             sender
-                .try_send(Delivery { actor, command })
+                .try_send(delivery)
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         }
         Ok(())
@@ -156,11 +169,12 @@ async fn serve(
             biased;
             ()=sleep_until(deadline)=>break,
             delivery=channel.inbox.recv()=>{
-                let Some(Delivery{actor:sender,command})=delivery else {break};
+                let Some(delivery)=delivery else {break};
                 // A logout, demotion or replacement can race an enqueued message.
-                if !matches!(session_control::authorize(&pool,&sender,actor.id).await,Ok(true)){
+                if !matches!(delivery.authorized(&pool,actor.id).await,Ok(true)){
                     continue;
                 }
+                let command = delivery.command;
                 event(command.kind,Some(command.data))
             }
             incoming=ws.next()=>{

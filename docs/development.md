@@ -63,7 +63,7 @@ See the [reference comparison](../contracts/reference/accounts.md#device-managem
 `GET /Sessions` lists the current account's live API logins. Administrators
 can see all accounts. Filter by `deviceId` or restrict results to a
 positive number of `activeWithinSeconds`. Activity includes sign-in,
-capability reports and playback check-ins. During playback, the list
+capability reports, viewing reports and playback check-ins. During playback, the list
 includes the current source, position and client-reported state. GMS
 uses the reader's preferred title language and omits the media path.
 
@@ -87,6 +87,19 @@ Administrators can also address other users. A 204 acknowledges receipt.
 Commands for an offline device are never queued for reconnection.
 The client must report playback changes. See the
 [remote command comparison](../contracts/reference/accounts.md#remote-commands).
+
+POST `/Sessions/{sessionId}/Playing` with `playCommand` and `itemIds`
+to queue up to 256 titles. POST `/Sessions/{sessionId}/Viewing` with
+`itemId`, `itemType` and `itemName` to ask the other device to display
+details. Both accounts must have access to every requested title.
+The receiving client reports the open title via `POST /Sessions/Viewing`
+with `itemId`. Only a report sets `NowViewingItem`.
+
+Administrators can add a viewer to a login via
+`POST /Sessions/{sessionId}/User/{userId}`. Use DELETE on the same path
+to remove them. Owners may remove viewers and viewers can leave.
+The association grants no library or remote control rights. It does
+not synchronize playback or copy the owner's viewing history.
 
 ### Account directory
 

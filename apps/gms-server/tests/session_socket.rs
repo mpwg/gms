@@ -174,8 +174,7 @@ impl Server {
 struct Channel(WebSocketStream<TcpStream>);
 
 impl Channel {
-    async fn expect(&mut self, expected: Value) {
-        let kind = &expected["MessageType"];
+    async fn receive(&mut self, kind: &str) -> Value {
         let Ok(Some(Ok(Message::Text(text)))) = timeout(LIMIT, self.0.next()).await else {
             panic!("expected a {kind} text frame");
         };
@@ -187,6 +186,13 @@ impl Channel {
             .expect("missing MessageId");
         assert_eq!(id.len(), 32);
         assert!(id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(message["MessageType"], kind);
+        message
+    }
+
+    async fn expect(&mut self, expected: Value) {
+        let kind = expected["MessageType"].as_str().unwrap();
+        let message = self.receive(kind).await;
         assert!(message == expected, "unexpected {kind} envelope or data");
     }
 
@@ -372,4 +378,159 @@ async fn replacement_and_logout_retire_the_exact_command_channel(pool: PgPool) {
     server
         .reject_upgrade(Some(authorization(&current, "tv")))
         .await;
+}
+
+// Jellyfin 12.4.0 distinguishes sending DisplayContent to a player
+// from that player's subsequent POST /Sessions/Viewing.
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn play_and_display_commands_are_distinct_from_current_viewing(pool: PgPool) {
+    let server = Server::start(&pool).await;
+    let tv = login(&pool, "Lee", "tv").await;
+    let phone = login(&pool, "Lee", "phone").await;
+    let mut receiver = server.connect(&tv).await;
+    let mut remote = server.connect(&phone).await;
+    server.report(&tv).await;
+    let user = tv.session.user_id;
+    let (library, items) = movies(&pool, &server, user).await;
+    let list = || {
+        server.request(
+            &phone,
+            Request::get("/Sessions?deviceId=tv"),
+            StatusCode::OK,
+        )
+    };
+    let queue = format!(
+        "Playing?playCommand=PlayNext&itemIds={},{}&audioStreamIndex=1&subtitleStreamIndex=-1&startIndex=1&startPositionTicks=5000000",
+        items[0], items[1]
+    );
+    let display = format!("Viewing?itemType=Movie&itemId={}&itemName=Indigo", items[0]);
+    server
+        .command(&phone, &tv, &queue, StatusCode::NO_CONTENT)
+        .await;
+    receiver.expect(json!({
+        "MessageType":"Play","Data":{"ItemIds":items,"PlayCommand":"PlayNext","AudioStreamIndex":1,
+        "SubtitleStreamIndex":-1,"StartIndex":1,"StartPositionTicks":5000000,"ControllingUserId":user.as_simple()}
+    })).await;
+    server
+        .command(&phone, &tv, &display, StatusCode::NO_CONTENT)
+        .await;
+    receiver.expect(json!({
+        "MessageType":"GeneralCommand","Data":{"Name":"DisplayContent","ControllingUserId":Uuid::nil().as_simple(),
+        "Arguments":{"ItemId":items[0],"ItemType":"Movie","ItemName":"Indigo"}}
+    })).await;
+    let before = list().await;
+    assert!(before[0].get("NowViewingItem").is_none());
+    assert!(before[0].get("NowPlayingItem").is_none());
+    for (actor, query, index) in [
+        (&tv, format!("itemId={}", items[0]), 0),
+        (
+            &phone,
+            format!("sessionId={}&itemId={}", tv.session.id.simple(), items[1]),
+            1,
+        ),
+    ] {
+        server
+            .request(
+                actor,
+                Request::post(format!("/Sessions/Viewing?{query}")),
+                StatusCode::NO_CONTENT,
+            )
+            .await;
+        let viewed = list().await;
+        let item = &viewed[0]["NowViewingItem"];
+        assert_eq!(item["Id"], items[index]);
+        assert_eq!(item["Name"], ["Indigo", "Azure"][index]);
+        assert_eq!(item["Type"], "Movie");
+        assert!(item.get("Path").is_none());
+    }
+    accounts::set_grant(&pool, server.owner, user, library, false)
+        .await
+        .unwrap();
+    assert!(list().await[0].get("NowViewingItem").is_none());
+    for action in [&queue, &display] {
+        server
+            .command(&phone, &tv, action, StatusCode::NOT_FOUND)
+            .await;
+    }
+    receiver.keep_alive().await;
+    remote.keep_alive().await;
+}
+
+async fn movies(pool: &PgPool, server: &Server, user: Uuid) -> (Uuid, Vec<String>) {
+    use gms_store::catalog::{self, Item};
+    let library = sqlx::query_scalar(
+        "INSERT INTO libraries(name,kind) VALUES ('Films','movies') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    accounts::set_grant(pool, server.owner, user, library, true)
+        .await
+        .unwrap();
+    let mut db = pool.acquire().await.unwrap();
+    let root = catalog::register_root(&mut db, library, "/Movies")
+        .await
+        .unwrap();
+    let mut items = Vec::new();
+    for title in ["Indigo", "Azure"] {
+        let id = catalog::create_item(&mut db, library, Item::Movie, title)
+            .await
+            .unwrap();
+        let file = Uuid::new_v4();
+        catalog::save_file(&mut db, library, root, file, &format!("{title}.mp4"))
+            .await
+            .unwrap();
+        let edition = catalog::edition(&mut db, id, "Main").await.unwrap();
+        catalog::link_file(&mut db, edition, file).await.unwrap();
+        items.push(id.simple().to_string());
+    }
+    drop(db);
+    (library, items)
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn full_media_commands_check_each_named_item_before_delivery(pool: PgPool) {
+    let server = Server::start(&pool).await;
+    let tv = login(&pool, "Lee", "tv").await;
+    let remote = login(&pool, "Robin", "office").await;
+    let mut receiver = server.connect(&tv).await;
+    let (library, items) = movies(&pool, &server, tv.session.user_id).await;
+    let path = format!("/Sessions/{}/Command", tv.session.id.simple());
+    let send = |name, arguments: Value| {
+        let payload = json!({"Name":name, "Arguments":arguments});
+        let request = Request::post(&path)
+            .header(header::AUTHORIZATION, authorization(&remote, "office"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        server.app.clone().oneshot(request)
+    };
+    let display = json!({"ItemId":items[0],"ItemType":"Movie","ItemName":"Indigo"});
+    let response = send("DisplayContent", display.clone()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    receiver
+        .expect(json!({
+            "MessageType":"GeneralCommand","Data":{"Name":"DisplayContent","Arguments":display,
+            "ControllingUserId":remote.session.user_id.as_simple()}
+        }))
+        .await;
+    accounts::set_grant(&pool, server.owner, tv.session.user_id, library, false)
+        .await
+        .unwrap();
+    for (name, args) in [
+        ("DisplayContent", display),
+        ("PlayNext", json!({"itemIds":items.join(",")})),
+        (
+            "PlayMediaSource",
+            json!({"MediaSourceId":Uuid::new_v4().as_simple()}),
+        ),
+    ] {
+        let response = send(name, args).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{name}");
+    }
+    let malformed = send("Play", json!({"ItemIds":"not-an-id"})).await.unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    receiver.keep_alive().await;
 }

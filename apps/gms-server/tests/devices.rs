@@ -16,6 +16,8 @@ use uuid::Uuid;
 
 #[path = "devices/commands.rs"]
 mod commands;
+#[path = "devices/members.rs"]
+mod members;
 #[path = "devices/sessions.rs"]
 mod sessions;
 
@@ -45,6 +47,16 @@ async fn call(
     assert_eq!(response.status(), expected, "{path}");
     let (parts, body) = response.into_parts();
     let bytes = to_bytes(body, 1024 * 1024).await.unwrap();
+    if path.starts_with("/Sessions/")
+        && matches!(expected, StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST)
+        && parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v == "text/plain")
+    {
+        assert_eq!(bytes.as_ref(), b"Error processing request.");
+        return Value::Null;
+    }
     if matches!(
         expected,
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NO_CONTENT

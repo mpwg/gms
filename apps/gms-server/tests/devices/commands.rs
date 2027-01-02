@@ -194,3 +194,69 @@ async fn t3_an_unrelated_account_cannot_send_a_stop_even_when_claiming_to_be_the
     }
     assert_eq!(f.read("/Sessions?deviceId=office").await, owner);
 }
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn viewing_and_media_commands_distinguish_missing_fields_and_unknown_targets(pool: PgPool) {
+    let f = Fixture::new(&pool).await;
+    let session = f.read("/Sessions?deviceId=tv").await;
+    let id = session[0]["Id"].as_str().unwrap();
+    let viewer = Some(f.viewer.as_str());
+    for (endpoint, required) in [
+        (format!("/Sessions/{id}/Playing"), vec!["playCommand"]),
+        (
+            format!("/Sessions/{id}/Viewing"),
+            vec!["itemId", "itemType", "itemName"],
+        ),
+        ("/Sessions/Viewing".to_owned(), vec!["itemId"]),
+    ] {
+        call(
+            &f.app,
+            Request::post(&endpoint),
+            None,
+            None,
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+        let problem = call(
+            &f.app,
+            Request::post(&endpoint),
+            viewer,
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        for key in required {
+            assert!(problem["errors"][key].is_array(), "{endpoint} {key}");
+        }
+    }
+    let item = uuid::Uuid::from_u128(47).simple();
+    for path in [
+        format!("/Sessions/Viewing?sessionId=absent&itemId={item}"),
+        format!("/Sessions/absent/Playing?itemIds={item}&playCommand=PlayNow"),
+        format!("/Sessions/absent/Viewing?itemType=Movie&itemId={item}&itemName=Test"),
+    ] {
+        call(
+            &f.app,
+            Request::post(path),
+            viewer,
+            None,
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+    let invalid = call(
+        &f.app,
+        Request::post(format!("/Sessions/Viewing?itemId={item}")),
+        viewer,
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(invalid.is_null());
+    assert!(
+        f.read("/Sessions?deviceId=tv").await[0]
+            .get("NowViewingItem")
+            .is_none()
+    );
+}

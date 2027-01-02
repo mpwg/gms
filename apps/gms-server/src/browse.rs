@@ -373,7 +373,14 @@ fn collection(library: Library, server: Uuid) -> Value {
 }
 
 fn summary(entry: &Entry) -> Value {
-    let (kind, folder) = match entry.kind.as_str() {
+    let mut item = base_item(entry.id, &entry.name, &entry.kind);
+    item["IndexNumber"] = json!(entry.index_number);
+    item["ParentIndexNumber"] = json!(entry.parent_index_number);
+    item
+}
+
+pub(crate) fn base_item(item: Uuid, name: &str, kind: &str) -> Value {
+    let (kind, folder) = match kind {
         "movie" => ("Movie", false),
         "series" => ("Series", true),
         "season" => ("Season", true),
@@ -381,9 +388,8 @@ fn summary(entry: &Entry) -> Value {
         _ => ("Video", false),
     };
     json!({
-        "Id": id(entry.id), "Name": entry.name, "Type": kind, "IsFolder": folder,
+        "Id": id(item), "Name": name, "Type": kind, "IsFolder": folder,
         "MediaType": if folder { "Unknown" } else { "Video" },
-        "IndexNumber": entry.index_number, "ParentIndexNumber": entry.parent_index_number,
     })
 }
 
