@@ -54,6 +54,30 @@ fn describe(row: Active, control: bool) -> Value {
         "SupportsRemoteControl": control,
     });
     info["Capabilities"] = capabilities;
+    if let Some(playing) = row.playing {
+        let state = playing.state.0;
+        info["NowPlayingItem"] = json!({
+            "Id":playing.item_id.as_simple(),
+            "ServerId":row.server_id.as_simple(),
+            "Name":playing.name,
+            "MediaType":"Video",
+            "Type":match playing.kind.as_str(){
+                "movie"=>"Movie",
+                "episode"=>"Episode",
+                _=>"Video",
+            },
+            "IsFolder":false,
+        });
+        let play = &mut info["PlayState"];
+        play["MediaSourceId"] = json!(playing.file_id.as_simple());
+        play["PositionTicks"] = playing.position_ticks.unwrap_or_default().into();
+        play["CanSeek"] = state.can_seek.into();
+        play["IsPaused"] = state.is_paused.into();
+        play["IsMuted"] = state.is_muted.into();
+        if let Some(method) = state.play_method {
+            play["PlayMethod"] = json!(method);
+        }
+    }
     info
 }
 

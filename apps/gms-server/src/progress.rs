@@ -13,7 +13,7 @@ use axum::{
     routing::{get, post},
 };
 use gms_store::{
-    progress::{self, Event},
+    progress::{self, Event, PlayerState},
     resume::VideoKinds,
     slots,
 };
@@ -50,6 +50,8 @@ struct Report {
     user_id: Option<Uuid>,
     #[serde(alias = "sessionId")]
     session_id: Option<Uuid>,
+    #[serde(flatten)]
+    player: PlayerState,
 }
 
 #[derive(Deserialize)]
@@ -104,7 +106,7 @@ impl Viewer {
         &self,
         request: Request,
         field: &str,
-    ) -> HttpResult<(slots::Request, Option<i64>)> {
+    ) -> HttpResult<(slots::Request, Option<i64>, PlayerState)> {
         if request.body().is_end_stream() {
             return Err(validation::missing(field, true).into());
         }
@@ -134,11 +136,17 @@ impl Viewer {
                 file_id: report.media_source_id,
             },
             report.position_ticks,
+            report.player,
         ))
     }
 
-    async fn report(&self, play: slots::Request, event: Event) -> HttpResult<StatusCode> {
-        let result = accepted(progress::report(&self.pool, play, event).await)?;
+    async fn report(
+        &self,
+        play: slots::Request,
+        event: Event,
+        player: PlayerState,
+    ) -> HttpResult<StatusCode> {
+        let result = accepted(progress::report_player(&self.pool, play, event, player).await)?;
         if !matches!(event, Event::Stop(_))
             && let Some(id) = play.play_session_id
         {
@@ -163,18 +171,18 @@ fn accepted(result: sqlx::Result<bool>) -> HttpResult<StatusCode> {
 }
 
 async fn start(viewer: Viewer, request: Request) -> HttpResult<StatusCode> {
-    let (play, ticks) = viewer.playback(request, "playbackStartInfo").await?;
-    viewer.report(play, Event::Start(ticks)).await
+    let (play, ticks, player) = viewer.playback(request, "playbackStartInfo").await?;
+    viewer.report(play, Event::Start(ticks), player).await
 }
 
 async fn update(viewer: Viewer, request: Request) -> HttpResult<StatusCode> {
-    let (play, ticks) = viewer.playback(request, "playbackProgressInfo").await?;
+    let (play, ticks, player) = viewer.playback(request, "playbackProgressInfo").await?;
     let position = ticks.ok_or(StatusCode::BAD_REQUEST)?;
-    viewer.report(play, Event::Progress(position)).await
+    viewer.report(play, Event::Progress(position), player).await
 }
 
 async fn stop(viewer: Viewer, request: Request) -> HttpResult<StatusCode> {
-    let (play, ticks) = viewer.playback(request, "playbackStopInfo").await?;
+    let (play, ticks, player) = viewer.playback(request, "playbackStopInfo").await?;
     if let Some(play) = play.playback()
         && let Some(hls) = &viewer.hls
         && hls.owns(play).await
@@ -183,7 +191,7 @@ async fn stop(viewer: Viewer, request: Request) -> HttpResult<StatusCode> {
         hls.stop(play, None).await;
         return Ok(result);
     }
-    viewer.report(play, Event::Stop(ticks)).await
+    viewer.report(play, Event::Stop(ticks), player).await
 }
 
 async fn ping(viewer: Viewer) -> HttpResult<StatusCode> {

@@ -1,10 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! API logins and the capabilities reported for each login.
+//! API logins, reported capabilities and current playback.
 
+use crate::progress::PlayerState;
 use crate::sessions::{Session, SessionError};
-use sqlx::{FromRow, PgPool, Row, types::JsonValue};
+use sqlx::{
+    FromRow, PgPool, Row,
+    types::{Json, JsonValue},
+};
 use uuid::Uuid;
+
+/// The most recent active report with a live lease on its exact source.
+#[derive(Debug, sqlx::Type)]
+#[sqlx(type_name = "record")]
+pub struct Playing {
+    pub item_id: Uuid,
+    pub file_id: Uuid,
+    pub name: String,
+    pub kind: String,
+    pub position_ticks: Option<i64>,
+    pub state: Json<PlayerState>,
+}
 
 #[derive(Debug, FromRow)]
 pub struct Active {
@@ -19,6 +35,7 @@ pub struct Active {
     pub custom_name: Option<String>,
     pub last_activity: String,
     pub last_playback: Option<String>,
+    pub playing: Option<Playing>,
     pub capabilities: Option<JsonValue>,
 }
 
@@ -53,6 +70,19 @@ pub async fn list(
                  AND ($4::text IS NULL OR lower(d.external_id)=lower($4))
            )
            SELECT live.*, server.id AS server_id,
+                  (SELECT ROW(p.item_id, p.file_id, coalesce(title.value,i.name), i.kind,
+                              p.position_ticks, p.reported_state)
+                   FROM playback_sessions p
+                   JOIN playback_slots slot USING (user_id, session_id, item_id, edition_id, file_id)
+                   JOIN gms_active_files a ON a.edition_id=p.edition_id AND a.file_id=p.file_id
+                   JOIN gms_readable_libraries(p.user_id) l ON l.id=a.library_id
+                   JOIN media_files f ON f.id=p.file_id
+                   JOIN items i ON i.id=p.item_id
+                   LEFT JOIN LATERAL gms_text_fields(actor.id,p.item_id) title ON title.field='title'
+                   WHERE p.session_id=live.id AND p.user_id=live.user_id AND p.state='active'
+                     AND slot.play_session_id=p.id AND NOT slot.downloading
+                     AND slot.expires_at>statement_timestamp() AND f.available AND NOT f.needs_review
+                   ORDER BY p.last_seen_at DESC, p.id LIMIT 1) AS playing,
                   to_char(activity AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_activity,
                   to_char(last_seen_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_playback
            FROM sessions login JOIN users actor ON actor.id=login.user_id

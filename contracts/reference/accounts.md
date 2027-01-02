@@ -323,6 +323,26 @@ See the [socket tests](../../apps/gms-server/tests/session_socket.rs),
 [command errors](../../apps/gms-server/tests/devices/commands.rs) and
 [database checks](../../crates/gms-store/tests/session_control.rs).
 
+### Playback state after a denied stop
+
+Start a movie on A, report a Direct Play position of 9,000,000 ticks,
+then read A's session from B. From an unrelated ordinary account send
+`POST /Sessions/{sessionId}/Playing/Stop` and read A again. In the
+12.4.0 reference and GMS 0.1.0, the response was plain text 403.
+Neither socket received a Stop event. Both reads showed the same item,
+source and position. A's next progress report advanced the position
+to 12,000,000 ticks. Only the player's own stop cleared the item.
+The reference also sent a UserDataChanged message to each device.
+GMS did not send these notifications in this run.
+
+GMS returns a reduced item summary, resolves the title for the reader
+and omits the file path. The source must have a matching active
+playback slot, an available file and a current library grant. A remote
+command by itself never updates the reported player state.
+
+See the [live state HTTP tests](../../apps/gms-server/tests/playback/now_playing.rs)
+and [slot and grant checks](../../crates/gms-store/tests/now_playing.rs).
+
 ## Quick Connect
 
 Use the [Jellyfin flow](https://jellyfin.org/docs/general/server/quick-connect/)

@@ -63,7 +63,9 @@ See the [reference comparison](../contracts/reference/accounts.md#device-managem
 `GET /Sessions` lists the current account's live API logins. Administrators
 can see all accounts. Filter by `deviceId` or restrict results to a
 positive number of `activeWithinSeconds`. Activity includes sign-in,
-capability reports and playback check-ins.
+capability reports and playback check-ins. During playback, the list
+includes the current source, position and client-reported state. GMS
+uses the reader's preferred title language and omits the media path.
 
 POST `/Sessions/Capabilities` with query parameters or send a JSON object
 to `/Sessions/Capabilities/Full`. Omit `id` to replace the current login's

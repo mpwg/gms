@@ -3,7 +3,8 @@
 //! Playback reports bound to the authenticated account and login session.
 
 use crate::slots::{self, Request};
-use sqlx::{PgConnection, PgPool};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgConnection, PgPool, types::Json};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug)]
@@ -20,6 +21,31 @@ pub enum Event {
     Start(Option<i64>),
     Progress(i64),
     Stop(Option<i64>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlayMethod {
+    #[serde(alias = "directplay")]
+    DirectPlay,
+    #[serde(alias = "directstream")]
+    DirectStream,
+    #[serde(alias = "transcode")]
+    Transcode,
+}
+
+/// Client observations only. These flags never grant access to a file
+/// or select a format or transcoder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct PlayerState {
+    #[serde(alias = "canSeek")]
+    pub can_seek: bool,
+    #[serde(alias = "isPaused")]
+    pub is_paused: bool,
+    #[serde(alias = "isMuted")]
+    pub is_muted: bool,
+    #[serde(alias = "playMethod", skip_serializing_if = "Option::is_none")]
+    pub play_method: Option<PlayMethod>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -126,7 +152,18 @@ pub async fn report(
     request: impl Into<Request>,
     event: Event,
 ) -> sqlx::Result<bool> {
-    apply_report(pool, request.into(), event, false).await
+    report_player(pool, request.into(), event, PlayerState::default()).await
+}
+
+/// Persist flags and position together, subject to the same slot and
+/// source checks as the playback event.
+pub async fn report_player(
+    pool: &PgPool,
+    request: Request,
+    event: Event,
+    player: PlayerState,
+) -> sqlx::Result<bool> {
+    apply_report(pool, request, event, player, false).await
 }
 
 /// A server-side presentation already binds the concrete source to the
@@ -136,13 +173,21 @@ pub async fn stop_selected(
     play: Playback,
     ticks: Option<i64>,
 ) -> sqlx::Result<bool> {
-    apply_report(pool, play.into(), Event::Stop(ticks), true).await
+    apply_report(
+        pool,
+        play.into(),
+        Event::Stop(ticks),
+        PlayerState::default(),
+        true,
+    )
+    .await
 }
 
 async fn apply_report(
     pool: &PgPool,
     request: Request,
     event: Event,
+    player: PlayerState,
     selected: bool,
 ) -> sqlx::Result<bool> {
     let position = match event {
@@ -270,7 +315,7 @@ async fn apply_report(
             last_seen_at = clock_timestamp(), position_ticks = coalesce($5, position_ticks),
             confirmation = CASE WHEN $5 IS NULL THEN confirmation
                                 ELSE nextval('playback_confirmation') END,
-            reset_resume = $6
+            reset_resume = $6, reported_state = $7
          WHERE id = $1",
     )
     .bind(play.play_session_id)
@@ -279,6 +324,7 @@ async fn apply_report(
     .bind(state)
     .bind(position)
     .bind(action != StopAction::Resume)
+    .bind(Json(player))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
