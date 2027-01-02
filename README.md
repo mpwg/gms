@@ -12,7 +12,9 @@ Users can [search and filter the catalog](docs/development.md#catalog-filters) a
 
 In [Libraries](docs/development.md#library-administration), change media directories, review assignment problems, rank providers and lock translations or artwork. Clients can request [resized posters and backdrops](docs/development.md#artwork) in PNG, JPEG or WebP. Creating libraries and importing provider data require the Rust API.
 
-Direct Play supports [external subtitles](docs/development.md#external-subtitles) and [embedded tracks](docs/development.md#embedded-subtitles) in MKV and MP4. [Bazarr](docs/development.md#bazarr) can notify GMS when subtitles change. Administrators can manage [original file downloads](docs/development.md#original-file-downloads) per account.
+Direct Play supports [external subtitles](docs/development.md#external-subtitles) and [embedded tracks](docs/development.md#embedded-subtitles) in MKV and MP4. [Bazarr](docs/development.md#bazarr) can notify GMS when subtitles change.
+
+Administrators can manage [original file downloads](docs/development.md#original-file-downloads) per account. The Rust API can register [multi-file movies](docs/development.md#multi-file-movies).
 
 [Plezy on Linux](contracts/clients.md) can sign in with Quick Connect, play original files and report progress. [Seerr](docs/development.md#seerr) can sign in and scan explicitly shared libraries. Its Jellyfin web links return 404 because GMS has no web player.
 

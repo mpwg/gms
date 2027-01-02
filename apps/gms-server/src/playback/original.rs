@@ -3,8 +3,8 @@
 //! Share file validation, byte ranges, rate checks and slot admission with Direct Play.
 
 use super::{
-    ApiResult, MP4_CONTAINERS, Target, admission, ceiling, container, database, exceeds_limit,
-    source_rate, verified_open,
+    ApiResult, MP4_CONTAINERS, Target, admission, ceiling, container, exceeds_limit, source_rate,
+    verified_open,
 };
 use crate::direct;
 use axum::{
@@ -14,7 +14,6 @@ use axum::{
     response::Response,
     routing::get,
 };
-use gms_store::sources;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use sqlx::PgPool;
 use std::time::{Duration, UNIX_EPOCH};
@@ -95,12 +94,23 @@ pub(super) async fn serve(
             _ => return Err(StatusCode::NOT_FOUND),
         },
     };
-    let file = sources::available(&pool, session.user_id, item, options.media_source_id)
-        .await
-        .map_err(database)?
-        .into_iter()
-        .next()
-        .ok_or(StatusCode::NOT_FOUND)?;
+    let limit = ceiling(
+        &pool,
+        session.user_id,
+        access,
+        options.max_streaming_bitrate,
+        None,
+    )
+    .await?;
+    let (item, files) = super::parts::requested_sources(
+        &pool,
+        session.user_id,
+        item,
+        options.media_source_id,
+        limit,
+    )
+    .await?;
+    let file = files.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
     if delivery != Route::Stream && !file.can_download {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -115,14 +125,6 @@ pub(super) async fn serve(
     {
         return Err(StatusCode::NOT_FOUND);
     }
-    let limit = ceiling(
-        &pool,
-        session.user_id,
-        access,
-        options.max_streaming_bitrate,
-        None,
-    )
-    .await?;
     if exceeds_limit(source_rate(&file), limit) {
         return Err(StatusCode::FORBIDDEN);
     }

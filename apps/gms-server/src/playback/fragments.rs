@@ -18,7 +18,7 @@ use axum::{
 };
 use gms_store::{
     slots,
-    sources::{self, Source, Stream},
+    sources::{Source, Stream},
 };
 use gms_types::jobs::Job;
 use serde::Deserialize;
@@ -162,14 +162,6 @@ async fn authorize(target: &Target, hls: &Hls, current: &Presentation) -> ApiRes
     {
         return Err(StatusCode::NOT_FOUND);
     }
-    let file = sources::available(&target.pool, play.actor, play.item_id, Some(play.file_id))
-        .await
-        .map_err(database)?
-        .pop()
-        .ok_or(StatusCode::NOT_FOUND)?;
-    if !current.same_file(&file) {
-        return Err(StatusCode::NOT_FOUND);
-    }
     let limit = ceiling(
         &target.pool,
         play.actor,
@@ -178,6 +170,20 @@ async fn authorize(target: &Target, hls: &Hls, current: &Presentation) -> ApiRes
         None,
     )
     .await?;
+    let file = super::parts::requested_sources(
+        &target.pool,
+        play.actor,
+        play.item_id,
+        Some(play.file_id),
+        limit,
+    )
+    .await?
+    .1
+    .pop()
+    .ok_or(StatusCode::NOT_FOUND)?;
+    if !current.same_file(&file) {
+        return Err(StatusCode::NOT_FOUND);
+    }
     if exceeds_limit(source_rate(&file), limit) {
         return Err(StatusCode::FORBIDDEN);
     }

@@ -52,6 +52,8 @@ mod long_movie;
 mod media_urls;
 #[path = "playback/original.rs"]
 mod original;
+#[path = "playback/parts.rs"]
+mod parts;
 #[path = "playback/segments.rs"]
 mod segments;
 #[path = "playback/slots.rs"]

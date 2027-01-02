@@ -99,7 +99,7 @@ async fn read(
          ), files AS (
              SELECT l.id,f.id AS file,f.imported_at FROM leaves l
              JOIN editions e ON e.item_id=l.leaf
-             JOIN gms_active_files a ON a.edition_id=e.id
+             JOIN gms_primary_files a ON a.edition_id=e.id
              JOIN media_files f ON f.id=a.file_id AND f.available AND NOT f.needs_review
          ), available AS (
              SELECT id,max(imported_at) AS latest FROM files GROUP BY id

@@ -26,6 +26,7 @@ use uuid::Uuid;
 mod admission;
 mod fragments;
 mod original;
+pub(crate) mod parts;
 mod profile;
 mod segments;
 mod subtitles;
@@ -247,9 +248,16 @@ async fn negotiate(target: Target, body: Options) -> ApiResult<Json<Value>> {
         return Err(StatusCode::BAD_REQUEST);
     }
     let file = query.media_source_id.or(body.media_source_id);
-    let sources = sources::available(pool, session.user_id, item, file)
-        .await
-        .map_err(database)?;
+    let limit = ceiling(
+        pool,
+        session.user_id,
+        access,
+        query.max_streaming_bitrate,
+        body.max_streaming_bitrate,
+    )
+    .await?;
+    let (item, sources) =
+        parts::requested_sources(pool, session.user_id, item, file, limit).await?;
     if sources.is_empty() {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -264,14 +272,6 @@ async fn negotiate(target: Target, body: Options) -> ApiResult<Json<Value>> {
     if !play && !stream {
         return Ok(no_compatible_stream());
     }
-    let limit = ceiling(
-        pool,
-        session.user_id,
-        access,
-        query.max_streaming_bitrate,
-        body.max_streaming_bitrate,
-    )
-    .await?;
     let tracks = tracks_for(pool, session.user_id, &sources).await?;
     let selection = fragments::Selection::from_request(&query, &body)?;
     let remux = !play && selection.is_some();
@@ -370,6 +370,10 @@ pub(super) async fn add_item_sources(
     }
     let mut list = Vec::new();
     let limit = ceiling(pool, actor, access, None, None).await?;
+    let remaining = parts::eligible(pool, actor, item, &files[0], limit).await?;
+    if !remaining.is_empty() {
+        result["PartCount"] = json!(remaining.len() + 1);
+    }
     let tracks = tracks_for(pool, actor, &files).await?;
     for file in files {
         let Some(container) = container(&file.relative_path) else {
@@ -382,6 +386,11 @@ pub(super) async fn add_item_sources(
         let streams = subtitles::available(pool, actor, item, &file, &tracks).await?;
         list.push(media_source(&file, container, rate, streams, true, true));
     }
+    describe_sources(result, list);
+    Ok(())
+}
+
+fn describe_sources(result: &mut Value, list: Vec<Value>) {
     if let Some(first) = list.first() {
         // The detail summary follows the first eligible source even when
         // the account bitrate limit rules out the default edition.
@@ -404,7 +413,6 @@ pub(super) async fn add_item_sources(
         result["MediaStreams"] = json!([]);
     }
     result["MediaSources"] = Value::Array(list);
-    Ok(())
 }
 
 fn family(container: &str) -> &str {

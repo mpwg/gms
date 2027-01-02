@@ -123,3 +123,72 @@ Both file endpoints returned empty 403s while Direct Play still sent the
 requested range. Restoring the previous policy returned 204. A separate
 read matched the original policy and the same Download request returned
 206 again.
+
+## Additional parts
+
+Copy the generated Amber MP4 three times into a separate movie folder
+named `Beacon (2026)`. Use the names `Beacon (2026) - part1.mp4` through
+`Beacon (2026) - part3.mp4`. Refresh the library on the isolated 12.4.0
+reference. Scan the same files into a separate GMS 0.1.0 container.
+Register the [part order](../../docs/development.md#multi-file-movies)
+explicitly on GMS. Both Linux arm64 servers ran in OrbStack.
+
+- The movie had PartCount 3, one primary source and a two-second duration.
+  `GET /Videos/{itemId}/AdditionalParts` returned a UTF-8 JSON page at
+  index zero containing two Videos in file order. Each was named Beacon.
+  Each ID matched its own MediaSource ID. The media type, VideoType,
+  download permission, number of streams, runtime, container, width and
+  height agreed with the reference.
+- On both servers, item details and PlaybackInfo resolved a continuation.
+  An additional part had no further parts. GMS served bytes 100–199 of
+  both subsequent files with 206. The [HTTP tests](../../apps/gms-server/tests/playback/parts.rs)
+  also mix MP4 and MKV so swapped files cannot pass by content equality.
+- A regular user could pass their own user ID. On the reference a wrong
+  user ID or malformed item ID returned 400. An absent session returned
+  an empty 401 and an unknown UUID returned 404. Standalone movies,
+  an episode and a series had empty pages. GMS hides physical paths and
+  rejects a different user ID.
+- GMS also served synthetic opening and closing markers for the primary
+  file. Selecting Outro returned only the closing interval, from
+  16,000,000 to 20,000,000 ticks. This check covered GMS alone.
+
+The [database tests](../../crates/gms-store/tests/parts.rs) check
+authorization, assignment order, collisions, alternate cuts and missing
+files. The application key inventory must count the primary movie once.
+A missing primary file hides the title even if its continuations remain.
+Deleting the primary link or shortening the sequence retires the affected
+links. A known part ID cannot skip a preceding over-limit file.
+The reference recognized these names automatically. GMS needs an explicit
+mapping. Automatic transitions in a player, progress across files, per-part
+user data and the full set of optional Video fields remain unverified.
+
+## Response comparison
+
+Using the Beacon movie above, send each request with a regular viewer
+and without credentials. For the file, download, additional parts and
+media segment routes, use the valid ID, `wrong` and an absent UUID.
+For the bandwidth probe use size 64, zero and `wrong`. The two servers
+agreed on all 30 statuses. Each returned five 200s, six 400s, four 404s
+and fifteen 401s. The signed-in error responses agreed on title, status
+and the errors object. The complete file bodies matched byte for byte
+across the two servers. Media type, length, disposition, timestamp and
+byte-range support also matched for those transfers on the same mount.
+
+The probe bytes are random. The media-segment pages intentionally differ
+because only GMS has markers for Beacon. AdditionalParts comparison covers
+the selected fields above. This matrix does not assert full API parity.
+
+## HLS seek and track checks
+
+Use the [eight-second movie](../media/README.md#hls-delivery-and-crash-isolation)
+with the second AAC track selected. The [HTTP tests](../../apps/gms-server/tests/playback/hls.rs)
+read PlaybackInfo, the returned media playlist, its initialization
+section and the listed fragments. Two four-second fragments carry the
+original AVC samples and the chosen late audio.
+
+For the second-half check, request 65,000,000 ticks on the same play ID.
+The preceding IDR is at six seconds. The new playlist points to a single
+two-second fragment with two video frames and 62 AAC packets. The first
+packet spans the keyframe at 5.992–6.024 s. A control requesting four
+seconds failed the two-second span assertion. The corrected test keeps
+one active slot, rejects the old URLs and frees the slot on stop.

@@ -29,6 +29,7 @@ pub mod migration;
 pub mod next_up;
 pub mod oidc;
 pub mod overview;
+pub mod parts;
 pub mod playlists;
 pub mod policy;
 pub mod posters;

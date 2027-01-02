@@ -780,6 +780,23 @@ The [playback tests](../apps/gms-server/tests/playback.rs) show how to scan
 the [generated media](../contracts/reference/README.md), assign editions,
 log in and read the original bytes with a disposable database.
 
+## Multi-file movies
+
+For a movie stored in sequential files, scan all files and link them
+to one edition. An administrator can call `gms_store::parts::replace`
+with the movie, edition and first file as a `Primary`, followed by the
+ordered list of remaining files and their display names. GMS does not
+infer a sequence from filenames. Replacing the list retires omitted
+links. An empty list keeps only the opening file. Adding a retired part
+again requires explicit reactivation of its edition link. Clearing a
+mapping leaves the media files untouched.
+
+The opening file represents the movie in the catalog and Seerr.
+`GET /Videos/{itemId}/AdditionalParts` lists the continuations of the
+default edition. Each has a separate ID usable for details, PlaybackInfo
+and original video requests. The list ends at the first missing, ambiguous
+or over-limit file. See the [three-file example](../contracts/reference/playback.md#additional-parts).
+
 ## Original file downloads
 
 `GET /Items/{itemId}/File` returns the original video. Use

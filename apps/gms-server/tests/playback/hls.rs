@@ -38,6 +38,10 @@ struct Presentation {
 
 impl Presentation {
     async fn request(movie: &Library, seek: Option<&Self>) -> Value {
+        Self::request_at(movie, seek, if seek.is_some() { 40_000_000 } else { 0 }).await
+    }
+
+    async fn request_at(movie: &Library, seek: Option<&Self>, ticks: u64) -> Value {
         let mut path = movie.info();
         if let Some(old) = seek {
             let id = old.info["PlaySessionId"].as_str().unwrap();
@@ -47,7 +51,7 @@ impl Presentation {
             "EnableDirectPlay":false, "EnableDirectStream":true, "EnableTranscoding":true,
             "AllowVideoStreamCopy":true, "AllowAudioStreamCopy":true,
             "MediaSourceId":movie.source.simple().to_string(), "AudioStreamIndex":2,
-            "StartTimeTicks":if seek.is_some() {40_000_000} else {0},
+            "StartTimeTicks":ticks,
             "DeviceProfile":{"TranscodingProfiles":[{
                 "Type":"Video","Context":"Streaming","Protocol":"hls",
                 "Container":"mp4","VideoCodec":"h264","AudioCodec":"aac"
@@ -120,6 +124,17 @@ fn take<'a>(input: &mut &'a [u8], tag: &[u8; 4]) -> &'a [u8] {
 // Resolve trun offsets independently. The selected track has a pulse at
 // 1 s followed by raw AAC silence with gain 101, distinct from track 2.
 fn check_fragment(data: &[u8], source: &[u8], video_ms: u64, audio_ms: u64, packets: usize) {
+    check_samples(data, source, video_ms, audio_ms, 4, packets)
+}
+
+fn check_samples(
+    data: &[u8],
+    source: &[u8],
+    video_ms: u64,
+    audio_ms: u64,
+    frames: usize,
+    packets: usize,
+) {
     let mut stream = data;
     take(&mut stream, b"styp");
     let base = stream.len();
@@ -128,7 +143,7 @@ fn check_fragment(data: &[u8], source: &[u8], video_ms: u64, audio_ms: u64, pack
     let mut payload = take(&mut stream, b"mdat");
     assert!(stream.is_empty());
     for (id, time, count, duration) in [
-        (1, video_ms * 90, 4, 90_000),
+        (1, video_ms * 90, frames, 90_000),
         (2, audio_ms * 32, packets, 1024),
     ] {
         let mut track = take(&mut moof, b"traf");
@@ -410,4 +425,46 @@ async fn user_policy_cannot_override_the_server_video_ceiling(pool: PgPool) {
         0
     );
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a disposable PostgreSQL cluster"]
+async fn second_half_seek_keeps_one_slot_and_includes_the_packet_crossing_the_keyframe(
+    pool: PgPool,
+) {
+    let (movie, _worker, source) = setup(&pool).await;
+    let old = Presentation::open(&movie, None).await;
+    report(&movie, movie.item, &old.info, "/Sessions/Playing", 0).await;
+    assert_eq!(slots(&pool).await, 1);
+
+    // #92 T2. At 6.5 s of 8 s, seek to the 6 s IDR. Two samples remain.
+    let next = Presentation::request_at(&movie, Some(&old), 65_000_000).await;
+    assert_eq!(next["PlaySessionId"], old.info["PlaySessionId"]);
+    let playlist = next["MediaSources"][0]["TranscodingUrl"].as_str().unwrap();
+    let base = playlist.rsplit_once('/').unwrap().0;
+    let text = String::from_utf8(get(&movie, playlist).await).unwrap();
+    let spans = text
+        .lines()
+        .filter(|s| s.starts_with("#EXTINF:"))
+        .collect::<Vec<_>>();
+    assert_eq!(spans, ["#EXTINF:2.000000000,"]);
+    let paths = text
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(paths, ["segments/0.m4s"]);
+    let bytes = get(&movie, &format!("{base}/{}", paths[0])).await;
+    // The second audio track starts at 1 s. Packet 156 spans 5.992–6.024 s.
+    check_samples(&bytes, &source, 6000, 5992, 2, 62);
+    old.denied(&movie).await;
+    assert_eq!(slots(&pool).await, 1);
+    report(
+        &movie,
+        movie.item,
+        &next,
+        "/Sessions/Playing/Stopped",
+        65_000_000,
+    )
+    .await;
+    assert_eq!(slots(&pool).await, 0);
 }

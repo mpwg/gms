@@ -35,7 +35,7 @@ pub async fn load(
              FROM gms_readable_libraries($1) l
              JOIN items leaf ON leaf.library_id=l.id
              JOIN editions e ON e.item_id=leaf.id
-             JOIN gms_active_files a ON a.edition_id=e.id
+             JOIN gms_primary_files a ON a.edition_id=e.id
              JOIN media_files f ON f.id=a.file_id AND f.available AND NOT f.needs_review
              LEFT JOIN items season ON season.id=leaf.parent_id
              CROSS JOIN LATERAL (VALUES

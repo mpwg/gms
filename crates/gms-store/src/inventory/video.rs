@@ -31,7 +31,7 @@ pub async fn sources(pool: &PgPool, key: i64, items: &[Uuid]) -> sqlx::Result<Ve
              FROM unnest($2::uuid[]) WITH ORDINALITY AS r(id,ordinal)
              JOIN editions e ON e.item_id=r.id
              JOIN catalog_key_grants g ON g.library_id=e.library_id AND g.key_id=$1
-             JOIN gms_active_files a ON a.edition_id=e.id
+             JOIN gms_primary_files a ON a.edition_id=e.id
              GROUP BY e.item_id, a.file_id
          )
          SELECT f.item_id, f.file_id, t.index, t.codec,

@@ -48,6 +48,10 @@ pub fn routes(pool: &PgPool) -> Router<PgPool> {
         )
         .route("/Items/Root", get(root))
         .route("/Items/Counts", get(counts))
+        .route(
+            "/Videos/{itemId}/AdditionalParts",
+            get(crate::playback::parts::get),
+        )
         .merge(facets::routes())
         .merge(collections::routes())
         .route(
@@ -194,13 +198,13 @@ impl TextFields {
 }
 
 pub(super) struct Catalog {
-    access: gms_types::bitrate::Access,
+    pub(super) access: gms_types::bitrate::Access,
     text_fields: TextFields,
     selection: selection::Selection,
     pub(super) pool: PgPool,
     pub(super) actor: Uuid,
     role: Role,
-    server: Uuid,
+    pub(super) server: Uuid,
     pub(super) options: Options,
     include_item_types: Option<String>,
     include_primary: bool,
@@ -555,6 +559,9 @@ async fn details(
             result["UserData"] = crate::user_data::dto(data);
         }
         return Ok(Json(result));
+    }
+    if let Some(part) = crate::playback::parts::details(&catalog, requested).await? {
+        return Ok(Json(part));
     }
     catalog
         .libraries()
