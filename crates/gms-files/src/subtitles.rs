@@ -11,7 +11,7 @@ use std::{
 
 pub use gms_media::mkv::attachments;
 use gms_media::subtitle::sidecar;
-pub use gms_media::subtitle::{Format, Sidecar, webvtt};
+pub use gms_media::subtitle::{Format, Sidecar, language, webvtt};
 use gms_media::{mkv, mp4};
 use rustix::fs::{self, AtFlags, Dir, FileType};
 
@@ -82,6 +82,48 @@ pub fn read(root: &Path, media: &Path, name: &str) -> io::Result<Vec<u8>> {
         .ok_or(io::ErrorKind::NotFound)?;
     let mut budget = MAX_LIST_BYTES;
     contents(&dir, track, &mut budget)?.ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+/// Read a candidate from the same directory identified at configuration
+/// time. Open the mount once so replacing it cannot redirect a request.
+pub fn archived(root: &Path, key: (u64, u64), relative: &Path) -> io::Result<Option<Vec<u8>>> {
+    use std::{fs::File, os::unix::fs::MetadataExt};
+    let dir = File::from(root_directory(root)?);
+    let meta = dir.metadata()?;
+    if (meta.dev(), meta.ino()) != key {
+        return Err(invalid_path());
+    }
+    let name = relative.file_name().ok_or_else(invalid_path)?;
+    let parent = relative.parent().ok_or_else(invalid_path)?;
+    let opened = descend(dir.into(), parent).and_then(|fd| regular_file(fd, name));
+    let (file, meta) = match opened {
+        Ok(opened) => opened,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::InvalidInput
+                    | io::ErrorKind::NotADirectory
+            ) || e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    if meta.nlink() != 1 || meta.len() > MAX_TEXT {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    (&file).take(MAX_TEXT + 1).read_to_end(&mut bytes)?;
+    let after = file.metadata()?;
+    if bytes.len() as u64 != meta.len()
+        || after.nlink() != 1
+        || after.len() != meta.len()
+        || after.modified()? != meta.modified()?
+    {
+        return Err(invalid_path());
+    }
+    Ok(Some(bytes))
 }
 
 fn video_stem(name: &str) -> Option<&str> {

@@ -30,6 +30,7 @@ pub(crate) mod parts;
 mod profile;
 mod segments;
 mod subtitles;
+pub use subtitles::SubtitleArchive;
 
 const MP4_CONTAINERS: &str = "mov,mp4,m4a,3gp,3g2,mj2";
 

@@ -115,6 +115,13 @@ async fn run() -> Result<(), &'static str> {
     let configured = env::var_os("GMS_LIBRARY_ROOT").map(PathBuf::from);
     let bound = library_root(media.as_deref(), configured.as_deref())?;
     let hls = hls(media.as_deref())?;
+    let fonts = env::var_os("GMS_FALLBACK_FONT_DIR")
+        .map(|path| gms_server::FallbackFonts::load(Path::new(&path)))
+        .transpose()?;
+    let archive = env::var_os("GMS_SUBTITLE_ARCHIVE")
+        .map(|path| gms_server::SubtitleArchive::open(Path::new(&path)))
+        .transpose()
+        .map_err(|_| "could not open GMS_SUBTITLE_ARCHIVE")?;
     let key = master_key()?;
     let oidc = env::var_os("GMS_OIDC_FILE")
         .map(|path| {
@@ -142,6 +149,14 @@ async fn run() -> Result<(), &'static str> {
     };
     let app = match hls {
         Some(hls) => app.layer(axum::Extension(hls)),
+        None => app,
+    };
+    let app = match fonts {
+        Some(fonts) => app.layer(axum::Extension(fonts)),
+        None => app,
+    };
+    let app = match archive {
+        Some(archive) => app.layer(axum::Extension(archive)),
         None => app,
     };
     let app = match bound {

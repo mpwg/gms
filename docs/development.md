@@ -849,6 +849,37 @@ tables. An entry must be 12 bytes to 16 MiB. GMS inspects up to 128
 attachments and ignores unsupported entries. Missing or damaged font
 metadata does not block Direct Play. See the [attachment comparison](../contracts/reference/playback.md#matroska-attachments).
 
+## Subtitle management
+
+Administrators can add a track with `POST /Videos/{itemId}/Subtitles`.
+Send JSON containing `Language`, `Format`, `IsForced`, `IsHearingImpaired`
+and `Data`. Encode up to 8 MiB of UTF-8 SRT, WebVTT or plain ASS dialogue
+as Base64. Use `srt`, `vtt` or `ass` for the format. The movie or episode
+must have one unambiguous primary source. GMS verifies the file and
+its edition before saving the track in PostgreSQL.
+
+Read the new index from `PlaybackInfo`. Administrators can remove an
+import with `DELETE /Videos/{itemId}/Subtitles/{index}`. GMS never edits
+the video or its siblings. Each file can retain 64 imports, including
+tracks hidden after a reassignment. Migration 0058 reserves indices
+from 1073741824 for imports. It stops if an existing sibling index is
+already in that range.
+
+Two optional server settings take absolute paths to read-only mounts.
+Use real directories and regular files without symbolic or hard links.
+
+- Set `GMS_SUBTITLE_ARCHIVE` to search a separate share. Store files as
+  `{itemId}/{mediaSourceId}/ita.srt` under that directory. Use lowercase
+  IDs without hyphens, a three-letter language code and a supported
+  extension. Search, preview and import through the [subtitle API](../contracts/reference/playback.md#subtitle-management).
+  Repeat the search after a change. The archive supplies no video
+  hashes, so a perfect-match search returns no candidates.
+- Set `GMS_FALLBACK_FONT_DIR` to share TrueType and OpenType fonts with
+  all authenticated users. GMS loads the top directory at startup.
+  Restart to refresh it. The [font checks](#matroska-fonts) apply.
+  An unreadable directory, an I/O failure or more than 4,096 entries,
+  64 accepted fonts or 32 MiB of font data prevents startup.
+
 ## Streaming limits
 
 Use an administrator session to GET or PUT

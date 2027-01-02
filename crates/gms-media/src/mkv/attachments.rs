@@ -148,11 +148,12 @@ fn reserved_device(stem: &str) -> bool {
             .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
 }
 
-fn supported(name: &str, mime: &str, magic: &[u8; 4]) -> bool {
-    let Some((stem, ext)) = name.rsplit_once('.') else {
-        return false;
-    };
-    if stem.is_empty()
+/// Derive a canonical font type for a safe filename and matching signature.
+/// A four-byte signature identifies the container only, not its font tables.
+pub fn font_mime(name: &str, magic: &[u8; 4]) -> Option<&'static str> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    if name.len() > 255
+        || stem.is_empty()
         || stem.trim() != stem
         || stem.starts_with('.')
         || name.contains("..")
@@ -161,20 +162,29 @@ fn supported(name: &str, mime: &str, magic: &[u8; 4]) -> bool {
             .chars()
             .all(|c| c.is_alphanumeric() || " ._()-+[]".contains(c))
     {
-        return false;
+        return None;
     }
     // RFC 8081 §4.4. An OpenType font can contain TrueType or CFF outlines.
+    if ext.eq_ignore_ascii_case("ttf") && magic == b"\0\x01\0\0" {
+        Some("font/ttf")
+    } else if ext.eq_ignore_ascii_case("otf") && matches!(magic, b"OTTO" | b"\0\x01\0\0") {
+        Some("font/otf")
+    } else {
+        None
+    }
+}
+
+fn supported(name: &str, mime: &str, magic: &[u8; 4]) -> bool {
+    let Some(canonical) = font_mime(name, magic) else {
+        return false;
+    };
     let mime = mime.to_ascii_lowercase();
-    let generic = matches!(
+    matches!(
         mime.as_str(),
         "font/sfnt" | "application/font-sfnt" | "application/x-truetype-font"
-    );
-    if ext.eq_ignore_ascii_case("ttf") {
-        magic == b"\0\x01\0\0"
-            && (generic || matches!(mime.as_str(), "font/ttf" | "application/x-font-ttf"))
-    } else {
-        ext.eq_ignore_ascii_case("otf")
-            && matches!(magic, b"OTTO" | b"\0\x01\0\0")
-            && (generic || matches!(mime.as_str(), "font/otf" | "application/vnd.ms-opentype"))
-    }
+    ) || mime == canonical
+        || matches!(
+            (canonical, mime.as_str()),
+            ("font/ttf", "application/x-font-ttf") | ("font/otf", "application/vnd.ms-opentype")
+        )
 }

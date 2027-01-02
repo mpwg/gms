@@ -43,7 +43,7 @@ async fn require_login(db: &mut PgConnection, actor: &Session) -> Result<(), Acc
     Ok(())
 }
 
-async fn admin<'a>(
+pub(crate) async fn admin<'a>(
     pool: &'a PgPool,
     actor: &Session,
 ) -> Result<Transaction<'a, Postgres>, AccountError> {

@@ -15,6 +15,7 @@ mod console;
 mod devices;
 mod direct;
 mod display_preferences;
+mod fallback_fonts;
 mod hls;
 mod identification;
 mod image_upload;
@@ -44,10 +45,12 @@ mod validation;
 pub mod worker;
 
 pub use activation::PublicOrigin;
+pub use fallback_fonts::FallbackFonts;
 pub use hls::Hls;
 pub use library_root::LibraryRoot;
 pub use managers::Managers;
 pub use oidc::Oidc;
+pub use playback::SubtitleArchive;
 
 use axum::{
     Router,
@@ -96,6 +99,7 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .merge(console::routes())
         .merge(devices::routes())
         .merge(display_preferences::routes())
+        .merge(fallback_fonts::routes())
         .merge(identification::routes())
         .merge(limits::routes())
         .merge(managers::routes())

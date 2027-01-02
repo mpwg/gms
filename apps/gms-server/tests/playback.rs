@@ -62,6 +62,10 @@ mod segments;
 mod slots;
 #[path = "playback/subtitle_delivery.rs"]
 mod subtitle_delivery;
+#[path = "playback/subtitle_search.rs"]
+mod subtitle_search;
+#[path = "playback/subtitle_uploads.rs"]
+mod subtitle_uploads;
 #[path = "support/worker.rs"]
 mod worker;
 

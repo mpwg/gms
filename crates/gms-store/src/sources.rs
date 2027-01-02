@@ -8,9 +8,11 @@ use uuid::Uuid;
 #[derive(Clone, sqlx::FromRow)]
 pub struct Source {
     pub id: Uuid,
+    pub edition_id: Uuid,
     /// Account permission read in the same snapshot as the library grant.
     pub can_download: bool,
     pub has_parts: bool,
+    pub has_subtitle_uploads: bool,
     pub name: String,
     pub root: String,
     pub relative_path: String,
@@ -68,11 +70,13 @@ async fn selected(
     include_part: bool,
 ) -> sqlx::Result<Vec<Source>> {
     sqlx::query_as(
-        "SELECT f.id,e.name,r.path AS root,f.relative_path,f.fs_device,f.fs_inode,
+        "SELECT f.id,e.id AS edition_id,e.name,r.path AS root,f.relative_path,f.fs_device,f.fs_inode,
                 f.byte_length,f.modified_ns,f.duration_ns,
                 (SELECT enable_content_downloading FROM users WHERE id=$1) AS can_download,
                 EXISTS(SELECT FROM gms_additional_parts p
-                       WHERE p.edition_id=e.id AND p.primary_file_id=f.id) AS has_parts
+                       WHERE p.edition_id=e.id AND p.primary_file_id=f.id) AS has_parts,
+                EXISTS(SELECT FROM subtitle_uploads u
+                       WHERE u.file_id=f.id AND u.edition_id=e.id AND u.item_id=$2) AS has_subtitle_uploads
          FROM gms_readable_libraries($1) l
          JOIN editions e ON e.library_id=l.id
          JOIN gms_active_files m ON m.edition_id=e.id
@@ -102,10 +106,10 @@ pub async fn continuations(
     first: Uuid,
 ) -> sqlx::Result<Vec<Source>> {
     sqlx::query_as(
-        "SELECT f.id,p.name,r.path AS root,f.relative_path,f.fs_device,f.fs_inode,
+        "SELECT f.id,a.edition_id,p.name,r.path AS root,f.relative_path,f.fs_device,f.fs_inode,
                 f.byte_length,f.modified_ns,f.duration_ns,
                 (SELECT enable_content_downloading FROM users WHERE id=$1) AS can_download,
-                false AS has_parts
+                false AS has_parts, false AS has_subtitle_uploads
          FROM gms_playable_parts($1,$2) p
          JOIN gms_additional_parts a ON a.file_id=p.file_id AND a.primary_file_id=$3
          JOIN media_files f ON f.id=p.file_id

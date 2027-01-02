@@ -655,6 +655,26 @@ mod attachments {
     use super::{Cursor, audio, document, element};
     use crate::mkv::attachments::{Font, extract, list};
 
+    #[test]
+    fn configured_fonts_and_attachments_share_safe_names_and_signatures() {
+        use crate::mkv::attachments::font_mime;
+        assert_eq!(font_mime("Meadow.otf", b"OTTO"), Some("font/otf"));
+        assert_eq!(font_mime("Été.TTF", b"\0\x01\0\0"), Some("font/ttf"));
+        assert_eq!(
+            font_mime(&format!("{}.otf", "a".repeat(251)), b"OTTO"),
+            Some("font/otf")
+        );
+        for name in [
+            "NUL.otf",
+            "../Sky.otf",
+            "Sky.ttf",
+            "Sky.otf\0x.otf",
+            &format!("{}.otf", "a".repeat(252)),
+        ] {
+            assert_eq!(font_mime(name, b"OTTO"), None);
+        }
+    }
+
     const TTF: &[u8] = b"\x00\x01\x00\x00synthetic bytes\x00";
     const OTF: &[u8] = b"OTTOsynthetic bytes\xff";
 

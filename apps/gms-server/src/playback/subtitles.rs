@@ -4,6 +4,9 @@
 
 mod playlist;
 mod request;
+mod search;
+mod upload;
+pub use search::SubtitleArchive;
 
 use std::path::Path;
 
@@ -17,6 +20,7 @@ use axum::{
 };
 use gms_files::subtitles::{self, Container, Format, Sidecar, attachments, webvtt};
 use gms_store::sources::{self, Source, Stream};
+use gms_store::subtitle_uploads;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -27,6 +31,8 @@ use crate::{ApiResult, sessions};
 
 pub(super) fn routes() -> Router<PgPool> {
     Router::new()
+        .merge(search::routes())
+        .merge(upload::routes())
         .route(
             "/Videos/{item}/{source}/Attachments/{index}",
             get(attachment),
@@ -129,7 +135,7 @@ pub(super) async fn available(
     let check_layout = tracks.iter().any(|t| embedded(t).is_some());
     let file = source.clone();
     // An unreadable sidecar directory must not prevent Direct Play.
-    let (exports, external, fonts) = tokio::task::spawn_blocking(move || {
+    let inspected = tokio::task::spawn_blocking(move || {
         let mut handle = verified_open(&file)?;
         let exports = container(&file)
             .filter(|_| check_layout)
@@ -145,8 +151,9 @@ pub(super) async fn available(
         Some((exports, external, fonts))
     })
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .unwrap_or_default();
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let include_uploads = source.has_subtitle_uploads && inspected.is_some();
+    let (exports, external, fonts) = inspected.unwrap_or_default();
     // The attachment index starts after embedded streams. Sibling
     // subtitles have their own route and cannot renumber attachments.
     let attachments = fonts
@@ -176,22 +183,28 @@ pub(super) async fn available(
         }
         streams.push(row);
     }
-    if external.is_empty() {
-        return Ok(TrackList {
-            streams,
-            attachments,
-        });
+    if !external.is_empty() {
+        let (names, tracks): (Vec<_>, Vec<_>) =
+            external.into_iter().map(|s| (s.name, s.track)).unzip();
+        let indices = sources::subtitle_indices(pool, actor, item, source.id, &names)
+            .await
+            .map_err(database)?;
+        let mut rows: Vec<_> = indices.into_iter().zip(tracks).collect();
+        rows.sort_unstable_by_key(|(index, _)| *index);
+        streams.extend(
+            rows.into_iter()
+                .map(|(index, track)| stream(item, source.id, index, track)),
+        );
     }
-    let (names, tracks): (Vec<_>, Vec<_>) = external.into_iter().map(|s| (s.name, s.track)).unzip();
-    let indices = sources::subtitle_indices(pool, actor, item, source.id, &names)
-        .await
-        .map_err(database)?;
-    let mut rows: Vec<_> = indices.into_iter().zip(tracks).collect();
-    rows.sort_unstable_by_key(|(index, _)| *index);
-    streams.extend(
-        rows.into_iter()
-            .map(|(index, track)| stream(item, source.id, index, track)),
-    );
+    if include_uploads {
+        let rows = subtitle_uploads::list(pool, actor, item, source.id)
+            .await
+            .map_err(database)?;
+        streams.extend(
+            rows.into_iter()
+                .map(|upload| stream(item, source.id, upload.index, upload.track)),
+        );
+    }
     Ok(TrackList {
         streams,
         attachments,
@@ -210,10 +223,19 @@ struct Subtitle {
 enum Origin {
     Embedded(u64, Format),
     External(String, Format),
+    Uploaded(Vec<u8>, Format),
 }
 
 impl Origin {
     async fn resolve(pool: &PgPool, actor: Uuid, target: &Subtitle) -> ApiResult<Self> {
+        if target.index >= subtitle_uploads::FIRST_INDEX {
+            let (upload, bytes) =
+                subtitle_uploads::read(pool, actor, target.item, target.source, target.index)
+                    .await
+                    .map_err(database)?
+                    .ok_or(StatusCode::NOT_FOUND)?;
+            return Ok(Self::Uploaded(bytes, upload.track.format));
+        }
         let index = usize::try_from(target.index).map_err(|_| StatusCode::NOT_FOUND)?;
         let tracks = sources::streams(pool, actor, &[target.source])
             .await
@@ -234,13 +256,14 @@ impl Origin {
 
     fn format(&self) -> Format {
         match self {
-            Self::Embedded(_, f) | Self::External(_, f) => *f,
+            Self::Embedded(_, f) | Self::External(_, f) | Self::Uploaded(_, f) => *f,
         }
     }
 
     fn read(self, file: &Source) -> Option<Vec<u8>> {
         let mut handle = verified_open(file)?;
         match self {
+            Self::Uploaded(bytes, _) => Some(bytes),
             Self::Embedded(number, format) => {
                 container(file)?.extract(&mut handle, number, format).ok()
             }

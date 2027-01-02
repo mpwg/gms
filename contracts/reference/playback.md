@@ -261,3 +261,54 @@ byte. GMS returned 404 for another account without a grant and 401
 anonymously for every segment. A missing length produced a JSON 400 on
 both servers. The reference advertised segments for an unknown index.
 GMS returned 404 before building the playlist.
+
+Replacing Twilight with Midnight kept the sibling length at 82 bytes.
+Without rescanning, both servers returned the new text in the original
+SRT and the five-second WebVTT window. Swapping the two embedded
+responses failed the text checks for the German SRT and English ASS.
+GMS also checks that the timestamp map fits in the 8 MiB segment limit
+before advertising the playlist.
+
+## Subtitle management
+
+Use a disposable administrator and a viewer, a single scanned episode
+and read-only media. These checks used Jellyfin 12.4.0 and GMS 0.1.0.
+On the reference, disable saving subtitles next to the media for the
+upload test, then restore the setting. The default write to the read-only
+directory failed with 500. GMS always saves imports in PostgreSQL.
+
+| Operation | Observation |
+| --- | --- |
+| POST /Videos/{itemId}/Subtitles | Base64 of the 82-byte SRT with language ita, format srt and both flags false returned 204. The new external track delivered the original bytes. Jellyfin assigned index 1 and GMS used its reserved upload range. |
+| DELETE /Videos/{itemId}/Subtitles/{index} | A viewer received 403. An administrator removed the new track with 204. GMS then returned 404 for the old URL and advertised the original tracks again. |
+| GET /Items/{itemId}/RemoteSearch/Subtitles/{language} | With no provider both returned JSON 200 with an empty array, 404 for a missing episode and 400 for an invalid ID or isPerfectMatch value. |
+| GET /Providers/Subtitles/Subtitles/{subtitleId} | An unknown result ID returned 500 on the reference and 404 on GMS. |
+| POST /Items/{itemId}/RemoteSearch/Subtitles/{subtitleId} | The reference returned 204 for an unknown result without adding a track. GMS returned 404. |
+
+Management requests require an administrator. The access checks covered
+401 without a session and 403 with a viewer. Missing upload fields gave
+400 with Format, Language and Data errors. A missing request media type
+gave 415. Plain SRT in Data gave 500 on the reference and 400 on GMS.
+GMS refuses to delete media siblings with 404. The episode, NFO and
+sibling remained byte-identical after the tests.
+
+The [GMS archive test](../../apps/gms-server/tests/playback/subtitle_search.rs)
+uses a separate read-only share. An Italian result preview matched the
+original file. Replacing Twilight with Midnight invalidated both preview
+and import of the stale result with 404. A fresh search and POST returned
+200 and 204. Playback delivered the replacement bytes. Deletion returned
+204 and subsequent retrieval returned 404. The reference had no external
+subtitle provider. A successful third-party download remains unverified.
+
+## Fallback fonts
+
+Test GET /FallbackFont/Fonts and GET /FallbackFont/Fonts/{name} with
+the same two synthetic files as the attachment check. Jellyfin 12.4.0
+and GMS 0.1.0 returned 401 anonymously and an empty authenticated list
+before configuration. An unknown name returned an empty 200 on the
+reference and 404 on GMS. With the font directory enabled, both listed
+Blue.otf and Sky.ttf with 17 bytes each and UTC creation and modification
+dates. Timestamp precision varied. The font/otf and font/ttf bodies
+matched the files exactly. Restore the reference encoding settings after
+the check. The [GMS font tests](../../apps/gms-server/tests/fallback_fonts.rs)
+also cover HEAD and name validation.
